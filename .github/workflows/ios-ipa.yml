@@ -61,6 +61,15 @@ jobs:
           APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
           # Fail early if the lyrics Live Activity extension was not embedded.
           ls "$APP/PlugIns/CodaLyricsWidget.appex" >/dev/null
+          # Diagnostics for the extension: its files, the libraries its
+          # binary loads and its Info.plist, as notices on the run page
+          # (a missing dynamic library makes the Live Activity render blank).
+          APPEX="$APP/PlugIns/CodaLyricsWidget.appex"
+          note() { printf '::notice title=%s::%s\n' "$1" "$(printf '%s' "$2" | sed ':a;N;$!ba;s/\n/%0A/g')"; }
+          note "appex files" "$(cd "$APPEX" && find . -maxdepth 3 | sort)"
+          note "appex otool -L" "$(otool -L "$APPEX/CodaLyricsWidget")"
+          note "appex Info.plist" "$(plutil -convert xml1 -o - "$APPEX/Info.plist")"
+          note "app Frameworks" "$(ls "$APP/Frameworks" 2>&1)"
           mkdir -p "$RUNNER_TEMP/payload/Payload" dist
           cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
           (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/Coda-iOS-$(git rev-parse --short HEAD).ipa" Payload)

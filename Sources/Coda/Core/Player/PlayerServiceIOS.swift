@@ -321,10 +321,36 @@ final class PlayerService: ObservableObject {
             print("Failed to activate audio session: \(error)")
         }
         // @Published delivers before the setting is stored; apply afterwards.
+        // Both settings decide whether the session is mixable (see
+        // `wantsMixableSession`).
         mixSettingObservation = SettingsManager.shared.$mixWithOtherApps
             .removeDuplicates().dropFirst().sink { [weak self] _ in
                 Task { @MainActor in self?.applyMixSetting() }
             }
+        liveLyricsModeObservation = SettingsManager.shared.$liveLyricsMode
+            .removeDuplicates().dropFirst().sink { [weak self] _ in
+                Task { @MainActor in self?.applyMixSetting() }
+            }
+        // Live Activities can be switched off for Coda in the system Settings
+        // app; re-evaluate on return so the system player comes back then.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applyMixSetting()
+            }
+        }
+
+        // When the app goes to the background while music is playing,
+        // re-activate the session and republish Now Playing info so iOS keeps
+        // Coda as the Now Playing app and shows it in the Dynamic Island.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reassertNowPlayingForBackground()
+            }
+        }
 
         // Resume after interruptions (phone calls, WeChat voice messages, …).
         NotificationCenter.default.addObserver(
@@ -375,6 +401,8 @@ final class PlayerService: ObservableObject {
             }
 
         NowPlayingManager.shared.attach(to: self)
+        // Dynamic Island / lock-screen lyrics Live Activity (iOS 16.1+).
+        LiveLyricsActivityController.shared.attach(to: self)
         AutoSourcePreference.shared.attach(to: self)
         networkObservation = DownloadManager.shared.$network.removeDuplicates().sink { [weak self] network in
             self?.networkState = network
@@ -397,8 +425,19 @@ final class PlayerService: ObservableObject {
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
-    private var sessionMixesWithOthers = SettingsManager.shared.mixWithOtherApps
+    /// Whether the audio session is currently configured as mixable.
+    private var sessionMixesWithOthers = PlayerService.wantsMixableSession
     private var mixSettingObservation: AnyCancellable?
+    /// Re-applies the session when the Dynamic Island / lock-screen choice changes.
+    private var liveLyricsModeObservation: AnyCancellable?
+
+    /// Mixable when the user allows playing alongside other apps, or when
+    /// Coda's lyrics Live Activity replaces the system now-playing UI: a
+    /// mixable app is not the system Now Playing app, so the island and lock
+    /// screen show only Coda's lyrics instead of two duplicate players.
+    private static var wantsMixableSession: Bool {
+        SettingsManager.shared.mixWithOtherApps || LiveLyricsActivityController.replacesSystemNowPlaying
+    }
 
     /// The long-form policy and `mixWithOthers` cannot be combined.
     private func setSessionCategory(mixing: Bool) throws {
@@ -408,8 +447,22 @@ final class PlayerService: ObservableObject {
             options: mixing ? .mixWithOthers : [])
     }
 
+    /// Keeps Coda as the system Now Playing app after it moves to the background.
+    ///
+    /// The Dynamic Island now-playing pill, the lock screen and Control Center
+    /// only show a non-mixable app whose session is active and which has
+    /// published nowPlayingInfo. This method reactivates the session and
+    /// republishes the current elapsed time and rate. It does nothing when
+    /// paused, and nothing when "mix with other apps" is on: a mixable session
+    /// is never shown by the system, by design.
+    private func reassertNowPlayingForBackground() {
+        guard isPlaying, !sessionMixesWithOthers else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        NowPlayingManager.shared.updateElapsed(progress, rate: 1)
+    }
+
     private func applyMixSetting() {
-        let mixing = SettingsManager.shared.mixWithOtherApps
+        let mixing = Self.wantsMixableSession
         guard mixing != sessionMixesWithOthers else { return }
         // Changing the policy can reroute the output: stop the hardware first
         // and let the resume reactivate the session and restart the engine.
@@ -419,8 +472,7 @@ final class PlayerService: ObservableObject {
             try setSessionCategory(mixing: mixing)
             sessionMixesWithOthers = mixing
         } catch {
-            // Keep the previous behavior, and the switch in step with it.
-            SettingsManager.shared.mixWithOtherApps = sessionMixesWithOthers
+            // Keep the previous session; the next settings change retries.
             ToastCenter.shared.show("无法切换播放方式，请稍后重试")
         }
         guard resumes else { return }

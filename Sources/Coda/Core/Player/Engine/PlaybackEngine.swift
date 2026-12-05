@@ -364,6 +364,8 @@ final class PlaybackEngine: @unchecked Sendable {
     /// The second half of a global pause, waiting for the chain to drain;
     /// cancelled by whatever leaves the pause first. See `pause()`.
     private var pauseDrain: DispatchWorkItem?
+    /// Whether this engine has activated the shared AVAudioSession once (iOS only).
+    /// The category itself is configured by PlayerService, not here.
     private var sessionConfigured = false
 
     // Stream backpressure: pause the download when this many ~0.5s buffers
@@ -1616,7 +1618,12 @@ final class PlaybackEngine: @unchecked Sendable {
         #if os(iOS)
         if !sessionConfigured {
             sessionConfigured = true
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+            // Only activate the session here. The category/policy is owned by
+            // PlayerService.setSessionCategory(mixing:), which follows the
+            // "mix with other apps" setting. Re-setting the category here used
+            // to override that choice depending on call order, so whether the
+            // app became the system Now Playing app (lock screen, Control
+            // Center, Dynamic Island) was effectively random.
             try? AVAudioSession.sharedInstance().setActive(true)
         }
         #endif

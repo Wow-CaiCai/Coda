@@ -1,0 +1,83 @@
+# Manually triggered (or on push to the fix branch): builds an unsigned iOS IPA from the current branch and
+# uploads it as a workflow artifact (no release, no tag needed).
+# The build steps mirror the "Build unsigned iOS IPA" step in release.yml.
+# The IPA is unsigned: re-sign it with your own tool (AltStore, SideStore,
+# TrollStore, a signing service, ...) before installing it.
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  # GitHub only offers "Run workflow" for workflows on the default branch,
+  # so pushes to the fix branch trigger a build too.
+  push:
+    branches: [dynamic-island-fix]
+
+permissions:
+  contents: read
+
+env:
+  # Same pinned Xcode as release.yml / ci.yml.
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build number = commit count, as in release.yml
+
+      - name: Check pinned Xcode
+        run: |
+          [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
+          xcodebuild -version
+
+      # The checked-in CodaIOS.xcodeproj predates the CodaLyricsWidget
+      # extension (Dynamic Island lyrics); regenerate it from ios/project.yml.
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+
+      - name: Build unsigned iOS IPA
+        run: |
+          # Build number: commit count; version label: short commit hash.
+          BUILD_NUMBER=$(git rev-list --count HEAD)
+          # Keep the full log; on failure surface the compiler errors as
+          # workflow annotations (readable on the run page without opening
+          # the raw log), then fail the step.
+          if ! xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build > "$RUNNER_TEMP/build.log" 2>&1; then
+            grep -E "error:|error -|fatal error|BUILD FAILED|The following build commands failed" "$RUNNER_TEMP/build.log" \
+              | sort -u | head -40 | sed 's/^/::error::/'
+            tail -n 60 "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          # Fail early if the lyrics Live Activity extension was not embedded.
+          ls "$APP/PlugIns/CodaLyricsWidget.appex" >/dev/null
+          # Diagnostics for the extension: its files, the libraries its
+          # binary loads and its Info.plist, as notices on the run page
+          # (a missing dynamic library makes the Live Activity render blank).
+          APPEX="$APP/PlugIns/CodaLyricsWidget.appex"
+          note() { printf '::notice title=%s::%s\n' "$1" "$(printf '%s' "$2" | sed ':a;N;$!ba;s/\n/%0A/g')"; }
+          note "appex files" "$(cd "$APPEX" && find . -maxdepth 3 | sort)"
+          note "appex otool -L" "$(otool -L "$APPEX/CodaLyricsWidget")"
+          note "appex Info.plist" "$(plutil -convert xml1 -o - "$APPEX/Info.plist")"
+          note "app Frameworks" "$(ls "$APP/Frameworks" 2>&1)"
+          mkdir -p "$RUNNER_TEMP/payload/Payload" dist
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/Coda-iOS-$(git rev-parse --short HEAD).ipa" Payload)
+          ls -la dist/
+
+      # Download it from the "Artifacts" section of the run page.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Coda-iOS-ipa
+          path: dist/*.ipa
+          retention-days: 14

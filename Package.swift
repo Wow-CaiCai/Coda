@@ -41,6 +41,9 @@ let package = Package(
     products: [
         .executable(name: "Coda", targets: ["CodaLauncher"]),
         .library(name: "CodaCore", targets: ["CodaCore"]),
+        // Live Activity model shared by CodaCore and the iOS lyrics widget
+        // extension, which must not link the whole of CodaCore.
+        .library(name: "CodaLiveActivity", targets: ["CodaLiveActivity"]),
     ],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.5"),
@@ -51,10 +54,21 @@ let package = Package(
             dependencies: [
                 .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
                 .target(name: "CodaObjC", condition: .when(platforms: [.macOS])),
+                "CodaLiveActivity",
             ],
             path: "Sources/Coda",
             exclude: ["Resources"],
             resources: [.copy("Features/Home/QishuiModeIcons"), .copy("Core/API/QishuiVerificationAssets")],
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+            ]
+        ),
+        // Dynamic Island / lock-screen lyrics: the ActivityAttributes type and
+        // palette shared with the CodaLyricsWidget extension (iOS only; the
+        // sources compile to an empty module on macOS).
+        .target(
+            name: "CodaLiveActivity",
+            path: "Sources/CodaLiveActivity",
             swiftSettings: [
                 .swiftLanguageMode(.v5),
             ]

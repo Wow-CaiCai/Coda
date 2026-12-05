@@ -1,0 +1,30 @@
+// LyricsWidget.xcconfig
+// Build settings of the CodaLyricsWidget extension (the Dynamic Island /
+// lock-screen lyrics Live Activity). Inherits the shared app identity and
+// version, then overrides what must differ from the app target.
+
+#include "Shared.xcconfig"
+
+// Product identity: the extension's bundle ID must be prefixed by the app's.
+PRODUCT_NAME = CodaLyricsWidget
+PRODUCT_BUNDLE_IDENTIFIER = $(CODA_BUNDLE_IDENTIFIER).lyricswidget
+INFOPLIST_KEY_CFBundleDisplayName = $(CODA_APP_NAME)
+
+// Partial Info.plist holding NSExtension; merged with the generated one.
+INFOPLIST_FILE = $(SRCROOT)/../Sources/iOS&iPadOS/LyricsWidget/Info.plist
+
+// No entitlements: local Live Activity updates need none, and keeping the
+// extension capability-free makes re-signing with personal certificates easier.
+CODE_SIGN_ENTITLEMENTS =
+
+// ActivityKit Live Activities start at iOS 16.1 (the app itself supports 16.0
+// and simply has no lyrics activity there).
+IPHONEOS_DEPLOYMENT_TARGET = 16.1
+
+// Orientation keys belong to the app, not to an extension.
+INFOPLIST_KEY_UISupportedInterfaceOrientations =
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad =
+
+// Embedded in the app's PlugIns folder, never installed on its own.
+SKIP_INSTALL = YES
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks @executable_path/../../Frameworks

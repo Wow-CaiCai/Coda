@@ -1,4 +1,4 @@
-# Manually triggered: builds an unsigned iOS IPA from the current branch and
+# Manually triggered (or on push to the fix branch): builds an unsigned iOS IPA from the current branch and
 # uploads it as a workflow artifact (no release, no tag needed).
 # The build steps mirror the "Build unsigned iOS IPA" step in release.yml.
 # The IPA is unsigned: re-sign it with your own tool (AltStore, SideStore,
@@ -7,6 +7,10 @@ name: Build iOS IPA
 
 on:
   workflow_dispatch:
+  # GitHub only offers "Run workflow" for workflows on the default branch,
+  # so pushes to the fix branch trigger a build too.
+  push:
+    branches: [dynamic-island-fix]
 
 permissions:
   contents: read

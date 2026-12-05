@@ -94,10 +94,11 @@ public final class LiveLyricsActivityController {
         // @Published fires in willSet, so every sink only schedules an
         // asynchronous rebuild that reads the settled values.
         player.$currentTrack
-            .map { $0?.id }
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                self?.scheduleUpdate(trackChanged: true)
+            .removeDuplicates { $0?.id == $1?.id }
+            .sink { [weak self] track in
+                // Use the emitted value: the property itself is not set yet.
+                self?.reloadArtwork(for: track)
+                self?.scheduleUpdate()
             }
             .store(in: &cancellables)
         player.$isPlaying
@@ -171,8 +172,7 @@ public final class LiveLyricsActivityController {
 
     /// Coalesces bursts of changes (a track change publishes several
     /// properties at once) into one rebuild ~150 ms later.
-    private func scheduleUpdate(trackChanged: Bool = false) {
-        if trackChanged { reloadArtwork() }
+    private func scheduleUpdate() {
         guard pendingUpdate == nil else { return }
         pendingUpdate = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
@@ -408,15 +408,20 @@ public final class LiveLyricsActivityController {
 
     // MARK: - Artwork
 
-    /// Loads a small thumbnail and the dominant color for the current track,
-    /// then pushes an update. Cleared immediately so the previous song's art
-    /// never shows next to the new title.
-    private func reloadArtwork() {
+    /// Loads a small thumbnail and the dominant color for `track`, then pushes
+    /// an update. Cleared immediately so the previous song's art never shows
+    /// next to the new title.
+    ///
+    /// The track comes from the `$currentTrack` publisher value, not from
+    /// `player.currentTrack`: @Published emits in willSet, so reading the
+    /// property inside the sink still returned the previous track and the
+    /// artwork never matched the song being shown.
+    private func reloadArtwork(for track: Track?) {
         artworkTask?.cancel()
         artworkData = nil
         tint = nil
-        artworkTrackID = player?.currentTrack?.id
-        guard let track = player?.currentTrack,
+        artworkTrackID = track?.id
+        guard let track,
               let url = track.album.picUrl?.resizedImageURL(200) else { return }
         artworkTask = Task { @MainActor [weak self] in
             guard let image = await ImageCache.shared.image(for: url),

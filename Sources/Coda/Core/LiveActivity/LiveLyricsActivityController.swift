@@ -5,22 +5,24 @@ import Combine
 import Foundation
 import UIKit
 
-/// What the lyrics Live Activity shows (Settings ▸ 灵动岛歌词).
+/// Which now-playing UI the Dynamic Island and lock screen show
+/// (Settings ▸ 灵动岛与锁屏). Exactly one of the two appears.
 enum LiveLyricsMode: String, CaseIterable, Identifiable {
-    /// No Live Activity; only the system now-playing pill.
+    /// The system now-playing UI only; no Live Activity.
     case off
-    /// Lyrics, progress and artwork, no buttons.
+    /// Coda's lyrics Live Activity (no buttons); the system UI is hidden.
     case lyrics
-    /// Lyrics plus previous / play-pause / next / like buttons (iOS 17+).
+    /// Coda's lyrics Live Activity with previous / play-pause / next / like
+    /// buttons (iOS 17+); the system UI is hidden.
     case lyricsAndControls
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .off: String(localized: "关闭")
-        case .lyrics: String(localized: "仅歌词")
-        case .lyricsAndControls: String(localized: "歌词与控制按钮")
+        case .off: String(localized: "系统播放器")
+        case .lyrics: String(localized: "Coda 歌词")
+        case .lyricsAndControls: String(localized: "Coda 歌词与控制按钮")
         }
     }
 }
@@ -81,6 +83,21 @@ public final class LiveLyricsActivityController {
     private var tint: UInt32?
 
     private init() {}
+
+    /// Whether Coda's lyrics Live Activity takes the place of the system
+    /// now-playing UI (Dynamic Island pill, lock-screen and Control Center card).
+    ///
+    /// With both present iOS shows two lock-screen cards with the same song and
+    /// squeezes the island into two minimal dots, so only one may appear. When
+    /// this is true PlayerService makes the audio session mixable, which is
+    /// the only way to keep iOS from treating Coda as the Now Playing app.
+    /// False on iOS 16.0 and when the user disabled Live Activities for Coda,
+    /// so there is always one of the two.
+    static var replacesSystemNowPlaying: Bool {
+        guard SettingsManager.shared.liveLyricsMode != .off else { return false }
+        guard #available(iOS 16.1, *) else { return false }
+        return ActivityAuthorizationInfo().areActivitiesEnabled
+    }
 
     // MARK: - Wiring
 

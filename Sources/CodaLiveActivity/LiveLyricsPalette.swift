@@ -7,8 +7,6 @@ import SwiftUI
 /// darkened artwork color, so the text stays light in every case and only the
 /// accent (progress bars, keyline, buttons) and banner background vary per song.
 public enum LiveLyricsPalette {
-    /// Fallback accent when no artwork tint is known (a warm coral).
-    private static let defaultAccent: UInt32 = 0xF0997B
 
     /// Splits 0xRRGGBB into 0...1 components.
     private static func components(_ rgb: UInt32) -> (Double, Double, Double) {
@@ -23,11 +21,14 @@ public enum LiveLyricsPalette {
         return Color(red: r * 0.3, green: g * 0.3, blue: b * 0.3)
     }
 
-    /// Accent for progress bars, keyline and buttons: the tint mixed 45 %
+    /// Accent for progress bars, keyline and buttons: the tint mixed 55 %
     /// toward white so it reads on black (Dynamic Island) and on `background`.
+    /// Without a tint (artwork not loaded yet) a neutral soft white, so the
+    /// UI never flashes an unrelated color.
     public static func accent(_ tint: UInt32?) -> Color {
-        let (r, g, b) = components(tint ?? defaultAccent)
-        return Color(red: r + (1 - r) * 0.45, green: g + (1 - g) * 0.45, blue: b + (1 - b) * 0.45)
+        guard let tint else { return Color.white.opacity(0.85) }
+        let (r, g, b) = components(tint)
+        return Color(red: r + (1 - r) * 0.55, green: g + (1 - g) * 0.55, blue: b + (1 - b) * 0.55)
     }
 
     /// Text color of a lyric line by voice (see `ContentState.voice`):

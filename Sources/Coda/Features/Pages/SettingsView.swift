@@ -96,8 +96,11 @@ struct SettingsView: View {
 
                 // Lyrics Live Activity (Dynamic Island + lock screen), driven by
                 // LiveLyricsActivityController. Needs iOS 16.1; buttons need iOS 17.
+                // Only one now-playing UI appears: picking Coda's lyrics also
+                // makes the audio session mixable so the system player hides
+                // (PlayerService.wantsMixableSession).
                 Section {
-                    Picker("灵动岛歌词", selection: $settings.liveLyricsMode) {
+                    Picker("显示内容", selection: $settings.liveLyricsMode) {
                         ForEach(LiveLyricsMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
                         }
@@ -108,7 +111,7 @@ struct SettingsView: View {
                 } header: {
                     Text("灵动岛与锁屏")
                 } footer: {
-                    Text("播放时在灵动岛和锁屏显示实时歌词，需 iOS 16.1 及以上，控制按钮需 iOS 17。需在前台开始播放后才会出现，并需在系统设置中允许 Coda 的实时活动。")
+                    Text("选择 Coda 歌词时，灵动岛和锁屏只显示 Coda 的实时歌词，系统播放器与控制中心播放卡片会隐藏，耳机线控也不可用。需 iOS 16.1 及以上，控制按钮需 iOS 17；在前台开始播放后出现，并需在系统设置中允许 Coda 的实时活动。")
                 }
                 #endif
 

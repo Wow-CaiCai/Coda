@@ -60,8 +60,10 @@ public final class LiveLyricsActivityController {
     /// The running `Activity<CodaLyricsActivityAttributes>`, type-erased so
     /// the stored property needs no availability annotation (iOS 16.0 target).
     private var activityBox: AnyObject?
-    /// Last state pushed, to skip no-op updates.
-    private var lastState: CodaLyricsActivityAttributes.ContentState?
+    /// Last state pushed, to skip no-op updates. Type-erased for the same
+    /// reason as `activityBox`: the ContentState type needs iOS 16.1, and a
+    /// stored property cannot carry an availability annotation.
+    private var lastState: AnyHashable?
     /// Pending coalesced update; non-nil means one is already scheduled.
     private var pendingUpdate: Task<Void, Never>?
     /// Fires an update when the current line ends and an interlude begins
@@ -195,8 +197,8 @@ public final class LiveLyricsActivityController {
             return
         }
         if let activity {
-            guard state != lastState else { return }
-            lastState = state
+            guard AnyHashable(state) != lastState else { return }
+            lastState = AnyHashable(state)
             Task {
                 if #available(iOS 16.2, *) {
                     await activity.update(ActivityContent(state: state, staleDate: nil))
@@ -227,7 +229,7 @@ public final class LiveLyricsActivityController {
                                                contentState: state, pushType: nil)
             }
             activity = started
-            lastState = state
+            lastState = AnyHashable(state)
             watch(started)
         } catch {
             print("Live Activity request failed: \(error)")

@@ -493,7 +493,7 @@
 "播放页常亮" = "Keep Screen On in Player";
 "停留在播放页时屏幕不会自动锁定" = "The screen won't auto-lock while the player is open";
 "允许与其他应用同时播放" = "Play Alongside Other Apps";
-"锁屏、控制中心与车载将不显示播放的歌曲" = "The lock screen, Control Center and CarPlay won't show the current song";
+"锁屏、控制中心、灵动岛与车载将不显示播放的歌曲" = "The lock screen, Control Center, Dynamic Island and CarPlay won't show the current song";
 "摇一摇切换横竖屏" = "Shake to Rotate";
 "开启系统竖排方向锁定时也可切换" = "Works even when Portrait Orientation Lock is on";
 "无法切换播放方式，请稍后重试" = "Couldn't change the playback mode. Try again later.";

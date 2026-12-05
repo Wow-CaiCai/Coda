@@ -1,0 +1,53 @@
+# Manually triggered: builds an unsigned iOS IPA from the current branch and
+# uploads it as a workflow artifact (no release, no tag needed).
+# The build steps mirror the "Build unsigned iOS IPA" step in release.yml.
+# The IPA is unsigned: re-sign it with your own tool (AltStore, SideStore,
+# TrollStore, a signing service, ...) before installing it.
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Same pinned Xcode as release.yml / ci.yml.
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build number = commit count, as in release.yml
+
+      - name: Check pinned Xcode
+        run: |
+          [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
+          xcodebuild -version
+
+      - name: Build unsigned iOS IPA
+        run: |
+          # Build number: commit count; version label: short commit hash.
+          BUILD_NUMBER=$(git rev-list --count HEAD)
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          mkdir -p "$RUNNER_TEMP/payload/Payload" dist
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/Coda-iOS-$(git rev-parse --short HEAD).ipa" Payload)
+          ls -la dist/
+
+      # Download it from the "Artifacts" section of the run page.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Coda-iOS-ipa
+          path: dist/*.ipa
+          retention-days: 14

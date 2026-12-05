@@ -73,13 +73,13 @@ struct SettingsView: View {
                     Toggle(isOn: $settings.mixWithOtherApps) {
                         VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                             Text("允许与其他应用同时播放")
-                            Text("锁屏、控制中心与车载将不显示播放的歌曲")
+                            Text("锁屏、控制中心、灵动岛与车载将不显示播放的歌曲")
                                 .font(Theme.Typography.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     .accessibilityLabel("允许与其他应用同时播放")
-                    .accessibilityHint("锁屏、控制中心与车载将不显示播放的歌曲")
+                    .accessibilityHint("锁屏、控制中心、灵动岛与车载将不显示播放的歌曲")
                     if UIDevice.current.userInterfaceIdiom == .phone {
                         Toggle(isOn: $settings.shakeToRotate) {
                             VStack(alignment: .leading, spacing: Theme.Spacing.tight) {

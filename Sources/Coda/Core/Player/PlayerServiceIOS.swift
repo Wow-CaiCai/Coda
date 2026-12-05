@@ -326,6 +326,17 @@ final class PlayerService: ObservableObject {
                 Task { @MainActor in self?.applyMixSetting() }
             }
 
+        // When the app goes to the background while music is playing,
+        // re-activate the session and republish Now Playing info so iOS keeps
+        // Coda as the Now Playing app and shows it in the Dynamic Island.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reassertNowPlayingForBackground()
+            }
+        }
+
         // Resume after interruptions (phone calls, WeChat voice messages, …).
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -406,6 +417,20 @@ final class PlayerService: ObservableObject {
             .playback, mode: .default,
             policy: mixing ? .default : .longFormAudio,
             options: mixing ? .mixWithOthers : [])
+    }
+
+    /// Keeps Coda as the system Now Playing app after it moves to the background.
+    ///
+    /// The Dynamic Island now-playing pill, the lock screen and Control Center
+    /// only show a non-mixable app whose session is active and which has
+    /// published nowPlayingInfo. This method reactivates the session and
+    /// republishes the current elapsed time and rate. It does nothing when
+    /// paused, and nothing when "mix with other apps" is on: a mixable session
+    /// is never shown by the system, by design.
+    private func reassertNowPlayingForBackground() {
+        guard isPlaying, !sessionMixesWithOthers else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        NowPlayingManager.shared.updateElapsed(progress, rate: 1)
     }
 
     private func applyMixSetting() {

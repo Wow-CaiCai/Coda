@@ -44,12 +44,20 @@ jobs:
         run: |
           # Build number: commit count; version label: short commit hash.
           BUILD_NUMBER=$(git rev-list --count HEAD)
-          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+          # Keep the full log; on failure surface the compiler errors as
+          # workflow annotations (readable on the run page without opening
+          # the raw log), then fail the step.
+          if ! xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/ios-dd" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            build
+            build > "$RUNNER_TEMP/build.log" 2>&1; then
+            grep -E "error:|error -|fatal error|BUILD FAILED|The following build commands failed" "$RUNNER_TEMP/build.log" \
+              | sort -u | head -40 | sed 's/^/::error::/'
+            tail -n 60 "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
           APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
           # Fail early if the lyrics Live Activity extension was not embedded.
           ls "$APP/PlugIns/CodaLyricsWidget.appex" >/dev/null

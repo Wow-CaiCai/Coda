@@ -386,6 +386,8 @@ final class PlayerService: ObservableObject {
             }
 
         NowPlayingManager.shared.attach(to: self)
+        // Dynamic Island / lock-screen lyrics Live Activity (iOS 16.1+).
+        LiveLyricsActivityController.shared.attach(to: self)
         AutoSourcePreference.shared.attach(to: self)
         networkObservation = DownloadManager.shared.$network.removeDuplicates().sink { [weak self] network in
             self?.networkState = network

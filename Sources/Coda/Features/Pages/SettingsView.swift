@@ -93,6 +93,23 @@ struct SettingsView: View {
                         .accessibilityHint("开启系统竖排方向锁定时也可切换")
                     }
                 }
+
+                // Lyrics Live Activity (Dynamic Island + lock screen), driven by
+                // LiveLyricsActivityController. Needs iOS 16.1; buttons need iOS 17.
+                Section {
+                    Picker("灵动岛歌词", selection: $settings.liveLyricsMode) {
+                        ForEach(LiveLyricsMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    if settings.liveLyricsMode != .off {
+                        Toggle("显示翻译", isOn: $settings.liveLyricsTranslation)
+                    }
+                } header: {
+                    Text("灵动岛与锁屏")
+                } footer: {
+                    Text("播放时在灵动岛和锁屏显示实时歌词，需 iOS 16.1 及以上，控制按钮需 iOS 17。需在前台开始播放后才会出现，并需在系统设置中允许 Coda 的实时活动。")
+                }
                 #endif
 
                 #if os(macOS)

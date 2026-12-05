@@ -141,6 +141,8 @@ final class SettingsManager: ObservableObject {
         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
         static let mixWithOtherApps = "settings.mixWithOtherApps"
         static let shakeToRotate = "settings.shakeToRotate"
+        static let liveLyricsMode = "settings.liveLyricsMode"
+        static let liveLyricsTranslation = "settings.liveLyricsTranslation"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let mainWindowAmbientBackground = "settings.showMainWindowAmbientBackground"
@@ -324,6 +326,18 @@ final class SettingsManager: ObservableObject {
     @Published var shakeToRotate: Bool {
         didSet { UserDefaults.standard.set(shakeToRotate, forKey: Keys.shakeToRotate) }
     }
+
+    /// What the Dynamic Island / lock-screen lyrics Live Activity shows.
+    /// Stored as the raw value; defaults to lyrics + controls.
+    @Published var liveLyricsMode: LiveLyricsMode {
+        didSet { UserDefaults.standard.set(liveLyricsMode.rawValue, forKey: Keys.liveLyricsMode) }
+    }
+
+    /// Show the lyric translation line in the Live Activity when the lyric
+    /// has one. Defaults to on.
+    @Published var liveLyricsTranslation: Bool {
+        didSet { UserDefaults.standard.set(liveLyricsTranslation, forKey: Keys.liveLyricsTranslation) }
+    }
     #endif
 
     /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
@@ -396,6 +410,9 @@ final class SettingsManager: ObservableObject {
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
+        liveLyricsMode = defaults.string(forKey: Keys.liveLyricsMode)
+            .flatMap(LiveLyricsMode.init(rawValue:)) ?? .lyricsAndControls
+        liveLyricsTranslation = defaults.object(forKey: Keys.liveLyricsTranslation) as? Bool ?? true
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         defaults.set(false, forKey: Keys.mainWindowAmbientBackground)

@@ -17,6 +17,9 @@ targets:
     platform: iOS
     sources:
       - path: "../Sources/iOS&iPadOS/CodaIOSApp.swift"
+      # Live Activity button intent; also compiled into CodaLyricsWidget (the
+      # system runs it in the app process, the widget needs the type).
+      - path: "../Sources/iOS&iPadOS/Shared/LiveLyricsControlIntent.swift"
       - path: CodaIOS/Assets.xcassets
         buildPhase: resources
       - path: ../ThirdPartyNotices
@@ -34,6 +37,8 @@ targets:
     dependencies:
       - package: Coda
         product: CodaCore
+      # Lyrics Live Activity extension, embedded in PlugIns.
+      - target: CodaLyricsWidget
     settings:
       base:
         # CODE_SIGN_ENTITLEMENTS is deliberately NOT set here. Target-level build
@@ -41,6 +46,34 @@ targets:
         # silently defeat the CarPlay overlay in Config/Shared.xcconfig. The
         # setting lives there instead, behind $(CODA_ENTITLEMENTS_FILE).
         ENABLE_PREVIEWS: YES
+        # Lets LiveLyricsControlIntent forward commands to CodaCore only in
+        # the app's copy of the file.
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) CODA_APP_TARGET"
+      configs:
+        Debug:
+          DEVELOPMENT_TEAM: 9ZGVJ862WJ
+        Release:
+          DEVELOPMENT_TEAM: M2DXV97G43
+  # Dynamic Island / lock-screen lyrics (ActivityKit Live Activity). Links only
+  # the small CodaLiveActivity library, never CodaCore (extension memory limit).
+  CodaLyricsWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.1"
+    sources:
+      - path: "../Sources/iOS&iPadOS/LyricsWidget"
+        excludes:
+          - Info.plist
+      - path: "../Sources/iOS&iPadOS/Shared/LiveLyricsControlIntent.swift"
+    configFiles:
+      Debug: "../Sources/iOS&iPadOS/Config/LyricsWidget.xcconfig"
+      Release: "../Sources/iOS&iPadOS/Config/LyricsWidget.xcconfig"
+    dependencies:
+      - package: Coda
+        product: CodaLiveActivity
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+    settings:
       configs:
         Debug:
           DEVELOPMENT_TEAM: 9ZGVJ862WJ

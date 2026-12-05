@@ -770,3 +770,13 @@
 "请求过于频繁，请稍后重试" = "Too many requests. Please retry later.";
 "音源服务器出错，请稍后重试" = "The source server had an error. Please retry later.";
 "返回的不是音频，请更换音源" = "The source didn’t return audio. Try another source.";
+
+/* Dynamic Island / lock-screen lyrics Live Activity settings */
+"仅歌词" = "Lyrics only";
+"歌词与控制按钮" = "Lyrics and controls";
+"灵动岛歌词" = "Live lyrics";
+"显示翻译" = "Show translation";
+"灵动岛与锁屏" = "Dynamic Island and lock screen";
+"播放时在灵动岛和锁屏显示实时歌词，需 iOS 16.1 及以上，控制按钮需 iOS 17。需在前台开始播放后才会出现，并需在系统设置中允许 Coda 的实时活动。" = "Shows synced lyrics in the Dynamic Island and on the lock screen while playing. Requires iOS 16.1 or later; controls require iOS 17. Appears after playback starts with Coda in the foreground, and Live Activities must be allowed for Coda in Settings.";
+"控制 Coda 播放" = "Control Coda playback";
+"命令" = "Command";

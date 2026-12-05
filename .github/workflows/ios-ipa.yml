@@ -33,6 +33,13 @@ jobs:
           [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
           xcodebuild -version
 
+      # The checked-in CodaIOS.xcodeproj predates the CodaLyricsWidget
+      # extension (Dynamic Island lyrics); regenerate it from ios/project.yml.
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+
       - name: Build unsigned iOS IPA
         run: |
           # Build number: commit count; version label: short commit hash.
@@ -44,6 +51,8 @@ jobs:
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             build
           APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          # Fail early if the lyrics Live Activity extension was not embedded.
+          ls "$APP/PlugIns/CodaLyricsWidget.appex" >/dev/null
           mkdir -p "$RUNNER_TEMP/payload/Payload" dist
           cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
           (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/Coda-iOS-$(git rev-parse --short HEAD).ipa" Payload)

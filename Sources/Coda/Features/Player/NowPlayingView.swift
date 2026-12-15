@@ -1798,6 +1798,11 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         if showsLyricsAdjustment {
             lyricsTimingControls
         }
+        #if os(iOS)
+        Divider()
+        SleepTimerMenu(player: player)
+        #endif
+        Divider()
         TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
         Divider()
         if track.album.id != 0 {

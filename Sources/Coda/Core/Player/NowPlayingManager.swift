@@ -19,6 +19,12 @@ final class NowPlayingManager {
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
     private var elapsedAnchor: (elapsed: TimeInterval, rate: Double, uptime: TimeInterval)?
+    #if os(iOS)
+    private var baseTitle: String = ""
+    private var baseArtist: String = ""
+    private var baseAlbum: String = ""
+    private var appliedLyricLine: String?
+    #endif
 
     private init() {}
 
@@ -130,6 +136,18 @@ final class NowPlayingManager {
                 }
             }
             .store(in: &playbackStateCancellables)
+
+        #if os(iOS)
+        Publishers.CombineLatest3(
+            player.lyricsCursor.$activeIndex.removeDuplicates(),
+            player.$lyrics,
+            SettingsManager.shared.$showLockScreenLyrics.removeDuplicates()
+        )
+        .sink { [weak self] activeIndex, lyrics, enabled in
+            self?.refreshLockScreenLyric(activeIndex: activeIndex, lyrics: lyrics, enabled: enabled)
+        }
+        .store(in: &playbackStateCancellables)
+        #endif
     }
 
     /// Reflects the current track's hearted state on the like command.
@@ -143,6 +161,12 @@ final class NowPlayingManager {
     }
 
     func updateMetadata(for track: Track, duration: TimeInterval) {
+        #if os(iOS)
+        baseTitle = track.name
+        baseArtist = track.artistNames
+        baseAlbum = track.album.name
+        appliedLyricLine = nil
+        #endif
         info = [
             MPMediaItemPropertyTitle: track.name,
             MPMediaItemPropertyArtist: track.artistNames,
@@ -154,6 +178,16 @@ final class NowPlayingManager {
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
+        #if os(iOS)
+        if let line = lockScreenLyricLine(
+            activeIndex: player?.lyricsCursor.activeIndex,
+            lyrics: player?.lyrics,
+            enabled: SettingsManager.shared.showLockScreenLyrics
+        ) {
+            appliedLyricLine = line
+            applyLockScreenLyricFields(line)
+        }
+        #endif
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = .playing
         elapsedAnchor = (0.0, 1.0, ProcessInfo.processInfo.systemUptime)
@@ -204,6 +238,10 @@ final class NowPlayingManager {
         #if os(iOS)
         animatedArtworkTask?.cancel()
         animatedArtworkTask = nil
+        baseTitle = ""
+        baseArtist = ""
+        baseAlbum = ""
+        appliedLyricLine = nil
         #endif
         info = [:]
         elapsedAnchor = nil
@@ -213,6 +251,44 @@ final class NowPlayingManager {
     }
 
     #if os(iOS)
+    private func lockScreenLyricLine(activeIndex: Int?, lyrics: ParsedLyrics?, enabled: Bool) -> String? {
+        guard enabled,
+              let lines = lyrics?.lines,
+              let index = activeIndex,
+              lines.indices.contains(index) else {
+            return nil
+        }
+        let text = lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    private func applyLockScreenLyricFields(_ line: String?) {
+        if let line {
+            info[MPMediaItemPropertyTitle] = line
+            info[MPMediaItemPropertyArtist] = baseArtist.isEmpty ? baseTitle : "\(baseTitle) — \(baseArtist)"
+            info.removeValue(forKey: MPMediaItemPropertyAlbumTitle)
+        } else {
+            info[MPMediaItemPropertyTitle] = baseTitle
+            info[MPMediaItemPropertyArtist] = baseArtist
+            info[MPMediaItemPropertyAlbumTitle] = baseAlbum
+        }
+    }
+
+    private func refreshLockScreenLyric(activeIndex: Int?, lyrics: ParsedLyrics?, enabled: Bool) {
+        guard !info.isEmpty, let player else { return }
+        let line = lockScreenLyricLine(activeIndex: activeIndex, lyrics: lyrics, enabled: enabled)
+        guard line != appliedLyricLine else { return }
+        appliedLyricLine = line
+        applyLockScreenLyricFields(line)
+        // Keep elapsed time fresh so reassigning nowPlayingInfo never jumps the lock-screen scrubber.
+        let elapsed = player.livePlaybackTime
+        let rate = player.isPlaying ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+        elapsedAnchor = (elapsed, rate, ProcessInfo.processInfo.systemUptime)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
     @available(iOS 26.0, *)
     private func startAnimatedArtworkTask(for track: Track) {
         let supportedKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys

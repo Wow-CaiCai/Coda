@@ -106,10 +106,15 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
             return
         }
         if let totalLength {
-            guard totalLength == chunk.totalLength, validator == chunk.validator else {
+            guard totalLength == chunk.totalLength else {
                 finish(.failure(URLError(.resourceUnavailable)))
                 return
             }
+            if let existing = validator, let incoming = chunk.validator, existing != incoming {
+                finish(.failure(URLError(.resourceUnavailable)))
+                return
+            }
+            if validator == nil { validator = chunk.validator }
         } else {
             totalLength = chunk.totalLength
             validator = chunk.validator

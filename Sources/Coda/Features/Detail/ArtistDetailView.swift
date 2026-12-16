@@ -184,7 +184,8 @@ struct ArtistDetailView: View {
         // A paged horizontal shelf on every width, like the album shelves below.
         MusicTrackPanel(tracks: hotSongs, scrollsHorizontally: true,
                         showsHorizontalPanel: false, source: .artist(artistID),
-                                  context: artist.map { .artist(id: artistID, name: $0.name) })
+                        context: artist.map { .artist(id: artistID, name: $0.name) },
+                        showsLikeButton: true)
     }
 
     private var provider: MusicProvider { account.provider(for: artistID) }
@@ -387,7 +388,8 @@ struct ArtistSectionView: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 if section == .songs {
                     MusicTrackPanel(tracks: songs, source: .artist(artistID),
-                                    context: artistName.map { .artist(id: artistID, name: $0) })
+                                    context: artistName.map { .artist(id: artistID, name: $0) },
+                                    showsLikeButton: true)
                 } else {
                     CardGrid(compactColumns: section == .similar ? 3 : 2) {
                         if section == .similar {

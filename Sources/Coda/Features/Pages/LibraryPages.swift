@@ -111,7 +111,7 @@ private struct RecentsList: View {
                     rowIDs: displayed.map(\.id),
                     context: .recents,
                     showsLikeButton: false,
-                    showsAlbumSubtitle: false,
+                    showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
                     showsMoreMenu: true
                 )
             }
@@ -302,7 +302,7 @@ private struct CloudList: View {
                     source: .cloud,
                     context: .cloud,
                     showsLikeButton: false,
-                    showsAlbumSubtitle: false,
+                    showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
                     showsMoreMenu: true,
                     onDeleteFromCloud: uploadTargets.isEmpty ? nil : { track in
                         guard deletingIDs.isEmpty, track.provider.supports(.cloudChanges) else { return }

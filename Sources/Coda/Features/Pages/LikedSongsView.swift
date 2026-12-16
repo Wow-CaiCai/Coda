@@ -105,7 +105,7 @@ struct LikedSongsView: View {
                     context: single.map { .playlist(id: $0.summary.id, name: $0.summary.name) },
                     playbackQueue: queue,
                     showsLikeButton: false,
-                    showsAlbumSubtitle: false,
+                    showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
                     showsMoreMenu: true
                 )
             }

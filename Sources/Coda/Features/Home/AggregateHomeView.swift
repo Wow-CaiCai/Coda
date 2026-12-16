@@ -597,7 +597,7 @@ private struct AggregateSongsPage: View {
                 MusicTrackPanel(
                     tracks: displayed,
                     showsLikeButton: true,
-                    showsAlbumSubtitle: false,
+                    showsAlbumSubtitle: !usesPhoneHeader,
                     showsMoreMenu: true,
                     recommendationContext: isDaily && page.provider.supports(.recommendationFeedback) ? .daily : nil,
                     onRecommendationReduced: { home?.replaceDaily($0, with: $1) }

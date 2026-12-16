@@ -205,6 +205,7 @@ final class AutoMixPlaybackCoordinator {
         let generation = preparationGeneration
         let incoming = plannedTransition.context.source
         if plannedTransition.plan.isGapless,
+           incoming.source.url.isFileURL || incoming.streamCache == nil,
            self.engine.queueGapless(incoming.source, identifier: plannedTransition.context.incoming.id) {
             // Single-engine sample-accurate gapless: incoming plays directly inside
             // the active AudioPlayer's ring buffer (0ms gap, zero extra AVAudioEngine).

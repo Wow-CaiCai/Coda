@@ -14,8 +14,9 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         let contentType: String?
     }
 
-    private let queue = DispatchQueue(label: "coda.streaming-cache.write", qos: .utility)
+    private let queue = DispatchQueue(label: "coda.streaming-cache.write", qos: .userInitiated)
     private var handle: FileHandle?
+    private var currentWriteOffset: Int64 = -1
     private var committedReadHandle: FileHandle?
     private var committedTotalLength: Int64?
     private let maximumBytes: Int64
@@ -67,8 +68,10 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
             do {
                 try handle.seek(toOffset: UInt64(offset))
                 guard let data = try handle.read(upToCount: count), !data.isEmpty else { return nil }
+                currentWriteOffset = offset + Int64(data.count)
                 return CachedAudioSlice(data: data, totalLength: totalLength)
             } catch {
+                currentWriteOffset = -1
                 return nil
             }
         }
@@ -114,8 +117,11 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         }
         do {
             guard let handle else { return }
-            try handle.seek(toOffset: UInt64(chunk.offset))
+            if currentWriteOffset != chunk.offset {
+                try handle.seek(toOffset: UInt64(chunk.offset))
+            }
             try handle.write(contentsOf: chunk.data)
+            currentWriteOffset = chunk.offset + Int64(chunk.data.count)
             ranges.recordCached(chunk.offset..<(chunk.offset + Int64(chunk.data.count)))
             if let onProgress, chunk.totalLength > 0 {
                 let fraction = min(1.0, max(0.0, Double(ranges.cachedByteCount) / Double(chunk.totalLength)))

@@ -115,8 +115,63 @@ class AudioEntry {
         seekTableLock.withLock { seekTableCollector.table }
     }
 
+    // Some fragmented MP4s with roll recovery metadata report just the first
+    // fragment in PacketTableInfo. Check the top-level SegmentIndexBox before
+    // using that frame count for gapless trimming. Only the source queue scans.
+    private var mp4Prefix = Data()
+    private var mp4Offset = 0
+    private var scanningMP4 = true
+    private(set) var segmentTimes: (first: Double, total: Double)?
+
+    private func readSegmentIndex(_ bytes: Data) {
+        guard scanningMP4 else { return }
+        let limit = 64 * 1024
+        mp4Prefix.append(bytes.prefix(limit - mp4Prefix.count))
+        defer {
+            if !scanningMP4 || mp4Prefix.count == limit {
+                scanningMP4 = false
+                mp4Prefix = Data()
+            }
+        }
+        func u32(_ index: Int) -> Int {
+            Int(mp4Prefix.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: index, as: UInt32.self).bigEndian })
+        }
+        while mp4Offset + 8 <= mp4Prefix.count {
+            let offset = mp4Offset
+            let size = u32(offset), type = u32(offset + 4)
+            guard size >= 8, size <= limit - offset, type != Atoms.mdat, type != Atoms.fourCcToInt("moof") else {
+                scanningMP4 = false
+                return
+            }
+            guard offset + size <= mp4Prefix.count else { return }
+            mp4Offset += size
+            guard type == Atoms.fourCcToInt("sidx") else { continue }
+            scanningMP4 = false
+            guard size >= 32, mp4Prefix[offset + 8] <= 1 else { return }
+            let scale = Double(u32(offset + 16))
+            let header = mp4Prefix[offset + 8] == 0 ? 32 : 40
+            guard scale > 0, size >= header else { return }
+            let count = u32(offset + header - 4) & 0xffff
+            guard count > 1, size == header + count * 12 else { return }
+            let start = offset + header
+            var total = 0
+            for index in 0..<count {
+                let reference = start + index * 12
+                let duration = u32(reference + 4)
+                guard (1..<0x80000000).contains(u32(reference)), duration > 0 else { return }
+                total += duration
+            }
+            lock.withLock { segmentTimes = (Double(u32(start + 4)) / scale, Double(total) / scale) }
+            return
+        }
+    }
+
     /// Bytes just delivered by the source, in order.
     func noteStreamBytes(_ data: Data) {
+        if audioFileHint == kAudioFileMPEG4Type || audioFileHint == kAudioFileM4AType {
+            readSegmentIndex(data)
+            return
+        }
         guard audioFileHint == kAudioFileFLACType else { return }
         seekTableLock.withLock {
             if seekTableCollector.isCollecting { seekTableCollector.append(data) }
@@ -164,6 +219,10 @@ class AudioEntry {
             let duration = Double(table.mNumberValidFrames) / audioStreamFormat.mSampleRate
             lock.unlock()
             return duration
+        }
+        if let segmentTimes {
+            lock.unlock()
+            return segmentTimes.total
         }
         if let audioDataPacketOffset = audioStreamState.dataPacketOffset {
             let framesPerPacket = UInt64(audioStreamFormat.mFramesPerPacket)

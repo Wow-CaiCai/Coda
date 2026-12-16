@@ -264,6 +264,15 @@ final class AudioFileStreamProcessor {
         var size = UInt32(MemoryLayout.size(ofValue: table))
         guard AudioFileStreamGetProperty(fileStream, kAudioFileStreamProperty_PacketTableInfo, &size, &table) == noErr else { return }
         entry.lock.lock()
+        // A fragment-local count is not an end-of-file boundary. Keep AAC
+        // priming and leave the end to the stream, including after a seek.
+        // PacketTableInfo counts frames in the original DataFormat. For
+        // HE-AAC, FormatList can select a decoder at twice that sample rate.
+        let rate = Double(entry.sampleRate)
+        if let times = entry.segmentTimes, rate > 0, table.mNumberValidFrames > 0,
+           abs(Double(table.mNumberValidFrames) - times.first * rate) <= 1 {
+            table.mNumberValidFrames = 0
+        }
         entry.audioStreamState.packetTableInfo = table
         let beginsAtStart = entry.seekTime == 0 && entry.framesState.queued == 0
         entry.lock.unlock()

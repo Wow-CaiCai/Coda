@@ -138,13 +138,12 @@ final class NowPlayingManager {
             .store(in: &playbackStateCancellables)
 
         #if os(iOS)
-        Publishers.CombineLatest3(
+        Publishers.CombineLatest(
             player.lyricsCursor.$activeIndex.removeDuplicates(),
-            player.$lyrics,
-            SettingsManager.shared.$showLockScreenLyrics.removeDuplicates()
+            player.$lyrics
         )
-        .sink { [weak self] activeIndex, lyrics, enabled in
-            self?.refreshLockScreenLyric(activeIndex: activeIndex, lyrics: lyrics, enabled: enabled)
+        .sink { [weak self] activeIndex, lyrics in
+            self?.refreshLockScreenLyric(activeIndex: activeIndex, lyrics: lyrics, enabled: true)
         }
         .store(in: &playbackStateCancellables)
         #endif
@@ -182,7 +181,7 @@ final class NowPlayingManager {
         if let line = lockScreenLyricLine(
             activeIndex: player?.lyricsCursor.activeIndex,
             lyrics: player?.lyrics,
-            enabled: SettingsManager.shared.showLockScreenLyrics
+            enabled: true
         ) {
             appliedLyricLine = line
             applyLockScreenLyricFields(line)

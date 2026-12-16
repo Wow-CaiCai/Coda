@@ -77,7 +77,7 @@ struct DownloadedMusicView: View {
                     tracks: visible,
                     source: .none,
                     showsLikeButton: false,
-                    showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
+                    showsAlbumSubtitle: false,
                     showsMoreMenu: !isSelecting,
                     selection: isSelecting ? $selectedIDs : nil
                 )

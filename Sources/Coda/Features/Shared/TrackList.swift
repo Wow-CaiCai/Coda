@@ -221,7 +221,6 @@ struct TrackRow: View {
                 if showsSubtitleLine {
                     HStack(spacing: Theme.Spacing.tight + 2) {
                         if showsPlatformMarks { PlatformMarkRow(providers: versions.map(\.provider), size: 14) }
-                        localAudioStatusIcon
                         if showsAlbumSubtitle, !track.album.name.isEmpty {
                             Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
                                 .font(Theme.Typography.secondary)
@@ -491,8 +490,14 @@ struct TrackRow: View {
                 // Keep download confirmation and in-flight button state bound
                 // to their original song without replacing the whole row.
                 .id(track.id)
+            if !downloadState.isDownloaded && downloadState.isCached {
+                localAudioStatusIcon
+            }
             #else
             TrackDownloadButton(track: track, state: downloadState, isVisible: false, showsCompleted: false)
+            if !showsMoreMenu {
+                localAudioStatusIcon
+            }
             #endif
             if !showsMoreMenu && showsLikeButton {
                 TrackRowFavoriteIcon(track: track)
@@ -523,6 +528,9 @@ struct TrackRow: View {
                 if showsLikeButton {
                     TrackRowFavoriteIcon(track: track)
                 }
+                #if os(iOS)
+                localAudioStatusIcon
+                #endif
                 moreMenuButton
             } else if showsDuration {
                 // End the duration and its playback replacement on the row's

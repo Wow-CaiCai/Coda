@@ -9,6 +9,15 @@ struct AutoMixSettingsSection: View {
 
     var body: some View {
         Section {
+            Toggle(isOn: $settings.gaplessPlaybackEnabled) {
+                caption(String(localized: "无缝播放"), detail: String(localized: "提前预载下一首实现零停顿切歌，开启时自动关闭 AutoMix。"))
+            }
+            .accessibilityIdentifier("gaplessPlaybackEnabled")
+        } header: {
+            SettingsPageHeader("歌曲过渡")
+        }
+
+        Section {
             Toggle(isOn: $settings.automixEnabled) {
                 caption("AutoMix", detail: String(localized: "在歌曲之间平滑过渡，不再生硬切歌。"))
             }
@@ -34,11 +43,11 @@ struct AutoMixSettingsSection: View {
                 }
                 Button("恢复默认设置") { preferences.reset() }
             }
-        } header: {
-            SettingsPageHeader("AutoMix")
         } footer: {
             if settings.automixEnabled {
                 Text(footer)
+            } else if settings.gaplessPlaybackEnabled {
+                Text("当前已开启「无缝播放」，开启 AutoMix 将自动关闭无缝播放。")
             }
         }
     }

@@ -49,7 +49,7 @@ struct DailySongsView: View {
                     source: .daily,
                     context: .daily,
                     showsLikeButton: true,
-                    showsAlbumSubtitle: !usesPhoneHeader,
+                    showsAlbumSubtitle: false,
                     showsMoreMenu: true,
                     recommendationContext: account.provider.supports(.recommendationFeedback) ? .daily : nil,
                     onRecommendationReduced: { rejected, replacement in

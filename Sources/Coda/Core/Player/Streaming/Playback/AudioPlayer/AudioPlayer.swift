@@ -315,7 +315,8 @@ open class AudioPlayer {
     /// Queues the specified URL
     ///
     /// - Parameter url: A `URL` specifying the audio content to be played.
-    public func queue(url: URL) {
+    @discardableResult
+    public func queue(url: URL) -> AudioEntryId {
         queue(url: url, headers: [:])
     }
 
@@ -356,13 +357,43 @@ open class AudioPlayer {
         }
     }
 
+    /// Removes all queued upcoming/buffering entries without disturbing the currently playing entry.
+    public func clearQueuedEntries() {
+        var readingToClose: AudioEntry?
+        serializationQueue.sync {
+            for item in entriesQueue.items(type: .upcoming) {
+                entriesQueue.remove(item: item, type: .upcoming)
+            }
+            for item in entriesQueue.items(type: .buffering) {
+                entriesQueue.remove(item: item, type: .buffering)
+                item.delegate = nil
+                item.close()
+            }
+            playerContext.entriesLock.lock()
+            if let reading = playerContext.audioReadingEntry,
+               reading !== playerContext.audioPlayingEntry {
+                readingToClose = reading
+                playerContext.audioReadingEntry = nil
+            }
+            playerContext.entriesLock.unlock()
+        }
+        if let readingToClose {
+            sourceQueue.async {
+                readingToClose.delegate = nil
+                readingToClose.close()
+            }
+        }
+    }
+
     /// Queues the specified URL
     ///
     /// - Parameter url: A `URL` specifying the audio content to be played.
     /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
-    public func queue(url: URL, headers: [String: String], after afterUrl: URL? = nil) {
+    @discardableResult
+    public func queue(url: URL, headers: [String: String], after afterUrl: URL? = nil) -> AudioEntryId {
         let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
         queue(audioEntry: audioEntry, after: afterUrl)
+        return audioEntry.id
     }
 
     /// Queues the specified URLs
@@ -551,7 +582,7 @@ open class AudioPlayer {
                 playingEntry.resume()
             }
             playerRenderProcessor.setGain(0, rampDuration: 0)
-            playerRenderProcessor.setGain(1, rampDuration: 0.012)
+            playerRenderProcessor.setGain(1, rampDuration: 0.025)
             startPlayer(resetBuffers: false)
             shouldProcessSource = true
         }
@@ -831,7 +862,9 @@ open class AudioPlayer {
             if entriesQueue.count(for: .upcoming) > 0 {
                 let entry = entriesQueue.dequeue(type: .upcoming)
                 let shouldStartPlaying = playerContext.audioPlayingEntry == nil
-                playerContext.setInternalState(to: .waitingForData)
+                if shouldStartPlaying {
+                    playerContext.setInternalState(to: .waitingForData)
+                }
                 setCurrentReading(entry: entry, startPlaying: shouldStartPlaying, shouldClearQueue: false)
             } else if playerContext.audioPlayingEntry == nil {
                 if playerContext.internalState != .stopped {
@@ -936,7 +969,10 @@ open class AudioPlayer {
                 }
             }
             if !isPlayingSameItemProbablySeek {
-                playerContext.setInternalState(to: .waitingForData)
+                let nextHasBufferedFrames = nextEntry.lock.withLock { nextEntry.framesState.queued > 0 }
+                if entry == nil || !nextHasBufferedFrames {
+                    playerContext.setInternalState(to: .waitingForData)
+                }
 
                 asyncOnMain { [weak self] in
                     guard let self = self else { return }

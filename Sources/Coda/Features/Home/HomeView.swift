@@ -568,7 +568,7 @@ private struct HomeToplistPreview: View, Equatable {
                     ForEach(Array(tracks.prefix(10).enumerated()), id: \.element.id) { index, track in
                         TrackRow(track: track, index: index + 1, style: .likedMusic,
                                  showsLikeButton: false,
-                                 showsAlbumSubtitle: true,
+                                 showsAlbumSubtitle: false,
                                  chartRank: index + 1, previousChartRank: previousRanks[track.id],
                                  chartGrowthRatio: growthRatios[track.id]) {
                             onPlay(track, tracks)

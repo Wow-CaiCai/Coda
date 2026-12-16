@@ -173,7 +173,7 @@ struct MusicTrackPanel: View {
     var playbackQueue: [Track]?
     var style: TrackRowStyle = .likedMusic
     var showsLikeButton = false
-    var showsAlbumSubtitle = true
+    var showsAlbumSubtitle = false
     var showsMoreMenu = false
     var omittedArtistName: String? = nil
     var showsRowSeparators: Bool? = nil

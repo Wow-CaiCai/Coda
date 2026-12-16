@@ -241,6 +241,7 @@ final class SettingsManager: ObservableObject {
         static let autoCheckUpdates = "settings.autoCheckUpdates"
         static let desktopLyrics = "settings.showDesktopLyrics"
         static let automix = "settings.automixEnabled"
+        static let gaplessPlayback = "settings.gaplessPlayback"
         /// Removed with the old macOS AutoMix stack, deleted at launch.
         static let legacyAutoMixKeys = [
             "settings.automixTransitions", "settings.automixOrder",
@@ -250,7 +251,6 @@ final class SettingsManager: ObservableObject {
         static let motionCover = "settings.motionCover"
         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
         static let mixWithOtherApps = "settings.mixWithOtherApps"
-        static let showLockScreenLyrics = "settings.showLockScreenLyrics"
         static let shakeToRotate = "settings.shakeToRotate"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
@@ -480,7 +480,25 @@ final class SettingsManager: ObservableObject {
     /// AutoMix analyzes the upcoming track's audio, which costs CPU and,
     /// for streamed tracks, an extra download.
     @Published var automixEnabled: Bool {
-        didSet { RunLog.setting("AutoMix", oldValue, automixEnabled); UserDefaults.standard.set(automixEnabled, forKey: Keys.automix) }
+        didSet {
+            RunLog.setting("AutoMix", oldValue, automixEnabled)
+            UserDefaults.standard.set(automixEnabled, forKey: Keys.automix)
+            if automixEnabled && gaplessPlaybackEnabled {
+                gaplessPlaybackEnabled = false
+            }
+        }
+    }
+
+    /// Preloads the next song onto the standby deck shortly before the current
+    /// track ends for zero-gap playback. Mutually exclusive with AutoMix.
+    @Published var gaplessPlaybackEnabled: Bool {
+        didSet {
+            RunLog.setting("无缝播放", oldValue, gaplessPlaybackEnabled)
+            UserDefaults.standard.set(gaplessPlaybackEnabled, forKey: Keys.gaplessPlayback)
+            if gaplessPlaybackEnabled && automixEnabled {
+                automixEnabled = false
+            }
+        }
     }
 
     #if os(iOS)
@@ -493,10 +511,6 @@ final class SettingsManager: ObservableObject {
     /// app as the Now Playing app, so the lock screen and CarPlay lose the song.
     @Published var mixWithOtherApps: Bool {
         didSet { RunLog.setting("与其他应用同时播放", oldValue, mixWithOtherApps); UserDefaults.standard.set(mixWithOtherApps, forKey: Keys.mixWithOtherApps) }
-    }
-
-    @Published var showLockScreenLyrics: Bool {
-        didSet { RunLog.setting("锁屏歌词", oldValue, showLockScreenLyrics); UserDefaults.standard.set(showLockScreenLyrics, forKey: Keys.showLockScreenLyrics) }
     }
 
     /// Match albums with Apple Music's motion artwork and fill the iPhone
@@ -588,12 +602,15 @@ final class SettingsManager: ObservableObject {
         Keys.legacySourceKeys.forEach(defaults.removeObject(forKey:))
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
-        automixEnabled = defaults.object(forKey: Keys.automix) as? Bool ?? false
+        let storedAutoMix = defaults.object(forKey: Keys.automix) as? Bool ?? false
+        automixEnabled = storedAutoMix
+        gaplessPlaybackEnabled = storedAutoMix
+            ? false
+            : (defaults.object(forKey: Keys.gaplessPlayback) as? Bool ?? false)
         Keys.legacyAutoMixKeys.forEach(defaults.removeObject(forKey:))
         #if os(iOS)
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
-        showLockScreenLyrics = defaults.object(forKey: Keys.showLockScreenLyrics) as? Bool ?? true
         motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif

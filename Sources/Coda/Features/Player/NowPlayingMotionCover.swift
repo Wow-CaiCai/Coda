@@ -114,7 +114,7 @@ struct NowPlayingMotionCover: View {
     }
 }
 
-private struct LoopingVideo: UIViewRepresentable {
+struct LoopingVideo: UIViewRepresentable {
     let url: URL
     let playing: Bool
     let onReady: () -> Void

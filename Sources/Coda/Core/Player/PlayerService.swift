@@ -1625,8 +1625,17 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Advancing
 
+    private var isManualGaplessPromote = false
+
     private func advanceToNext(userInitiated: Bool) {
         if pendingQishuiScene != nil { cancelQishuiFeedLoad() }
+        if userInitiated, isPlaying, SettingsManager.shared.gaplessPlaybackEnabled,
+           let target = autoMixTarget() {
+            isManualGaplessPromote = true
+            let promoted = autoMix.promotePreparedIfReady(for: target.id, wantsPlayback: true)
+            isManualGaplessPromote = false
+            if promoted { return }
+        }
         let step = PlaybackAdvancePlan.next(
             queueCount: activeQueue.count, currentIndex: currentIndex,
             hasPlayNext: !playNextList.isEmpty, isFM: isFMMode,
@@ -1701,7 +1710,7 @@ final class PlayerService: ObservableObject {
 
     private func handleItemEnded() {
         PlaybackDiagnostics.note("ended \(currentTrack?.id ?? 0) at=\(Int(progress)) playing=\(isPlaying) app=\(Self.appStateName)")
-        scrobbleIfNeeded(completed: true)
+        scrobbleIfNeeded(completed: !isManualGaplessPromote)
 
         if sleepTimer.consumeEndOfCurrentTrack() {
             progress = duration
@@ -2218,6 +2227,7 @@ final class PlayerService: ObservableObject {
                 onCompleted: { [weak self] in
                     guard let self, self.currentTrack?.id == track.id else { return }
                     self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
                     if self.localAudioPlaybackKind == nil {
                         self.localAudioPlaybackKind = .cached
                     }
@@ -2620,10 +2630,17 @@ final class PlayerService: ObservableObject {
             self.autoMixStatus.end()
             self.releaseOutgoingResources()
         }
-        autoMixSettingObservation = SettingsManager.shared.$automixEnabled
-            .removeDuplicates().dropFirst().sink { [weak self] enabled in
-                if !enabled { self?.cancelAutoMixPreparation() }
+        autoMixSettingObservation = Publishers.CombineLatest(
+            SettingsManager.shared.$automixEnabled.removeDuplicates(),
+            SettingsManager.shared.$gaplessPlaybackEnabled.removeDuplicates()
+        )
+        .dropFirst()
+        .sink { [weak self] automixOn, gaplessOn in
+            self?.cancelAutoMixPreparation()
+            if automixOn || gaplessOn {
+                self?.prepareAutoMixIfNeeded()
             }
+        }
     }
 
     /// The song the player would move to on its own, when a hand-over into it
@@ -2641,7 +2658,9 @@ final class PlayerService: ObservableObject {
 
     private func prepareAutoMixIfNeeded() {
         guard let track = currentTrack, let url = currentAudioURL else { return }
-        let enabled = SettingsManager.shared.automixEnabled && !isSwitchingAudioQuality && pendingSeek == nil
+        let automixOn = SettingsManager.shared.automixEnabled
+        let gaplessOn = !automixOn && SettingsManager.shared.gaplessPlaybackEnabled
+        let enabled = (automixOn || gaplessOn) && !isSwitchingAudioQuality && pendingSeek == nil
         let target = enabled ? autoMixTarget() : nil
         guard let target else {
             cancelAutoMixPreparation()
@@ -2657,7 +2676,8 @@ final class PlayerService: ObservableObject {
             outgoingDuration: duration,
             outgoingProgress: livePlaybackTime,
             incoming: target,
-            configuration: AutoMixPreferences.shared.configuration)
+            configuration: AutoMixPreferences.shared.configuration,
+            gaplessOnly: gaplessOn)
     }
 
     /// Drops a preparation that has not started; a running hand-over goes on.
@@ -2746,7 +2766,19 @@ final class PlayerService: ObservableObject {
                 servedQuality: served,
                 source: external.map { AudioCacheSource.external($0.displayName) } ?? .netease,
                 servedBitrate: external?.bitrate,
-                origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current))
+                origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current),
+                onProgress: { [weak self] progress in
+                    guard let self, self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = progress
+                },
+                onCompleted: { [weak self] in
+                    guard let self, self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
+                    if self.localAudioPlaybackKind == nil {
+                        self.localAudioPlaybackKind = .cached
+                    }
+                })
         }
         return incoming
     }
@@ -2789,13 +2821,21 @@ final class PlayerService: ObservableObject {
         }
         PlaybackDiagnostics.note("automix handoff \(context.outgoingTrackID)->\(track.id) "
             + "source=\(incoming.externalSourceID?.rawValue ?? "official") local=\(incoming.isLocal)")
-        scrobbleIfNeeded(completed: true)
+        scrobbleIfNeeded(completed: !isManualGaplessPromote)
 
         releaseOutgoingResources()
         outgoingResources = (audioCacheLease, offlinePlaybackLease, streamCache)
         audioCacheLease = incoming.cacheLease
         offlinePlaybackLease = incoming.offlineLease
         streamCache = incoming.streamCache
+        if offlinePlaybackLease != nil {
+            localAudioPlaybackKind = .downloaded
+        } else if audioCacheLease != nil {
+            localAudioPlaybackKind = .cached
+        } else {
+            localAudioPlaybackKind = nil
+        }
+        currentTrackCacheProgress = nil
         if let spectrumChannel = incoming.spectrumChannel {
             AudioSpectrum.shared.activate(spectrumChannel)
         }

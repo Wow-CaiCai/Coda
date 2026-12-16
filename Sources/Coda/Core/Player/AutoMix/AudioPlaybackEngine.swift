@@ -35,6 +35,8 @@ final class AudioPlaybackEngine {
     var onAutoMixPlaybackHandoff: ((Int) -> Void)?
     var onAutoMixTransitionCompleted: ((Int) -> Void)?
     var onAutoMixPreparationFailed: ((Int, Error) -> Void)?
+    /// Single-engine sample-accurate gapless transition advanced to the queued track.
+    var onGaplessAdvanced: ((Int) -> Void)?
 
     private let controller = AutoMixDeckTransitionController()
     private var wantsPlayback = false
@@ -96,6 +98,7 @@ final class AudioPlaybackEngine {
     func load(_ source: URL, identifier: Int? = nil,
               startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8,
               startTimeout: TimeInterval? = nil) async -> Bool {
+        activeDeck.cancelGaplessQueue()
         controller.cancel(wantsPlayback: false)
         wantsPlayback = autoplay
         startClock()
@@ -128,9 +131,20 @@ final class AudioPlaybackEngine {
         clockTask = nil
     }
 
-    // MARK: AutoMix
+    // MARK: AutoMix & Gapless
 
-    var hasPreparedAutoMix: Bool { controller.hasPreparedTransition }
+    var hasPreparedAutoMix: Bool { controller.hasPreparedTransition || activeDeck.hasQueuedGapless }
+    var hasQueuedGapless: Bool { activeDeck.hasQueuedGapless }
+
+    /// Attempts true single-engine sample-accurate gapless queueing on the active deck.
+    /// Returns false when the incoming track is remote while the active deck has an active
+    /// HTTP cache sink (to avoid mixing stream cache bytes across tracks).
+    func queueGapless(_ source: PlaybackSource, identifier: Int) -> Bool {
+        guard source.url.isFileURL || !activeDeck.hasActiveHTTPDataSink else { return false }
+        return activeDeck.queueGapless(source.url, identifier: identifier)
+    }
+
+    func cancelGaplessQueue() { activeDeck.cancelGaplessQueue() }
 
     func prepareAutoMix(_ source: PlaybackSource, identifier: Int, plan: AutoMixTransitionPlan,
                         httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
@@ -140,7 +154,15 @@ final class AudioPlaybackEngine {
         controller.startIfNeeded(wantsPlayback: wantsPlayback)
     }
 
-    func cancelAutoMix() { controller.cancel(wantsPlayback: wantsPlayback) }
+    func cancelAutoMix() {
+        activeDeck.cancelGaplessQueue()
+        controller.cancel(wantsPlayback: wantsPlayback)
+    }
+
+    func promotePreparedGapless(for identifier: Int, wantsPlayback: Bool) -> Bool {
+        self.wantsPlayback = wantsPlayback
+        return controller.promotePreparedGapless(for: identifier, wantsPlayback: wantsPlayback)
+    }
 
     // MARK: Wiring
 
@@ -150,7 +172,10 @@ final class AudioPlaybackEngine {
         guard clockTask == nil else { return }
         clockTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                let intervalNs: UInt64 = (self?.controller.isNearPreparedStart == true)
+                    ? 20_000_000
+                    : 100_000_000
+                do { try await Task.sleep(nanoseconds: intervalNs) } catch { return }
                 guard let self else { return }
                 guard self.activeDeck.state == .playing else { continue }
                 self.controller.startIfNeeded(wantsPlayback: self.wantsPlayback)
@@ -164,6 +189,11 @@ final class AudioPlaybackEngine {
         for (index, deck) in decks.enumerated() {
             deck.onStateChanged = { [weak self, weak deck] in
                 guard let self, let deck, self.isActive(deck) else { return }
+                self.onStateChanged?()
+            }
+            deck.onGaplessAdvanced = { [weak self, weak deck] identifier in
+                guard let self, let deck, self.isActive(deck) else { return }
+                self.onGaplessAdvanced?(identifier)
                 self.onStateChanged?()
             }
             deck.onSeekCompleted = { [weak self, weak deck] in

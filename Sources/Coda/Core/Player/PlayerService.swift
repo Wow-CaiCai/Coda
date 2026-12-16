@@ -1358,7 +1358,7 @@ final class PlayerService: ObservableObject {
         guard clockIsActive else { return .seconds(1) }
         #if os(iOS)
         if UIApplication.shared.applicationState == .background {
-            return .milliseconds(500)
+            return .seconds(1)
         }
         let showsLyrics = showNowPlaying || activePanel == .lyrics
         #else
@@ -1379,6 +1379,7 @@ final class PlayerService: ObservableObject {
         if AudioSpectrum.isSamplingEnabled != visible {
             AudioSpectrum.isSamplingEnabled = visible
         }
+        engine.setSpectrumTapEnabled(visible)
     }
 
     private func superviseSoundGap() {
@@ -1426,7 +1427,12 @@ final class PlayerService: ObservableObject {
             duration = actualDuration
             if let track = currentTrack { NowPlayingManager.shared.updateMetadata(for: track, duration: duration) }
         }
-        if abs(seconds - progress) > 0.45 {
+        #if os(iOS)
+        let isBackground = UIApplication.shared.applicationState == .background
+        #else
+        let isBackground = false
+        #endif
+        if !isBackground, abs(seconds - progress) > 0.45 {
             progress = seconds
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
@@ -2238,6 +2244,11 @@ final class PlayerService: ObservableObject {
             }
             streamCache = writer
             engine.httpDataSink = writer.map { writer in { chunk in writer.receive(chunk) } }
+            engine.cachedChunkReader = writer.map { writer in
+                { offset, maxLength in writer.readCached(from: offset, maxLength: maxLength) }
+            }
+        } else {
+            engine.cachedChunkReader = nil
         }
         engine.sampleSink = AudioSpectrum.shared.makeStreamingSink()
         bindEngineCallbacks(track: track, generation: generation, installationID: installationID,

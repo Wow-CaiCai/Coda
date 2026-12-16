@@ -110,6 +110,7 @@ final class AutoMixDeckTransitionController {
         identifier: Int,
         plan: AutoMixTransitionPlan,
         httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
+        cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil,
         sampleSink: ((AVAudioPCMBuffer) -> Void)?
     ) async {
         guard plan.duration > 0 || plan.isGapless else { return }
@@ -121,6 +122,7 @@ final class AutoMixDeckTransitionController {
         deckGains[deckIndex] = 0
         applyOutputVolumes()
         deck.httpDataSink = httpDataSink
+        deck.cachedChunkReader = cachedChunkReader
         deck.sampleSink = sampleSink
         let ready = await deck.load(
             source.url, identifier: identifier, startAt: plan.incomingStartTime,

@@ -33,6 +33,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private var wantsPlayback = false
     private var playbackRate: Float = 1
     private var outputVolume: Float = 1
+    private var spectrumTapEnabled = true
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
     var cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)?
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
@@ -119,7 +120,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         player.setRenderGain(0, rampDuration: 0)
         player.delegate = self
         autoMixEqualizer.attach(to: player)
-        if let sampleSink {
+        if spectrumTapEnabled, let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
         }
         return await withCheckedContinuation { continuation in
@@ -152,6 +153,21 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     /// Sample-accurate render-level fade-out (click-free compared to stepped mixer volume).
     func fadeOut(duration: TimeInterval) {
         player?.setRenderGain(0, rampDuration: duration)
+    }
+
+    /// Removes or re-installs the mainMixerNode audio tap so background playback
+    /// does not allocate and copy PCM buffers on every audio render slice.
+    func setSpectrumTapEnabled(_ enabled: Bool) {
+        guard spectrumTapEnabled != enabled else { return }
+        spectrumTapEnabled = enabled
+        guard let player else { return }
+        if enabled {
+            if let sampleSink, !player.frameFiltering.hasEntries {
+                player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
+            }
+        } else {
+            player.frameFiltering.remove(entry: "coda.spectrum")
+        }
     }
 
     func setAutoMixEqualizer(lowGain: Float, midGain: Float, highGain: Float) {

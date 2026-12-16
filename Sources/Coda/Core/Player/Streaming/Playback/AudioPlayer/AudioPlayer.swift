@@ -31,7 +31,10 @@ open class AudioPlayer {
     /// result in the audio being exhausted before it could fetch new data.
     public var rate: Float {
         get { rateNode.rate }
-        set { rateNode.rate = newValue }
+        set {
+            rateNode.rate = newValue
+            rateNode.bypass = abs(newValue - 1.0) <= 0.001
+        }
     }
 
     /// The player's current state.
@@ -735,6 +738,7 @@ open class AudioPlayer {
 
     /// Attaches and connect nodes to the `AudioEngine`.
     private func attachAndConnectDefaultNodes() {
+        rateNode.bypass = abs(rateNode.rate - 1.0) <= 0.001
         audioEngine.attach(rateNode)
 
         audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)

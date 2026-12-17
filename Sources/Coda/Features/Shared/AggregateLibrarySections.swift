@@ -116,7 +116,8 @@ struct PlatformPlaylistsView: View {
                                 NavigationLink(value: Destination.playlist(playlist.id)) {
                                     PlaylistCoverCard(playlist: playlist, cornerRadius: Theme.Radius.compactCover,
                                                       badge: provider,
-                                                      badgeLabel: String(localized: "\(playlist.trackCount) 首"))
+                                                      badgeLabel: String(localized: "\(playlist.trackCount) 首"),
+                                                      showsPlayCount: false)
                                 }
                                 .buttonStyle(.interactiveCard)
                                 .contextMenu { playlistContextMenu(playlist) }
@@ -282,7 +283,8 @@ struct PlatformPlaylistsView: View {
         } label: {
             PlaylistCoverCard(playlist: playlist, cornerRadius: Theme.Radius.compactCover,
                               badge: provider,
-                              badgeLabel: String(localized: "\(playlist.trackCount) 首"))
+                              badgeLabel: String(localized: "\(playlist.trackCount) 首"),
+                              showsPlayCount: false)
                 .opacity(removable ? 1 : 0.45)
                 .overlay(alignment: .topTrailing) {
                     if removable {
@@ -973,7 +975,8 @@ struct AggregateLibrarySections: View {
                         PlaylistCoverCard(playlist: entry.playlist, size: cardWidth,
                                           cornerRadius: Theme.Radius.shelfCover,
                                           badge: entry.provider,
-                                          badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))
+                                          badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"),
+                                          showsPlayCount: false)
                         #else
                         PlaylistCoverCard(playlist: entry.playlist, badge: entry.provider,
                                           badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))

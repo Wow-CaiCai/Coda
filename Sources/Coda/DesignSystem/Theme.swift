@@ -130,6 +130,12 @@ enum Theme {
         }
         /// Cover cards everywhere match the home radar cards.
         static let cardSize: CGFloat = 178
+        /// 2.5 cards across on compact iOS so the third card peeks in as a horizontal scroll cue.
+        static func compactShelfCardWidth(in containerWidth: CGFloat, inset: CGFloat = contentInset) -> CGFloat {
+            guard containerWidth > 0 else { return 136 }
+            let usable = containerWidth - inset - Spacing.component * 2
+            return max(124, floor(usable / 2.5))
+        }
         /// Row height for a shelf of cover cards: artwork, then up to two lines
         /// of title and one of subtitle.
         static let coverShelfHeight: CGFloat = cardSize + 96
@@ -253,6 +259,22 @@ extension View {
     func compatGlass(interactive: Bool = false, in shape: some Shape) -> some View {
         modifier(CompatibleGlassSurface(shape: shape, interactive: interactive))
     }
+}
+
+private struct ShelfCardWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    /// Broadcast by compact iOS horizontal cover shelves so nested `CoverCardBody`
+    /// cards adopt the uniform 2.5-card width without changing iPad regular or macOS.
+    var shelfCardWidth: CGFloat? {
+        get { self[ShelfCardWidthKey.self] }
+        set { self[ShelfCardWidthKey.self] = newValue }
+    }
+}
+
+extension View {
 
     /// Associates a glass control with a morphing identity on OS 26+.
     @ViewBuilder

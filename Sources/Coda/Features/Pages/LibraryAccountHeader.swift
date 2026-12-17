@@ -27,10 +27,13 @@ extension LibraryAccountEntry {
         entries.first(where: { $0.provider == activeProvider })?.avatarURL ?? entries.first?.avatarURL
     }
 
-    /// Switches the global primary platform to `provider` if different from the current one.
+    /// Switches the global primary platform to `provider` and pins it to the top
+    /// of the platform order (matching Settings' account order).
     @MainActor static func switchPrimaryProvider(_ provider: MusicProvider) {
+        let mode = AggregateMode.shared
+        mode.pinToTop(provider)
         let account = AccountStore.shared
-        guard provider != account.provider, let item = AggregateMode.shared.account(of: provider) else { return }
+        guard provider != account.provider, let item = mode.account(of: provider) else { return }
         Task {
             do { try await MusicAccountManager.shared.makeBase(item) }
             catch { ToastCenter.shared.show(error.localizedDescription) }
@@ -244,12 +247,20 @@ struct LibraryAccountHeader: View {
         let hasOverflow = !menuExtras.isEmpty
         let directItems = hasOverflow ? Array(items.prefix(5)) : items
         let overflowItems = hasOverflow ? (Array(items.dropFirst(5)) + menuExtras) : []
-        let buttonSide: CGFloat = width > 0 ? min(54, max(46, floor((width - 5 * 10) / 6))) : 50
-        return HStack(spacing: 0) {
+        let buttonSide: CGFloat = width > 0 ? min(50, max(44, floor((width - 5 * 8) / 6))) : 48
+        return HStack(alignment: .top, spacing: 0) {
             ForEach(Array(directItems.enumerated()), id: \.element.id) { index, item in
-                if index > 0 { Spacer(minLength: 6) }
+                if index > 0 { Spacer(minLength: 4) }
                 Button(action: item.action) {
-                    LibraryShortcutCircle(icon: item.icon, side: buttonSide)
+                    VStack(spacing: 6) {
+                        LibraryShortcutCircle(icon: item.icon, side: buttonSide)
+                        Text(item.title)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(minWidth: buttonSide)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
                 .disabled(item.isDisabled)
@@ -258,8 +269,8 @@ struct LibraryAccountHeader: View {
                 .accessibilityIdentifier(shortcutIdentifier(for: item.icon))
             }
             if !overflowItems.isEmpty {
-                Spacer(minLength: 6)
-                moreMenu(items: overflowItems, side: buttonSide)
+                Spacer(minLength: 4)
+                moreMenu(items: overflowItems, side: buttonSide, title: String(localized: "更多"))
             }
         }
         .foregroundStyle(.primary)
@@ -530,14 +541,26 @@ struct LibraryAccountHeader: View {
     }
     #endif
 
-    private func moreMenu(items: [LibraryShortcut], side: CGFloat) -> some View {
+    private func moreMenu(items: [LibraryShortcut], side: CGFloat, title: String? = nil) -> some View {
         Menu {
             ForEach(items) { extra in
                 Button(action: extra.action) { Label(extra.title, systemImage: extra.icon) }
                     .disabled(extra.isDisabled)
             }
         } label: {
-            LibraryShortcutCircle(icon: "ellipsis", interactive: true, side: side)
+            if let title {
+                VStack(spacing: 6) {
+                    LibraryShortcutCircle(icon: "ellipsis", interactive: true, side: side)
+                    Text(title)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(minWidth: side)
+                .contentShape(Rectangle())
+            } else {
+                LibraryShortcutCircle(icon: "ellipsis", interactive: true, side: side)
+            }
         }
         #if os(macOS)
         .menuStyle(.button)
@@ -650,7 +673,7 @@ private struct CenteredCircularAvatarPicker: View {
                 let x = CGFloat(offset) * (spread ? spreadStep : Self.collapsedStep) - centerShift + effectivePan
                 let y: CGFloat = spread ? -10 : 0
                 let scale: CGFloat = spread
-                    ? (isActive ? Self.expandedScale * 1.05 : Self.expandedScale * 0.96)
+                    ? (isActive ? Self.expandedScale * 1.08 : Self.expandedScale * 0.90)
                     : (isActive ? 1.0 : max(0.72, 1.0 - CGFloat(depth) * 0.14))
                 let opacity: Double = spread
                     ? 1.0

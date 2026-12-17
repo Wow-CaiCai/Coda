@@ -188,7 +188,7 @@ struct PlatformPlaylistsView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .safeAreaInset(edge: .top, spacing: 0) {
             if isSelecting {
                 let validSelected = selectedIDs.intersection(removableIDs)
                 SelectionBatchActionBar(
@@ -425,7 +425,7 @@ private func recentCollectionCard(_ item: RecentCollectionItem, size: CGFloat, c
     if item.kind == .likedSongs {
         AggregatedLikedCard(
             title: item.name,
-            subtitle: item.kindLabel,
+            subtitle: nil,
             trackCount: item.trackCount,
             size: size,
             cornerRadius: cornerRadius
@@ -435,7 +435,7 @@ private func recentCollectionCard(_ item: RecentCollectionItem, size: CGFloat, c
             coverURL: item.coverURL?.resizedImageURL(384),
             playlistID: item.kind == .playlist ? item.itemID : nil,
             title: item.name,
-            subtitle: item.kindLabel,
+            subtitle: nil,
             size: size,
             cornerRadius: cornerRadius,
             badge: item.provider
@@ -446,19 +446,43 @@ private func recentCollectionCard(_ item: RecentCollectionItem, size: CGFloat, c
 /// Red-gradient cover card for the aggregated 「我喜欢的音乐」 entry inside 「继续播放」.
 private struct AggregatedLikedCard: View {
     let title: String
-    let subtitle: String
+    var subtitle: String? = nil
     let trackCount: Int?
     let size: CGFloat
     let cornerRadius: CGFloat
 
     @Environment(\.flexibleCardWidth) private var flexibleWidth
+    @Environment(\.shelfCardWidth) private var shelfCardWidth
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    private var isCompactPhone: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    private var effectiveSize: CGFloat {
+        isCompactPhone ? (shelfCardWidth ?? size) : size
+    }
+
+    private var effectiveCornerRadius: CGFloat {
+        #if os(iOS)
+        isCompactPhone && shelfCardWidth != nil ? Theme.Radius.shelfCover : cornerRadius
+        #else
+        cornerRadius
+        #endif
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.small) {
             artwork
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: effectiveCornerRadius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: effectiveCornerRadius, style: .continuous)
                         .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
                 )
                 .overlay(alignment: .topLeading) {
@@ -478,18 +502,23 @@ private struct AggregatedLikedCard: View {
                     .padding(Theme.Spacing.small)
                 }
 
-            VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text(title)
                     .font(Theme.Typography.coverCardTitle)
-                    .lineLimit(1)
+                    .lineLimit(isCompactPhone ? 2 : 1, reservesSpace: isCompactPhone)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
                     .foregroundStyle(.primary)
-                Text(subtitle)
-                    .font(Theme.Typography.secondary)
-                    .lineLimit(1)
-                    .foregroundStyle(.secondary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(Theme.Typography.secondary)
+                        .lineLimit(1)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
-        .frame(width: flexibleWidth ? nil : size, alignment: .leading)
+        .frame(width: flexibleWidth ? nil : effectiveSize, alignment: .leading)
         .frame(maxWidth: flexibleWidth ? .infinity : nil, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -506,13 +535,13 @@ private struct AggregatedLikedCard: View {
                 endPoint: .bottomTrailing
             )
             Image(systemName: "heart.fill")
-                .font(.system(size: flexibleWidth ? 38 : max(32, size * 0.36), weight: .semibold))
+                .font(.system(size: flexibleWidth ? 38 : max(32, effectiveSize * 0.36), weight: .semibold))
                 .foregroundStyle(.white.opacity(0.26))
         }
         if flexibleWidth {
             content.aspectRatio(1, contentMode: .fit)
         } else {
-            content.frame(width: size, height: size)
+            content.frame(width: effectiveSize, height: effectiveSize)
         }
     }
 }
@@ -594,7 +623,7 @@ struct RecentCollectionsView: View {
         .toolbar {
             if !items.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
-                    Button(isSelecting ? "取消" : "选择") {
+                    Button(isSelecting ? "完成" : "选择") {
                         withAnimation(AppAnimation.quick) {
                             isSelecting.toggle()
                             selectedIDs.removeAll()
@@ -603,7 +632,7 @@ struct RecentCollectionsView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .safeAreaInset(edge: .top, spacing: 0) {
             if isSelecting {
                 let allSelected = !allIDs.isEmpty && allIDs.isSubset(of: selectedIDs)
                 SelectionBatchActionBar(
@@ -665,8 +694,9 @@ struct RecentCollectionsView: View {
     }
 }
 
-/// Floating glass pill bar with a soft gradient backdrop fade so the bottom
-/// batch-edit controls blend smoothly over scrolling covers without a hard edge.
+/// Top selection header matching `DownloadedMusicView`'s batch-select bar:
+/// selected count on the left, select-all and destructive action on the right,
+/// seated cleanly under the navigation bar on all iOS versions (16–26) and macOS.
 private struct SelectionBatchActionBar: View {
     let allSelected: Bool
     let selectedCount: Int
@@ -674,72 +704,37 @@ private struct SelectionBatchActionBar: View {
     let isBusy: Bool
     let onToggleSelectAll: () -> Void
     let onDelete: () -> Void
-    @EnvironmentObject private var player: PlayerService
-    @Environment(\.compactWindowLayout) private var compactWindowLayout
-
-    private var bottomChromeOffset: CGFloat {
-        #if os(iOS)
-        if compactWindowLayout || UIDevice.current.userInterfaceIdiom == .pad {
-            return 0
-        }
-        if #available(iOS 26.0, *) {
-            return 0
-        }
-        let chrome = Theme.Layout.FloatingChrome.self
-        return player.hasCurrentTrack
-            ? chrome.miniPlayerHeight + chrome.barSpacing + chrome.tabBarHeight + chrome.bottomMargin
-            : chrome.tabBarHeight + chrome.bottomMargin
-        #else
-        return 0
-        #endif
-    }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.control) {
-            Button(allSelected ? "取消全选" : "全选", action: onToggleSelectAll)
-                .font(Theme.Typography.body.weight(.medium))
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .contentShape(Capsule())
-                .disabled(isBusy)
+            Text("已选择 \(selectedCount) 项")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            Button(role: .destructive, action: onDelete) {
-                HStack(spacing: 6) {
-                    if isBusy {
-                        ProgressView().controlSize(.small)
-                    }
-                    Text(selectedCount == 0 ? destructiveTitle : "\(destructiveTitle) (\(selectedCount))")
-                        .font(Theme.Typography.body.weight(.semibold))
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 36)
-                .background(selectedCount == 0 ? Color.secondary.opacity(0.14) : Color.red.opacity(0.16), in: Capsule())
+            Button(allSelected ? String(localized: "取消全选") : String(localized: "全选"), action: onToggleSelectAll)
+                .keyboardShortcut("a", modifiers: .command)
+                .tint(Theme.accent)
+                .contentShape(Rectangle())
+
+            if isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button(destructiveTitle, role: .destructive, action: onDelete)
+                    .disabled(selectedCount == 0)
+                    .contentShape(Rectangle())
             }
-            .disabled(selectedCount == 0 || isBusy)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .compatGlass(in: Capsule())
-        .shadow(color: .black.opacity(0.12), radius: 14, y: 4)
+        .font(Theme.Typography.body.weight(.medium))
+        .buttonStyle(.borderless)
+        .disabled(isBusy)
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.top, 14)
-        .padding(.bottom, 8 + bottomChromeOffset)
-        .background {
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .black.opacity(0.08), location: 0.45),
-                    .init(color: .black.opacity(0.22), location: 1)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .allowsHitTesting(false)
-            .ignoresSafeArea(edges: .bottom)
-        }
+        .padding(.vertical, 10)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }
 
@@ -815,18 +810,25 @@ struct AggregateLibrarySections: View {
         #endif
         return VStack(alignment: .leading, spacing: sectionSpacing) {
             #if os(iOS)
-            SectionHeader(
+            LibraryCollapsibleSectionHeader(
                 title: title,
-                subtitle: "\(recentCollections.items.count)",
+                count: recentCollections.items.count,
+                previewItems: recentCollections.items.prefix(3).map { item in
+                    item.kind == .likedSongs
+                        ? .liked
+                        : .image(item.coverURL?.resizedImageURL(128))
+                },
                 isCollapsed: isRecentsCollapsed,
+                collapseLabel: isRecentsCollapsed ? String(localized: "展开继续播放") : String(localized: "收起继续播放"),
                 onToggleCollapse: {
                     withAnimation(AppAnimation.quick) {
                         isRecentsCollapsed.toggle()
                     }
+                },
+                action: {
+                    openDestination(.recentCollections)
                 }
-            ) {
-                openDestination(.recentCollections)
-            }
+            )
             .padding(.horizontal, insetsHeaders ? Theme.Layout.contentInset : 0)
             if !isRecentsCollapsed {
                 HomeCoverShelf(items: recentCollections.items, cardWidth: cardWidth, rows: 1) { item in
@@ -996,6 +998,7 @@ struct AggregateLibrarySections: View {
             PlatformSectionHeader(
                 provider: provider,
                 count: entries.count,
+                previewCovers: entries.prefix(3).map { .image($0.playlist.coverURL?.resizedImageURL(128)) },
                 isCollapsed: isCollapsed,
                 onToggleCollapse: { toggleProviderCollapsed(provider) }
             ) {
@@ -1336,6 +1339,7 @@ private struct PlatformSectionHeader: View {
     let provider: MusicProvider
     let count: Int
     #if os(iOS)
+    var previewCovers: [LibraryPreviewThumb] = []
     var isCollapsed: Bool = false
     var onToggleCollapse: (() -> Void)? = nil
     #endif
@@ -1365,25 +1369,16 @@ private struct PlatformSectionHeader: View {
             .accessibilityValue(String(localized: "\(count) 个歌单"))
             #if os(iOS)
             Spacer()
-            HStack(spacing: 0) {
-                Text("\(count)")
-                    .font(Theme.Typography.secondary.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                if let onToggleCollapse {
-                    Button(action: onToggleCollapse) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .rotationEffect(.degrees(isCollapsed ? 0 : 180))
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.pressable)
-                    .padding(.trailing, -8)
-                    .accessibilityLabel(isCollapsed ? String(localized: "展开\(provider.name)歌单") : String(localized: "收起\(provider.name)歌单"))
-                }
-            }
+            LibrarySectionTrailingControls(
+                count: count,
+                previewItems: previewCovers,
+                isCollapsed: isCollapsed,
+                collapseLabel: isCollapsed
+                    ? String(localized: "展开\(provider.name)歌单")
+                    : String(localized: "收起\(provider.name)歌单"),
+                onOpenAll: action,
+                onToggleCollapse: onToggleCollapse
+            )
             #else
             Text("\(count)")
                 .font(Theme.Typography.secondary)
@@ -1396,6 +1391,132 @@ private struct PlatformSectionHeader: View {
         .aboveHorizontalScroller()
     }
 }
+
+#if os(iOS)
+private enum LibraryPreviewThumb: Hashable {
+    case liked
+    case image(URL?)
+}
+
+/// Borderless iOS library section header with red disclosure chevron and trailing preview/collapse controls.
+private struct LibraryCollapsibleSectionHeader: View {
+    let title: LocalizedStringKey
+    let count: Int
+    let previewItems: [LibraryPreviewThumb]
+    let isCollapsed: Bool
+    let collapseLabel: String
+    let onToggleCollapse: () -> Void
+    let action: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: Theme.Spacing.small) {
+            Button(action: action) {
+                HStack(spacing: Theme.Spacing.tight) {
+                    Text(title)
+                        .font(Theme.Typography.sectionTitle.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    DisclosureChevron()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.headerPress)
+
+            Spacer()
+
+            LibrarySectionTrailingControls(
+                count: count,
+                previewItems: previewItems,
+                isCollapsed: isCollapsed,
+                collapseLabel: collapseLabel,
+                onOpenAll: action,
+                onToggleCollapse: onToggleCollapse
+            )
+        }
+        .aboveHorizontalScroller()
+    }
+}
+
+/// Trailing controls for collapsible library rows: overlapping mini covers when collapsed,
+/// fixed-width count (2 monospaced digits so cover stacks align vertically), and collapse button.
+private struct LibrarySectionTrailingControls: View {
+    let count: Int
+    let previewItems: [LibraryPreviewThumb]
+    let isCollapsed: Bool
+    let collapseLabel: String
+    let onOpenAll: () -> Void
+    let onToggleCollapse: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if isCollapsed, !previewItems.isEmpty {
+                LibraryCollapsedCoverStack(items: previewItems)
+                    .allowsHitTesting(false)
+            }
+
+            Text("\(count)")
+                .font(Theme.Typography.secondary.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 22, alignment: .trailing)
+                .accessibilityHidden(true)
+
+            if let onToggleCollapse {
+                Button(action: onToggleCollapse) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isCollapsed ? 0 : 180))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.pressable)
+                .padding(.trailing, -8)
+                .accessibilityLabel(collapseLabel)
+            }
+        }
+    }
+}
+
+/// Up to 3 compact overlapping cover thumbnails shown on collapsed library rows.
+private struct LibraryCollapsedCoverStack: View {
+    let items: [LibraryPreviewThumb]
+
+    var body: some View {
+        HStack(spacing: -6) {
+            ForEach(Array(items.prefix(3).enumerated()), id: \.offset) { index, item in
+                thumbView(item)
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(.background, lineWidth: 1.5)
+                    )
+                    .zIndex(Double(items.count - index))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func thumbView(_ item: LibraryPreviewThumb) -> some View {
+        switch item {
+        case .liked:
+            ZStack {
+                LinearGradient(
+                    colors: [Color(red: 1.0, green: 0.30, blue: 0.43), Color(red: 0.73, green: 0.11, blue: 0.24)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+        case .image(let url):
+            CachedAsyncImage(url: url) {
+                Rectangle().fill(.quaternary)
+            }
+        }
+    }
+}
+#endif
 
 /// A menu drawn as its own label, without the platform's button chrome.
 private struct BorderlessMenu: ViewModifier {

@@ -102,7 +102,7 @@ struct GlassTabBar: View {
 
             ZStack(alignment: .leading) {
                 selectionPill
-                    .frame(width: cellW - 8, height: contentHeight)
+                    .frame(width: cellW, height: contentHeight)
                     .position(x: pillX, y: geo.size.height / 2)
                     .animation(isDragging ? nil : settle, value: selection)
                     .animation(settle, value: isDragging)
@@ -214,7 +214,7 @@ struct TabSelectionPill: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        Capsule(style: .continuous)
+        Capsule()
             .fill(colorScheme == .dark
                   ? Color.white.opacity(0.10)
                   : Color.black.opacity(0.075))

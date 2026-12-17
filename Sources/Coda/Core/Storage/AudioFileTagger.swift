@@ -69,52 +69,52 @@ enum AudioFileTagger {
         metadata: AudioTagMetadata
     ) async -> Int64? {
         guard metadata.hasAnyMetadata else { return nil }
-        return await Task.detached(priority: .utility) {
-            do {
-                return try await embed(at: url, descriptor: descriptor, metadata: metadata)
-            } catch {
-                log.error("Failed to embed tags for \(descriptor.identity.format.rawValue, privacy: .public) track \(descriptor.identity.trackID): \(error.localizedDescription, privacy: .public)")
-                return nil
-            }
-        }.value
+        return await runRewrite(at: url, descriptor: descriptor, metadata: metadata,
+                                context: "\(descriptor.identity.format.rawValue) track \(descriptor.identity.trackID)")
     }
 
     /// Embeds tags and front-cover artwork directly into a standalone local `.mp3`, `.flac`, or `.m4a` file.
     /// Returns the new byte count on success, or `nil` when the container is unsupported or verification fails.
     static func embedIfSupported(at url: URL, metadata: AudioTagMetadata) async -> Int64? {
         guard metadata.hasAnyMetadata else { return nil }
-        return await Task.detached(priority: .utility) {
-            do {
-                return try await embedStandalone(at: url, metadata: metadata)
-            } catch {
-                log.error("Failed to embed tags into local file \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                return nil
-            }
-        }.value
+        return await runRewrite(at: url, descriptor: nil, metadata: metadata,
+                                context: "local file \(url.lastPathComponent)")
     }
 
     /// Strips embedded tags and artwork from a standalone local `.mp3`, `.flac`, or `.m4a` file.
     /// Returns the new byte count on success, or `nil` when the container is unsupported or verification fails.
     static func stripMetadataIfSupported(at url: URL) async -> Int64? {
+        await runRewrite(at: url, descriptor: nil, metadata: nil,
+                         context: "strip local file \(url.lastPathComponent)")
+    }
+
+    private static func runRewrite(
+        at url: URL,
+        descriptor: OfflineAudioDescriptor?,
+        metadata: AudioTagMetadata?,
+        context: String
+    ) async -> Int64? {
         await Task.detached(priority: .utility) {
             do {
-                return try await stripStandalone(at: url)
+                return try await rewrite(at: url, descriptor: descriptor, metadata: metadata)
             } catch {
-                log.error("Failed to strip tags from local file \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                log.error("Failed to rewrite tags for \(context, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 return nil
             }
         }.value
     }
 
-    private static func embed(
+    private static func rewrite(
         at url: URL,
-        descriptor: OfflineAudioDescriptor,
-        metadata: AudioTagMetadata
+        descriptor: OfflineAudioDescriptor?,
+        metadata: AudioTagMetadata?
     ) async throws -> Int64? {
-        let kind = try detectContainer(at: url, fallbackFormat: descriptor.identity.format)
-        let artwork = metadata.artworkData.flatMap(normalizeArtwork)
+        let fallback = descriptor?.identity.format ?? fallbackFormat(for: url)
+        let kind = try detectContainer(at: url, fallbackFormat: fallback)
+        let artwork = metadata?.artworkData.flatMap(normalizeArtwork)
+        // Leading dot keeps the staging file hidden from directory enumerators while staying on the same volume for atomic replace.
         let tempURL = url.deletingLastPathComponent()
-            .appendingPathComponent("tagging-\(UUID().uuidString).\(kind.fileExtension)")
+            .appendingPathComponent(".coda-tag-\(UUID().uuidString).\(kind.fileExtension)")
         defer {
             if FileManager.default.fileExists(atPath: tempURL.path) {
                 try? FileManager.default.removeItem(at: tempURL)
@@ -123,7 +123,11 @@ enum AudioFileTagger {
 
         switch kind {
         case .mp3:
-            try writeID3v23(from: url, to: tempURL, metadata: metadata, artwork: artwork)
+            if let metadata {
+                try writeID3v23(from: url, to: tempURL, metadata: metadata, artwork: artwork)
+            } else {
+                try stripID3(from: url, to: tempURL)
+            }
         case .flac:
             try writeFLAC(from: url, to: tempURL, metadata: metadata, artwork: artwork)
         case .m4a:
@@ -135,79 +139,17 @@ enum AudioFileTagger {
             return nil
         }
 
-        if kind == .flac {
-            // Original audio frames were already fully PCM-verified before tagging,
-            // and `writeFLAC` copies those frames verbatim. Verify the rewritten
-            // FLAC container opens and decodes cleanly without re-decoding the whole file.
-            try verifyTaggedFLAC(at: tempURL)
-        } else {
+        if let descriptor, kind != .flac {
             try OfflineAudioValidator.validate(
                 url: tempURL,
                 descriptor: descriptor,
                 expectedByteCount: newSize,
                 skipsTransportMD5: true
             )
+        } else {
+            try verifyTaggedFLAC(at: tempURL)
         }
 
-        _ = try FileManager.default.replaceItemAt(url, withItemAt: tempURL)
-        return newSize
-    }
-
-    private static func embedStandalone(at url: URL, metadata: AudioTagMetadata) async throws -> Int64? {
-        let fallback = fallbackFormat(for: url)
-        let kind = try detectContainer(at: url, fallbackFormat: fallback)
-        let artwork = metadata.artworkData.flatMap(normalizeArtwork)
-        let tempURL = url.deletingLastPathComponent()
-            .appendingPathComponent("tagging-\(UUID().uuidString).\(kind.fileExtension)")
-        defer {
-            if FileManager.default.fileExists(atPath: tempURL.path) {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-
-        switch kind {
-        case .mp3:
-            try writeID3v23(from: url, to: tempURL, metadata: metadata, artwork: artwork)
-        case .flac:
-            try writeFLAC(from: url, to: tempURL, metadata: metadata, artwork: artwork)
-        case .m4a:
-            try await writeM4A(from: url, to: tempURL, metadata: metadata, artwork: artwork)
-        }
-
-        guard let newSize = try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init),
-              newSize > 0 else {
-            return nil
-        }
-        try verifyTaggedFLAC(at: tempURL)
-        _ = try FileManager.default.replaceItemAt(url, withItemAt: tempURL)
-        return newSize
-    }
-
-    private static func stripStandalone(at url: URL) async throws -> Int64? {
-        let fallback = fallbackFormat(for: url)
-        let kind = try detectContainer(at: url, fallbackFormat: fallback)
-        let tempURL = url.deletingLastPathComponent()
-            .appendingPathComponent("stripping-\(UUID().uuidString).\(kind.fileExtension)")
-        defer {
-            if FileManager.default.fileExists(atPath: tempURL.path) {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-
-        switch kind {
-        case .mp3:
-            try stripID3(from: url, to: tempURL)
-        case .flac:
-            try writeFLAC(from: url, to: tempURL, metadata: nil, artwork: nil)
-        case .m4a:
-            try await writeM4A(from: url, to: tempURL, metadata: nil, artwork: nil)
-        }
-
-        guard let newSize = try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init),
-              newSize > 0 else {
-            return nil
-        }
-        try verifyTaggedFLAC(at: tempURL)
         _ = try FileManager.default.replaceItemAt(url, withItemAt: tempURL)
         return newSize
     }
@@ -216,7 +158,7 @@ enum AudioFileTagger {
         switch url.pathExtension.lowercased() {
         case "mp3": return .mp3
         case "flac": return .flac
-        case "m4a", "mp4", "alac", "aac": return .m4a
+        case "m4a", "mp4", "alac": return .m4a
         default: return nil
         }
     }

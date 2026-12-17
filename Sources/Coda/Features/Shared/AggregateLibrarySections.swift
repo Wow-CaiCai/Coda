@@ -288,15 +288,7 @@ struct PlatformPlaylistsView: View {
                 .opacity(removable ? 1 : 0.45)
                 .overlay(alignment: .topTrailing) {
                     if removable {
-                        ZStack {
-                            Circle()
-                                .fill(isSelected ? Color.white : Color.black.opacity(0.32))
-                                .frame(width: 24, height: 24)
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(isSelected ? Theme.accent : Color.white.opacity(0.92))
-                        }
-                        .padding(8)
+                        SelectionCheckmarkBadge(isSelected: isSelected)
                     }
                 }
         }
@@ -665,15 +657,7 @@ struct RecentCollectionsView: View {
                 #else
                 recentCollectionCard(item, size: Theme.Layout.cardSize, cornerRadius: Theme.Radius.cover)
                 #endif
-                ZStack {
-                    Circle()
-                        .fill(isSelected ? Color.white : Color.black.opacity(0.32))
-                        .frame(width: 24, height: 24)
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(isSelected ? Theme.accent : Color.white.opacity(0.92))
-                }
-                .padding(8)
+                SelectionCheckmarkBadge(isSelected: isSelected)
             }
         }
         .buttonStyle(.interactiveCard)
@@ -771,20 +755,21 @@ struct LibraryPlaylistEntry: Identifiable {
 struct AggregateLibrarySections: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
-    @ObservedObject private var collections = AggregateCollections.shared
     @ObservedObject private var recentCollections = RecentCollectionHistory.shared
     @Environment(\.openDestination) private var openDestination
     var sectionSpacing: CGFloat = Theme.Spacing.control
     /// The enclosing List already insets its section contents.
     var insetsHeaders = true
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedOrder = ""
-    @AppStorage(LibraryPlaylistLayout.storageKey) private var layout = LibraryPlaylistLayout.merged
-    @State private var isReordering = false
     @State private var renaming: LibraryPlaylistEntry?
     @State private var renameText = ""
     @State private var removing: LibraryPlaylistEntry?
+    #if os(macOS)
+    @AppStorage(LibraryPlaylistLayout.storageKey) private var layout = LibraryPlaylistLayout.merged
+    @State private var isReordering = false
     @State private var creatingFor: MusicProvider?
     @State private var newPlaylistName = ""
+    #endif
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var sectionWidth: CGFloat = 0
@@ -904,6 +889,7 @@ struct AggregateLibrarySections: View {
             #endif
         }
         .accessibilityElement(children: .contain)
+        #if os(macOS)
         .alert("新建歌单", isPresented: Binding(get: { creatingFor != nil },
                                              set: { if !$0 { creatingFor = nil } })) {
             TextField("歌单名称", text: $newPlaylistName)
@@ -917,6 +903,7 @@ struct AggregateLibrarySections: View {
                 storedOrder = ordered.map { LibraryPlaylistOrder.encode($0.map(\.id)) } ?? ""
             }
         }
+        #endif
     }
 
     // MARK: - By platform
@@ -998,8 +985,10 @@ struct AggregateLibrarySections: View {
         .accessibilityElement(children: .contain)
     }
 
+    #if os(macOS)
     /// Marks tell the platforms apart only once there is more than one.
     private var showsPlatformBadges: Bool { mode.providers.count > 1 }
+    #endif
 
     /// Every platform's 「我喜欢」, then the lists the user made, then the saved ones.
     private var defaultEntries: [LibraryPlaylistEntry] {
@@ -1117,6 +1106,7 @@ struct AggregateLibrarySections: View {
         }
     }
 
+    #if os(macOS)
     // MARK: - Controls
 
     /// Signed-in platforms a playlist can be created on, in the user's order.
@@ -1230,23 +1220,6 @@ struct AggregateLibrarySections: View {
         }
     }
 
-    // MARK: - Albums
-
-    /// The latest saves; the header opens the whole wall.
-    private var albumSection: some View {
-        VStack(alignment: .leading, spacing: sectionSpacing) {
-            SectionHeader(title: "收藏的专辑", subtitle: "\(collections.albums.count)") { openDestination(.collections) }
-                .padding(.horizontal, inset)
-            HomeCoverShelf(items: Array(collections.albums.prefix(24)), cardWidth: Theme.Layout.cardSize, rows: 1) { album in
-                Button { openDestination(.album(album.shown.id)) } label: {
-                    AlbumWallCard(album: album.shown, providers: album.providers)
-                }
-                .buttonStyle(.interactiveCard)
-            }
-        }
-        .accessibilityElement(children: .contain)
-    }
-
     // MARK: - Actions
 
     private func createPlaylist(on provider: MusicProvider) {
@@ -1265,6 +1238,24 @@ struct AggregateLibrarySections: View {
                 ToastCenter.shared.show(error.localizedDescription)
             }
         }
+    }
+    #endif
+}
+
+/// Shared selection checkmark badge for batch-selection cover grids on iOS.
+private struct SelectionCheckmarkBadge: View {
+    let isSelected: Bool
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(isSelected ? Color.white : Color.black.opacity(0.32))
+                .frame(width: 24, height: 24)
+            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(isSelected ? Theme.accent : Color.white.opacity(0.92))
+        }
+        .padding(8)
     }
 }
 

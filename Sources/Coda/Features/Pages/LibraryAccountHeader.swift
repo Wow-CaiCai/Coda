@@ -20,6 +20,23 @@ extension LibraryAccountEntry {
             return LibraryAccountEntry(provider: provider, nickname: item.nickname, avatarURL: item.avatarURL)
         }
     }
+
+    #if os(iOS)
+    /// Returns the active primary platform's avatar URL, falling back to the first signed-in entry.
+    static func activeAvatarURL(in entries: [LibraryAccountEntry], activeProvider: MusicProvider) -> String? {
+        entries.first(where: { $0.provider == activeProvider })?.avatarURL ?? entries.first?.avatarURL
+    }
+
+    /// Switches the global primary platform to `provider` if different from the current one.
+    @MainActor static func switchPrimaryProvider(_ provider: MusicProvider) {
+        let account = AccountStore.shared
+        guard provider != account.provider, let item = AggregateMode.shared.account(of: provider) else { return }
+        Task {
+            do { try await MusicAccountManager.shared.makeBase(item) }
+            catch { ToastCenter.shared.show(error.localizedDescription) }
+        }
+    }
+    #endif
 }
 
 /// A shortcut beyond the primary buttons: a labeled capsule where the
@@ -155,9 +172,7 @@ struct LibraryAccountHeader: View {
         .onChange(of: accountManager.isSwitching) { switching in
             if !switching {
                 if !entries.isEmpty { stableEntries = entries }
-                if activeProvider == optimisticProvider {
-                    optimisticProvider = nil
-                }
+                optimisticProvider = nil
             }
         }
         #endif
@@ -213,32 +228,12 @@ struct LibraryAccountHeader: View {
                 }
             )
 
-            centeredNameLine
+            nameLine
 
             centeredShortcutsRow
                 .padding(.top, 12)
         }
         .frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder
-    private var centeredNameLine: some View {
-        if let active = activeEntry {
-            Text(active.nickname)
-                .font(.system(size: 22, weight: .bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .truncationMode(.tail)
-        } else {
-            Button(action: onLogin) {
-                Text("登录 Coda")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(Theme.accent)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .buttonStyle(.plain)
-        }
     }
 
     /// 6 circular buttons filling the width with tight, balanced spacing.
@@ -524,6 +519,7 @@ struct LibraryAccountHeader: View {
         }
     }
 
+    #if os(macOS)
     private func collectionsButton(@ViewBuilder label: () -> some View) -> some View {
         Button(action: onCollections, label: label)
             .buttonStyle(.pressable)
@@ -532,6 +528,7 @@ struct LibraryAccountHeader: View {
             .accessibilityLabel("收藏")
             .accessibilityIdentifier("profileCollections")
     }
+    #endif
 
     private func moreMenu(items: [LibraryShortcut], side: CGFloat) -> some View {
         Menu {
@@ -682,6 +679,7 @@ private struct CenteredCircularAvatarPicker: View {
                                     .offset(x: 2, y: 2)
                             }
                         }
+                        .contentShape(Circle())
                         .scaleEffect(scale)
                         .overlay(alignment: .bottom) {
                             Text(entry.provider.name)
@@ -693,7 +691,6 @@ private struct CenteredCircularAvatarPicker: View {
                                 .opacity(spread ? 1 : 0)
                                 .allowsHitTesting(false)
                         }
-                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .offset(x: x, y: y)
@@ -708,16 +705,15 @@ private struct CenteredCircularAvatarPicker: View {
         .highPriorityGesture(
             DragGesture(minimumDistance: 10)
                 .updating($dragDelta) { value, state, _ in
-                    guard spread, maxPan > minPan else { return }
                     state = value.translation.width
                 }
                 .onEnded { value in
-                    guard spread, maxPan > minPan else { return }
                     let target = panOffset + value.predictedEndTranslation.width * 0.4
                     withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.84)) {
                         panOffset = max(minPan, min(maxPan, target))
                     }
-                }
+                },
+            including: (spread && maxPan > minPan) ? .gesture : .subviews
         )
         .animation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8), value: animationKey)
     }

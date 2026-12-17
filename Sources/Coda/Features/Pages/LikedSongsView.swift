@@ -186,7 +186,7 @@ struct LikedSongsView: View {
     }
 
     /// Each platform lists its latest likes first, so the lists are taken side by side.
-    private static func merge(_ lists: [[Track]]) -> [Track] {
+    static func merge(_ lists: [[Track]]) -> [Track] {
         var seen = Set<Int>()
         var merged: [Track] = []
         for rank in 0..<(lists.map(\.count).max() ?? 0) {

@@ -495,7 +495,6 @@ struct AccountDetailsView: View {
     @Environment(\.openLogin) private var openLogin
     @Environment(\.openDestination) private var openDestination
     private var layout = ProfileDetailLayout()
-    @State private var detailRefresh = PanelRefreshGate()
     @State private var recordsRefresh = PanelRefreshGate()
     @State private var displayedAccount: String?
     @State private var displayedRecordsKey = ""
@@ -506,8 +505,6 @@ struct AccountDetailsView: View {
     @State private var records: [PlayRecordItem] = []
     @State private var isLoadingRecords = false
     @State private var recordError: String?
-    @State private var detail: ProfileStatistics?
-    @State private var detailFailed = false
 
     private let rankingOnly: Bool
 
@@ -519,7 +516,7 @@ struct AccountDetailsView: View {
                 #if os(iOS)
                 let backdropURL = rankingOnly
                     ? account.profile?.avatarUrl
-                    : (libraryEntries.first(where: { $0.provider == account.provider })?.avatarURL ?? libraryEntries.first?.avatarURL)
+                    : LibraryAccountEntry.activeAvatarURL(in: libraryEntries, activeProvider: account.provider)
                 #else
                 let backdropURL = rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL
                 #endif
@@ -589,14 +586,22 @@ struct AccountDetailsView: View {
         .panelRefresh(key: "account:\(week):\(rankPeriod):\(account.libraryRevision):\(statisticsRevision)") { force in
             if displayedAccount != MusicProviderContext.shared.authenticationKey {
                 displayedAccount = MusicProviderContext.shared.authenticationKey
-                detail = nil; records = []; detailFailed = false
-                detailRefresh.invalidate(); recordsRefresh.invalidate()
+                records = []
+                recordsRefresh.invalidate()
             }
-            async let profile: Void = loadDetail(force: force)
+            #if os(iOS)
+            if rankingOnly {
+                await loadRecords(force: force)
+            } else {
+                await account.refreshLibrary(force: force)
+                await account.refreshSublists(force: force)
+            }
+            #else
             async let ranking: Void = loadRecords(force: force)
             await account.refreshLibrary(force: force)
             await account.refreshSublists(force: force)
-            _ = await (profile, ranking)
+            _ = await ranking
+            #endif
         }
     }
 
@@ -614,7 +619,7 @@ struct AccountDetailsView: View {
             onCollections: { openDestination(.collections) },
             extras: iosLibraryExtras,
             activeProvider: account.provider,
-            onSelectProvider: switchPrimaryProvider,
+            onSelectProvider: LibraryAccountEntry.switchPrimaryProvider,
             onLiked: { openDestination(.likedSongs) },
             hasLiked: aggregate.providers.contains(where: { $0.descriptor.likedSongsAlwaysAvailable || aggregate.likedPlaylist(of: $0) != nil }),
             menuExtras: iosLibraryMenuExtras
@@ -652,16 +657,7 @@ struct AccountDetailsView: View {
             }
         ]
     }
-
-    private func switchPrimaryProvider(_ provider: MusicProvider) {
-        guard provider != account.provider, let item = aggregate.account(of: provider) else { return }
-        Task {
-            do { try await MusicAccountManager.shared.makeBase(item) }
-            catch { ToastCenter.shared.show(error.localizedDescription) }
-        }
-    }
-    #endif
-
+    #else
     private var libraryExtras: [LibraryShortcut] {
         var extras: [LibraryShortcut] = [
             LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
@@ -678,6 +674,7 @@ struct AccountDetailsView: View {
         })
         return extras
     }
+    #endif
 
     private var profileActions: some View {
         let hasProfile = account.profile != nil
@@ -719,31 +716,22 @@ struct AccountDetailsView: View {
 
     private var usesVerticalRanking: Bool {
         #if os(iOS)
-        rankingOnly || UIDevice.current.userInterfaceIdiom == .phone
+        true
         #else
         rankingOnly
-        #endif
-    }
-
-    private func accountModuleAction(_ destination: Destination) -> (() -> Void)? {
-        #if os(iOS)
-        guard UIDevice.current.userInterfaceIdiom == .pad, !rankingOnly else { return nil }
-        return { openDestination(destination) }
-        #else
-        return nil
         #endif
     }
 
     private var rankingHeader: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Spacing.component) {
-                SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
+                SectionHeader(title: "听歌排行")
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
                 rankingPeriodPicker
             }
             VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-                SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
+                SectionHeader(title: "听歌排行")
                 rankingPeriodPicker
             }
         }
@@ -800,29 +788,6 @@ struct AccountDetailsView: View {
             })
             .accessibilityIdentifier("accountRankingScroll")
         }
-    }
-
-    @MainActor
-    private func loadDetail(force: Bool = true) async {
-        guard account.provider.supports(.profileStatistics), let uid = account.authenticatedAccountID else { return }
-        guard let ticket = detailRefresh.begin(key: "\(uid):\(SidebarResources.playbackRevision):\(statisticsRevision)", lifetime: 60, force: force) else { return }
-        var success = false
-        defer { detailRefresh.finish(ticket, success: success) }
-        do {
-            let fetched = try await MusicLibrary.profileStatistics(uid: uid)
-            guard detailRefresh.accepts(ticket), account.authenticatedAccountID == uid else { return }
-            detail = fetched
-            detailFailed = false
-            success = true
-        } catch {
-            guard detailRefresh.accepts(ticket), account.authenticatedAccountID == uid else { return }
-            detailFailed = true
-        }
-    }
-
-    private func playRecords(startAt track: Track? = nil) {
-        PlayerService.shared.play(tracks: records.map(\.song), source: .none,
-                                  startAt: track, context: .recents)
     }
 
     @MainActor

@@ -1,16 +1,14 @@
+#if os(iOS)
 import AVFoundation
 import Foundation
 import os.log
-#if os(iOS)
 import SwiftUI
 import UIKit
-#endif
 
-#if os(iOS)
 /// Scans the user-visible iOS Files folder (`On My iPhone ▸ Coda`) for audio files
 /// placed there directly by the user (excluding Coda's own managed downloads).
-/// Reads only local tags, embedded/sidecar artwork, and sidecar/embedded lyrics;
-/// never modifies user files and never runs background network scraping.
+/// Reads local tags, embedded/sidecar artwork, and sidecar `.lrc` lyrics, and
+/// supports on-demand/post-scan metadata matching, stripping, and file renaming.
 @MainActor
 final class LocalImportedMusic: ObservableObject {
     static let shared = LocalImportedMusic()
@@ -43,10 +41,11 @@ final class LocalImportedMusic: ObservableObject {
     private nonisolated static let imageExtensions: [String] = ["jpg", "jpeg", "png", "webp"]
     private nonisolated static let folderCoverNames: [String] = ["cover", "folder", "front", "album"]
 
-    @Published private(set) var entries: [Entry] = []
+    private(set) var entries: [Entry] = []
     @Published private(set) var busyTrackIDs: Set<Int> = []
     private var entriesByID: [Int: Entry] = [:]
     private var cacheByPath: [String: CachedIndexEntry] = [:]
+    private var failedMatchTrackIDs: Set<Int> = []
     private var cacheLoaded = false
     private var scanToken = UUID()
     private var autoMatchTask: Task<Void, Never>?
@@ -63,13 +62,9 @@ final class LocalImportedMusic: ObservableObject {
     var trackIDs: Set<Int> { Set(entriesByID.keys) }
 
     func isLocalImport(_ trackID: Int) -> Bool { entriesByID[trackID] != nil }
-    func entry(for trackID: Int) -> Entry? { entriesByID[trackID] }
     func fileURL(for trackID: Int) -> URL? { entriesByID[trackID]?.fileURL }
-    func fileBaseName(for trackID: Int) -> String? {
-        entriesByID[trackID]?.fileURL.deletingPathExtension().lastPathComponent
-    }
 
-    /// Reads sidecar `.lrc` (same basename) or embedded lyrics tag if present.
+    /// Reads sidecar `.lrc` (same basename) if present.
     func localLyrics(for trackID: Int) async -> String? {
         guard let url = entriesByID[trackID]?.fileURL else { return nil }
         return await Task.detached(priority: .userInitiated) {
@@ -94,10 +89,7 @@ final class LocalImportedMusic: ObservableObject {
             let modifiedAt = Date(timeIntervalSince1970: item.modifiedAt)
             restored.append(Self.makeEntry(from: item, fileURL: fileURL, modifiedAt: modifiedAt))
         }
-        restored.sort { lhs, rhs in
-            if lhs.modifiedAt != rhs.modifiedAt { return lhs.modifiedAt > rhs.modifiedAt }
-            return lhs.track.name.localizedStandardCompare(rhs.track.name) == .orderedAscending
-        }
+        Self.sortEntries(&restored)
         entries = restored
         entriesByID = Dictionary(restored.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
@@ -149,7 +141,7 @@ final class LocalImportedMusic: ObservableObject {
     // MARK: - Metadata Match, Strip & Rename
 
     /// True when the local file is missing cover art, artist, or album metadata.
-    func needsMetadataMatch(_ entry: Entry) -> Bool {
+    private func needsMetadataMatch(_ entry: Entry) -> Bool {
         entry.track.album.picUrl == nil
             || entry.track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || entry.track.album.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -158,6 +150,7 @@ final class LocalImportedMusic: ObservableObject {
     /// Automatically matches metadata in the background for all imported tracks missing tags/covers.
     /// Triggered right after a manual local folder scan.
     func autoMatchMissingMetadata() {
+        failedMatchTrackIDs.removeAll()
         let targets = entries.filter { needsMetadataMatch($0) }.map(\.id)
         guard !targets.isEmpty else { return }
         autoMatchTask?.cancel()
@@ -177,13 +170,15 @@ final class LocalImportedMusic: ObservableObject {
     }
 
     /// Retries metadata matching once when playing a local file that still lacks metadata.
-    /// If matching fails, prompts the user to rename the file and retry.
+    /// If matching fails, remembers the failure (until renamed or manually retried) and prompts the user.
     func matchMetadataOnPlayIfNeeded(for trackID: Int) {
         guard let entry = entriesByID[trackID],
               needsMetadataMatch(entry),
+              !failedMatchTrackIDs.contains(trackID),
               !busyTrackIDs.contains(trackID) else { return }
         Task {
-            _ = await performMatchMetadata(for: trackID, notifySuccess: false, notifyFailure: true)
+            let ok = await performMatchMetadata(for: trackID, notifySuccess: false, notifyFailure: true)
+            if !ok { failedMatchTrackIDs.insert(trackID) }
         }
     }
 
@@ -191,6 +186,7 @@ final class LocalImportedMusic: ObservableObject {
     /// into the local audio file in the background without interactive prompts.
     func matchMetadata(for trackID: Int) {
         guard !busyTrackIDs.contains(trackID), entriesByID[trackID] != nil else { return }
+        failedMatchTrackIDs.remove(trackID)
         ToastCenter.shared.show(String(localized: "正在后台匹配媒体信息…"))
         Task {
             _ = await performMatchMetadata(for: trackID, notifySuccess: true, notifyFailure: true)
@@ -212,6 +208,8 @@ final class LocalImportedMusic: ObservableObject {
             candidates = (try? await MusicLibrary.search(rawTitle, type: .songs, limit: 10).songs) ?? []
         }
 
+        guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return false }
+
         guard let matched = Self.bestMatch(
             title: rawTitle,
             artist: rawArtist,
@@ -229,8 +227,12 @@ final class LocalImportedMusic: ObservableObject {
             artworkData = try? await URLSession.shared.data(from: coverURL).0
         }
 
+        guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return false }
+
         let tagMeta = AudioTagMetadata(track: matched, artworkData: artworkData)
         _ = await AudioFileTagger.embedIfSupported(at: entry.fileURL, metadata: tagMeta)
+
+        guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return false }
 
         let oldCover = cacheByPath[entry.relativePath]?.coverFileName
         let coverFileName = Self.saveCover(artworkData, for: entry.id, replacing: oldCover)
@@ -246,6 +248,7 @@ final class LocalImportedMusic: ObservableObject {
             durationMS: entry.track.durationMS > 0 ? entry.track.durationMS : matched.durationMS,
             coverFileName: coverFileName ?? oldCover
         )
+        failedMatchTrackIDs.remove(trackID)
         applyUpdatedEntry(updatedCached, fileURL: entry.fileURL, modifiedAt: newModDate)
         if notifySuccess {
             let summary = matched.artistNames.isEmpty ? matched.name : "\(matched.name) - \(matched.artistNames)"
@@ -262,6 +265,7 @@ final class LocalImportedMusic: ObservableObject {
         Task {
             defer { busyTrackIDs.remove(trackID) }
             _ = await AudioFileTagger.stripMetadataIfSupported(at: entry.fileURL)
+            guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return }
             if let oldCover = cacheByPath[entry.relativePath]?.coverFileName {
                 try? FileManager.default.removeItem(at: Self.coversDirectory.appendingPathComponent(oldCover))
             }
@@ -286,7 +290,7 @@ final class LocalImportedMusic: ObservableObject {
     /// Renames the local audio file (and matching sidecar `.lrc` / cover if present).
     @discardableResult
     func rename(trackID: Int, to rawName: String) -> Bool {
-        guard let entry = entriesByID[trackID] else { return false }
+        guard !busyTrackIDs.contains(trackID), let entry = entriesByID[trackID] else { return false }
         let ext = entry.fileURL.pathExtension
         var cleaned = rawName
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -331,11 +335,7 @@ final class LocalImportedMusic: ObservableObject {
         }
 
         let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let rootPath = documents.standardizedFileURL.path
-        let standardized = newURL.standardizedFileURL.path
-        let newRelativePath = standardized.hasPrefix(rootPath + "/")
-            ? String(standardized.dropFirst(rootPath.count + 1))
-            : newURL.lastPathComponent
+        let newRelativePath = Self.relativePath(of: newURL, under: documents.standardizedFileURL.path)
         let newID = Self.stableLocalID(for: newRelativePath)
 
         let oldCached = cacheByPath.removeValue(forKey: entry.relativePath)
@@ -369,9 +369,10 @@ final class LocalImportedMusic: ObservableObject {
             durationMS: entry.track.durationMS,
             coverFileName: newCoverFileName
         )
+        failedMatchTrackIDs.remove(entry.id)
         entriesByID.removeValue(forKey: entry.id)
         entries.removeAll { $0.id == entry.id }
-        applyUpdatedEntry(updatedCached, fileURL: newURL, modifiedAt: entry.modifiedAt)
+        applyUpdatedEntry(updatedCached, fileURL: newURL, modifiedAt: entry.modifiedAt, previousID: entry.id)
         ToastCenter.shared.show(String(localized: "已重命名文件"))
         return true
     }
@@ -379,7 +380,7 @@ final class LocalImportedMusic: ObservableObject {
     /// Presents a native iOS alert with a text field so renaming works reliably from any
     /// Menu, contextMenu, or full-screen sheet without SwiftUI alert-host conflicts.
     func presentRenameAlert(for trackID: Int) {
-        guard let currentName = fileBaseName(for: trackID) else { return }
+        guard let currentName = entriesByID[trackID]?.fileURL.deletingPathExtension().lastPathComponent else { return }
         guard let presenter = Self.topViewController() else { return }
 
         let alert = UIAlertController(
@@ -412,7 +413,7 @@ final class LocalImportedMusic: ObservableObject {
         return top
     }
 
-    private func applyUpdatedEntry(_ cached: CachedIndexEntry, fileURL: URL, modifiedAt: Date) {
+    private func applyUpdatedEntry(_ cached: CachedIndexEntry, fileURL: URL, modifiedAt: Date, previousID: Int? = nil) {
         cacheByPath[cached.relativePath] = cached
         let updated = Self.makeEntry(from: cached, fileURL: fileURL, modifiedAt: modifiedAt)
         entriesByID[updated.id] = updated
@@ -423,7 +424,21 @@ final class LocalImportedMusic: ObservableObject {
         }
         Self.saveCache(cacheByPath)
         DownloadManager.shared.notifyLocalImportedMusicChanged()
-        PlayerService.shared.refreshLocalImportedTrack(updated.track)
+        PlayerService.shared.refreshLocalImportedTrack(updated.track, previousID: previousID)
+    }
+
+    private nonisolated static func relativePath(of url: URL, under rootPath: String) -> String {
+        let standardized = url.standardizedFileURL.path
+        return standardized.hasPrefix(rootPath + "/")
+            ? String(standardized.dropFirst(rootPath.count + 1))
+            : url.lastPathComponent
+    }
+
+    private nonisolated static func sortEntries(_ entries: inout [Entry]) {
+        entries.sort { lhs, rhs in
+            if lhs.modifiedAt != rhs.modifiedAt { return lhs.modifiedAt > rhs.modifiedAt }
+            return lhs.track.name.localizedStandardCompare(rhs.track.name) == .orderedAscending
+        }
     }
 
     private nonisolated static func fileStats(at url: URL, fallbackSize: Int64, fallbackDate: Date) -> (Int64, Date) {
@@ -540,12 +555,7 @@ final class LocalImportedMusic: ObservableObject {
                   values.isHidden != true else { continue }
             let standardized = item.standardizedFileURL.path
             guard !managedPaths.contains(standardized) else { continue }
-            let rel: String
-            if standardized.hasPrefix(rootPath + "/") {
-                rel = String(standardized.dropFirst(rootPath.count + 1))
-            } else {
-                rel = item.lastPathComponent
-            }
+            let rel = relativePath(of: item, under: rootPath)
             let size = Int64(values.fileSize ?? 0)
             let modifiedAt = values.contentModificationDate ?? .distantPast
             discovered.append((item, rel, size, modifiedAt))
@@ -566,7 +576,7 @@ final class LocalImportedMusic: ObservableObject {
             }
 
             let id = stableLocalID(for: file.relativePath)
-            let meta = await readMetadata(for: file.url, id: id)
+            let meta = await readMetadata(for: file.url, id: id, replacingCover: cache[file.relativePath]?.coverFileName)
             let cached = CachedIndexEntry(
                 relativePath: file.relativePath,
                 byteCount: file.size,
@@ -583,21 +593,15 @@ final class LocalImportedMusic: ObservableObject {
             entries.append(makeEntry(from: cached, fileURL: file.url, modifiedAt: file.modifiedAt))
         }
 
-        if nextCache.count != cache.count {
+        let activeCovers = Set(nextCache.values.compactMap(\.coverFileName))
+        for (path, old) in cache where nextCache[path] == nil {
             cacheChanged = true
-            // Remove orphan extracted covers for deleted files.
-            let activeCovers = Set(nextCache.values.compactMap(\.coverFileName))
-            for (path, old) in cache where nextCache[path] == nil {
-                if let cover = old.coverFileName, !activeCovers.contains(cover) {
-                    try? fm.removeItem(at: coversDirectory.appendingPathComponent(cover))
-                }
+            if let cover = old.coverFileName, !activeCovers.contains(cover) {
+                try? fm.removeItem(at: coversDirectory.appendingPathComponent(cover))
             }
         }
 
-        entries.sort { lhs, rhs in
-            if lhs.modifiedAt != rhs.modifiedAt { return lhs.modifiedAt > rhs.modifiedAt }
-            return lhs.track.name.localizedStandardCompare(rhs.track.name) == .orderedAscending
-        }
+        sortEntries(&entries)
         return ScanResult(entries: entries, cache: nextCache, cacheChanged: cacheChanged)
     }
 
@@ -641,7 +645,7 @@ final class LocalImportedMusic: ObservableObject {
         let coverFileName: String?
     }
 
-    private nonisolated static func readMetadata(for url: URL, id: Int) async -> ExtractedMeta {
+    private nonisolated static func readMetadata(for url: URL, id: Int, replacingCover oldCover: String? = nil) async -> ExtractedMeta {
         let asset = AVURLAsset(url: url)
         var title = ""
         var artist = ""
@@ -688,18 +692,7 @@ final class LocalImportedMusic: ObservableObject {
             if artist.isEmpty { artist = parsed.artist }
         }
 
-        var coverFileName: String? = nil
-        if let artworkData, !artworkData.isEmpty {
-            let fileName = "local-\(abs(id)).jpg"
-            let dest = coversDirectory.appendingPathComponent(fileName)
-            do {
-                try FileManager.default.createDirectory(at: coversDirectory, withIntermediateDirectories: true)
-                try artworkData.write(to: dest, options: .atomic)
-                coverFileName = fileName
-            } catch {
-                log.error("Failed to save extracted local cover: \(error.localizedDescription, privacy: .public)")
-            }
-        }
+        let coverFileName = saveCover(artworkData, for: id, replacing: oldCover)
 
         return ExtractedMeta(
             title: title,

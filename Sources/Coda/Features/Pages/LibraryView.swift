@@ -68,7 +68,7 @@ struct LibraryView: View {
     private var libraryPage: some View {
         let entries = LibraryAccountEntry.enabled
         #if os(iOS)
-        let activeAvatar = entries.first(where: { $0.provider == account.provider })?.avatarURL ?? entries.first?.avatarURL
+        let activeAvatar = LibraryAccountEntry.activeAvatarURL(in: entries, activeProvider: account.provider)
         #else
         let activeAvatar = entries.first?.avatarURL
         #endif
@@ -99,7 +99,7 @@ struct LibraryView: View {
             onCollections: { openPhoneShortcut(.collections, requiresLogin: false) },
             extras: profileExtras,
             activeProvider: account.provider,
-            onSelectProvider: switchPrimaryProvider,
+            onSelectProvider: LibraryAccountEntry.switchPrimaryProvider,
             onLiked: { openPhoneShortcut(.likedSongs, requiresLogin: false) },
             hasLiked: !aggregate.providers.isEmpty,
             menuExtras: profileMenuExtras
@@ -125,14 +125,6 @@ struct LibraryView: View {
                 openPhoneShortcut(.playRanking)
             }
         ]
-    }
-
-    private func switchPrimaryProvider(_ provider: MusicProvider) {
-        guard provider != account.provider, let item = aggregate.account(of: provider) else { return }
-        Task {
-            do { try await MusicAccountManager.shared.makeBase(item) }
-            catch { ToastCenter.shared.show(error.localizedDescription) }
-        }
     }
     #endif
 

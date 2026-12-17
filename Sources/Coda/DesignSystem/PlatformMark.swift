@@ -186,6 +186,25 @@ struct PlatformMark: View {
     #endif
 }
 
+/// Platform name paired with its single-color vector mark for iOS native `Menu` rows (plain text on macOS).
+struct PlatformMenuLabel: View {
+    let provider: MusicProvider
+    var title: String? = nil
+
+    var body: some View {
+        let text = title ?? provider.name
+        #if os(iOS)
+        Label {
+            Text(text)
+        } icon: {
+            Image(uiImage: PlatformMark.menuImage(for: provider))
+        }
+        #else
+        Text(text)
+        #endif
+    }
+}
+
 /// The platforms offering one merged result.
 struct PlatformMarkRow: View {
     let providers: [MusicProvider]

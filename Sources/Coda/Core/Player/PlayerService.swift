@@ -3062,11 +3062,12 @@ final class PlayerService: ObservableObject {
         }
         let ext = url.pathExtension.lowercased()
         let quality: AudioQuality = ["flac", "wav", "alac", "aif", "aiff"].contains(ext) ? .lossless : .exhigh
+        let bitrate = AudioQualityCheck.localBitrate(url: url)
         currentExternalSourceID = nil
         externalSource = String(localized: "本地导入")
         externalQualityTitle = AudioQualityOption.unifiedLocal(url: url, quality: quality, duration: track.duration).title
-        externalBitrate = AudioQualityCheck.localBitrate(url: url)
-        reportingBitrate = externalBitrate.map { $0 / 1000 }
+        externalBitrate = bitrate
+        reportingBitrate = bitrate.map { $0 / 1000 }
         servedQishuiQualityOption = nil
         servedQuality = quality.rawValue
         isTrial = false
@@ -3077,20 +3078,24 @@ final class PlayerService: ObservableObject {
             durationMS: track.durationMS > 0 ? track.durationMS : nil,
             resumeAt: resumeAt
         )
-        LocalImportedMusic.shared.matchMetadataOnPlayIfNeeded(for: track.id)
+        if generation == resolveGeneration {
+            LocalImportedMusic.shared.matchMetadataOnPlayIfNeeded(for: track.id)
+        }
     }
 
     /// Refreshes in-memory queue and Now Playing metadata when a local imported file's
-    /// tags or cover art are matched, stripped, or renamed in the background.
-    func refreshLocalImportedTrack(_ updated: Track) {
-        for index in queue.indices where queue[index].id == updated.id {
+    /// tags, cover art, or filename (which changes its track ID) are updated.
+    func refreshLocalImportedTrack(_ updated: Track, previousID: Int? = nil) {
+        let matchID = previousID ?? updated.id
+        for index in queue.indices where queue[index].id == matchID {
             queue[index] = updated
         }
-        if currentTrack?.id == updated.id {
+        if currentTrack?.id == matchID {
             currentTrack = updated
             NowPlayingManager.shared.updateMetadata(for: updated, duration: duration > 0 ? duration : updated.duration)
-            objectWillChange.send()
             if lyrics == nil {
+                lyricsLoad?.task.cancel()
+                lyricsLoad = nil
                 let gen = resolveGeneration
                 Task { await loadLyrics(for: updated, generation: gen) }
             }

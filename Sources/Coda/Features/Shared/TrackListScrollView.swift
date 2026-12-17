@@ -734,19 +734,7 @@ struct MusicLibraryHeader: View {
         } else {
             Menu {
                 ForEach(uploadTargets) { target in
-                    Button {
-                        upload(target)
-                    } label: {
-                        #if os(iOS)
-                        Label {
-                            Text(target.name)
-                        } icon: {
-                            Image(uiImage: PlatformMark.menuImage(for: target))
-                        }
-                        #else
-                        Text(target.name)
-                        #endif
-                    }
+                    Button { upload(target) } label: { PlatformMenuLabel(provider: target) }
                 }
             } label: { Label(title, systemImage: "square.and.arrow.up") }
                 .disabled(isUploading)

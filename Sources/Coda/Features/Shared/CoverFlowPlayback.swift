@@ -82,12 +82,8 @@ final class CoverFlowPlayback: ObservableObject {
             RecentCollectionHistory.shared.recordLikedSongs(trackCount: cached.tracks.count)
             return
         }
-        let account = AccountStore.shared
         let mode = AggregateMode.shared
-        let ids: [Int] = mode.providers.compactMap { provider in
-            if provider == account.provider, let liked = account.likedSongsPlaylist { return liked.id }
-            return mode.likedPlaylist(of: provider)?.id
-        }
+        let ids = mode.providers.compactMap { mode.likedPlaylist(of: $0)?.id }
         guard !ids.isEmpty else {
             ToastCenter.shared.show(String(localized: "还没有喜欢的歌曲"))
             return
@@ -100,15 +96,7 @@ final class CoverFlowPlayback: ObservableObject {
             if !content.orderedTracks.isEmpty { lists.append(content.orderedTracks) }
         }
         try Task.checkCancellation()
-        var merged: [Track] = []
-        var seen = Set<Int>()
-        let maxCount = lists.map(\.count).max() ?? 0
-        for index in 0..<maxCount {
-            for list in lists where index < list.count {
-                let track = list[index]
-                if seen.insert(track.id).inserted { merged.append(track) }
-            }
-        }
+        let merged = LikedSongsView.merge(lists)
         guard !merged.isEmpty else {
             ToastCenter.shared.show(String(localized: "还没有喜欢的歌曲"))
             return

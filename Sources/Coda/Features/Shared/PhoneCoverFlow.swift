@@ -379,7 +379,17 @@ struct CoverFlowOverlay: View {
                 entries: playlists,
                 showsPlatform: activePlaylistFilter == .all && mode.providers.count > 1
             ) { ordered in
-                coverFlowPlaylistOrder = ordered.map { LibraryPlaylistOrder.encode($0.map(\.id)) } ?? ""
+                if let provider = activePlatformFilter {
+                    let current = LibraryPlaylistOrder.decode(coverFlowPlaylistOrder)
+                    let updated = LibraryPlaylistOrder.replacing(
+                        provider: provider,
+                        with: ordered?.map(\.id),
+                        in: current
+                    )
+                    coverFlowPlaylistOrder = LibraryPlaylistOrder.encode(updated)
+                } else {
+                    coverFlowPlaylistOrder = ordered.map { LibraryPlaylistOrder.encode($0.map(\.id)) } ?? ""
+                }
             }
         }
         #endif
@@ -453,12 +463,8 @@ struct CoverFlowOverlay: View {
                     }
                     if mode.providers.count > 1 {
                         ForEach(mode.providers) { provider in
-                            Label {
-                                Text(provider.name)
-                            } icon: {
-                                Image(uiImage: PlatformMark.menuImage(for: provider))
-                            }
-                            .tag(PlaylistFilter.platform(provider))
+                            PlatformMenuLabel(provider: provider)
+                                .tag(PlaylistFilter.platform(provider))
                         }
                     }
                 }

@@ -225,66 +225,6 @@ struct DownloadedMusicView: View {
             if !succeeded { ToastCenter.shared.show(String(localized: "部分下载未能移除，请重试")) }
         }
     }
-
-    private func header(tracks: [Track]) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Theme.Spacing.small) {
-                songCount(tracks: tracks)
-                Spacer(minLength: 12)
-                actionRow(tracks: tracks)
-            }
-            VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-                songCount(tracks: tracks)
-                ViewThatFits(in: .horizontal) {
-                    actionRow(tracks: tracks)
-                    VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                        downloadQueueButton
-                        playAllButton(tracks: tracks)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .pageHeaderTopPadding(Theme.Spacing.control)
-    }
-
-    private func songCount(tracks: [Track]) -> some View {
-        Text("已下载 \(tracks.count) 首")
-            .font(Theme.Typography.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func actionRow(tracks: [Track]) -> some View {
-        HStack(spacing: Theme.Spacing.small) {
-            downloadQueueButton
-            playAllButton(tracks: tracks)
-        }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private var downloadQueueButton: some View {
-        DownloadTasksButton(count: pendingCount, compact: true) { openDestination(.downloadTasks) }
-    }
-
-    private func playAllButton(tracks: [Track]) -> some View {
-        Button {
-            player.play(tracks: tracks, source: .none)
-        } label: {
-            Label("播放全部", systemImage: "play.fill")
-                .font(Theme.Typography.body.weight(.semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(.white)
-                .padding(.horizontal, Theme.Spacing.component)
-                .padding(.vertical, Theme.Spacing.small)
-                .background(Theme.accentGradient, in: Capsule())
-        }
-        .buttonStyle(.pressable)
-        .disabled(tracks.isEmpty)
-    }
 }
 
 /// Secondary download controls follow the music pages' spacing and row styling.
@@ -333,9 +273,12 @@ struct DownloadTasksView: View {
                             .font(Theme.Typography.body.weight(.semibold))
                             .frame(width: 30, height: 30)
                             .background(.primary.opacity(0.06), in: Circle())
+                            .contentShape(Circle())
                     }
                     #if os(macOS)
                     .menuStyle(.borderlessButton)
+                    #else
+                    .tint(.primary)
                     #endif
                     .fixedSize()
                     .accessibilityLabel("更多下载操作")
@@ -380,6 +323,7 @@ struct DownloadTasksView: View {
             .padding(.horizontal, 10)
             .frame(height: 30)
             .background(.primary.opacity(0.06), in: Capsule())
+            .contentShape(Capsule())
             .fixedSize()
         }
         .buttonStyle(.pressable)
@@ -633,9 +577,6 @@ struct DownloadCollectionButton: View {
     @State private var confirmRemoval = false
     @State private var pendingRemoval: Set<Int> = []
     @State private var isRemoving = false
-    #if os(iOS)
-    @State private var isScanningLocal = false
-    #endif
 
     private var collectionJobs: [DownloadJob] { downloads.jobs.filter { $0.owners.contains(owner) } }
     private var uniqueTrackIDs: Set<Int> { Set(tracks.map(\.id)) }

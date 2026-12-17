@@ -773,6 +773,8 @@ struct AggregateLibrarySections: View {
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var sectionWidth: CGFloat = 0
+    @AppStorage("libraryCollapsedProviders") private var collapsedProvidersRaw = ""
+    @AppStorage("libraryCollapsedRecents") private var isRecentsCollapsed = false
     #endif
 
     private var inset: CGFloat { insetsHeaders ? Theme.Layout.contentInset : 0 }
@@ -812,6 +814,36 @@ struct AggregateLibrarySections: View {
         let removeLabel = "从最近移除"
         #endif
         return VStack(alignment: .leading, spacing: sectionSpacing) {
+            #if os(iOS)
+            SectionHeader(
+                title: title,
+                subtitle: "\(recentCollections.items.count)",
+                isCollapsed: isRecentsCollapsed,
+                onToggleCollapse: {
+                    withAnimation(AppAnimation.quick) {
+                        isRecentsCollapsed.toggle()
+                    }
+                }
+            ) {
+                openDestination(.recentCollections)
+            }
+            .padding(.horizontal, insetsHeaders ? Theme.Layout.contentInset : 0)
+            if !isRecentsCollapsed {
+                HomeCoverShelf(items: recentCollections.items, cardWidth: cardWidth, rows: 1) { item in
+                    Button { openDestination(item.destination) } label: {
+                        recentCollectionCard(item, size: cardWidth, cornerRadius: coverRadius)
+                    }
+                    .buttonStyle(.interactiveCard)
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            recentCollections.remove(item)
+                        } label: {
+                            Label(removeLabel, systemImage: "trash")
+                        }
+                    }
+                }
+            }
+            #else
             SectionHeader(title: title, subtitle: "\(recentCollections.items.count)") {
                 openDestination(.recentCollections)
             }
@@ -829,6 +861,7 @@ struct AggregateLibrarySections: View {
                     }
                 }
             }
+            #endif
         }
         #if os(iOS)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
@@ -931,54 +964,93 @@ struct AggregateLibrarySections: View {
         #endif
     }
 
+    #if os(iOS)
+    private var collapsedProviders: Set<String> {
+        Set(collapsedProvidersRaw.split(separator: "\n").map(String.init))
+    }
+
+    private func isProviderCollapsed(_ provider: MusicProvider) -> Bool {
+        collapsedProviders.contains(provider.rawValue)
+    }
+
+    private func toggleProviderCollapsed(_ provider: MusicProvider) {
+        var set = collapsedProviders
+        if !set.insert(provider.rawValue).inserted {
+            set.remove(provider.rawValue)
+        }
+        withAnimation(AppAnimation.quick) {
+            collapsedProvidersRaw = set.sorted().joined(separator: "\n")
+        }
+    }
+    #endif
+
     private func platformShelf(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
         let error = mode.libraries[provider]?.error
+        #if os(iOS)
+        let isCollapsed = isProviderCollapsed(provider)
+        #else
+        let isCollapsed = false
+        #endif
         return VStack(alignment: .leading, spacing: sectionSpacing) {
+            #if os(iOS)
+            PlatformSectionHeader(
+                provider: provider,
+                count: entries.count,
+                isCollapsed: isCollapsed,
+                onToggleCollapse: { toggleProviderCollapsed(provider) }
+            ) {
+                openDestination(.platformPlaylists(provider))
+            }
+            .padding(.horizontal, inset)
+            #else
             PlatformSectionHeader(provider: provider, count: entries.count) {
                 openDestination(.platformPlaylists(provider))
             }
             .padding(.horizontal, inset)
-            if entries.isEmpty {
-                Group {
-                    if mode.loadingProviders.contains(provider) {
-                        ProgressView()
-                    } else if let error {
-                        HStack(spacing: Theme.Spacing.small) {
-                            Text(error).lineLimit(2)
-                            Button("重试") { Task { await mode.refresh(force: true) } }
+            #endif
+            if !isCollapsed {
+                if entries.isEmpty {
+                    Group {
+                        if mode.loadingProviders.contains(provider) {
+                            ProgressView()
+                        } else if let error {
+                            HStack(spacing: Theme.Spacing.small) {
+                                Text(error).lineLimit(2)
+                                Button("重试") { Task { await mode.refresh(force: true) } }
+                            }
+                        } else {
+                            Text("暂无歌单")
                         }
-                    } else {
-                        Text("暂无歌单")
-                    }
-                }
-                .font(Theme.Typography.secondary)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, minHeight: 120)
-            } else {
-                let cardWidth = shelfCardWidth
-                HomeCoverShelf(items: entries, cardWidth: cardWidth, rows: 1) { entry in
-                    Button { openDestination(.playlist(entry.playlist.id)) } label: {
-                        #if os(iOS)
-                        PlaylistCoverCard(playlist: entry.playlist, size: cardWidth,
-                                          cornerRadius: Theme.Radius.shelfCover,
-                                          badge: entry.provider,
-                                          badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"),
-                                          showsPlayCount: false)
-                        #else
-                        PlaylistCoverCard(playlist: entry.playlist, badge: entry.provider,
-                                          badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))
-                        #endif
-                    }
-                    .buttonStyle(.interactiveCard)
-                    .contextMenu { playlistMenu(entry) }
-                }
-                if let error {
-                    HStack(spacing: Theme.Spacing.small) {
-                        Text(error).lineLimit(2).foregroundStyle(.secondary)
-                        Button("重试") { Task { await mode.refresh(force: true) } }
                     }
                     .font(Theme.Typography.secondary)
-                    .padding(.horizontal, inset)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 120)
+                } else {
+                    let cardWidth = shelfCardWidth
+                    HomeCoverShelf(items: entries, cardWidth: cardWidth, rows: 1) { entry in
+                        Button { openDestination(.playlist(entry.playlist.id)) } label: {
+                            #if os(iOS)
+                            PlaylistCoverCard(playlist: entry.playlist, size: cardWidth,
+                                              cornerRadius: Theme.Radius.shelfCover,
+                                              badge: entry.provider,
+                                              badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"),
+                                              showsPlayCount: false)
+                            #else
+                            PlaylistCoverCard(playlist: entry.playlist, badge: entry.provider,
+                                              badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))
+                            #endif
+                        }
+                        .buttonStyle(.interactiveCard)
+                        .contextMenu { playlistMenu(entry) }
+                    }
+                    if let error {
+                        HStack(spacing: Theme.Spacing.small) {
+                            Text(error).lineLimit(2).foregroundStyle(.secondary)
+                            Button("重试") { Task { await mode.refresh(force: true) } }
+                        }
+                        .font(Theme.Typography.secondary)
+                        .padding(.horizontal, inset)
+                    }
                 }
             }
         }
@@ -1263,6 +1335,10 @@ private struct SelectionCheckmarkBadge: View {
 private struct PlatformSectionHeader: View {
     let provider: MusicProvider
     let count: Int
+    #if os(iOS)
+    var isCollapsed: Bool = false
+    var onToggleCollapse: (() -> Void)? = nil
+    #endif
     let action: () -> Void
     @State private var isHovering = false
 
@@ -1289,10 +1365,25 @@ private struct PlatformSectionHeader: View {
             .accessibilityValue(String(localized: "\(count) 个歌单"))
             #if os(iOS)
             Spacer()
-            Text("\(count)")
-                .font(Theme.Typography.secondary.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
+            HStack(spacing: 0) {
+                Text("\(count)")
+                    .font(Theme.Typography.secondary.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                if let onToggleCollapse {
+                    Button(action: onToggleCollapse) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isCollapsed ? 0 : 180))
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pressable)
+                    .padding(.trailing, -8)
+                    .accessibilityLabel(isCollapsed ? String(localized: "展开\(provider.name)歌单") : String(localized: "收起\(provider.name)歌单"))
+                }
+            }
             #else
             Text("\(count)")
                 .font(Theme.Typography.secondary)

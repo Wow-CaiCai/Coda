@@ -626,8 +626,13 @@ private struct CenteredCircularAvatarPicker: View {
             let fit = (containerWidth - 72) / CGFloat(n - 1)
             return min(Self.expandedStep, max(62, fit))
         }()
-        let minOffset = CGFloat(offsets.min() ?? 0) * spreadStep
-        let maxOffset = CGFloat(offsets.max() ?? 0) * spreadStep
+        let rawMinOffset = CGFloat(offsets.min() ?? 0) * spreadStep
+        let rawMaxOffset = CGFloat(offsets.max() ?? 0) * spreadStep
+        // When ≤ 5 platforms stay spread side-by-side, center the whole group so even counts
+        // (2 or 4) sit symmetrically instead of leaning to the right.
+        let centerShift: CGFloat = isAlwaysSpread ? (rawMinOffset + rawMaxOffset) / 2 : 0
+        let minOffset = rawMinOffset - centerShift
+        let maxOffset = rawMaxOffset - centerShift
         let halfVisible = max(0, (containerWidth - 76) / 2)
         let minPan = min(0, halfVisible - maxOffset)
         let maxPan = max(0, -halfVisible - minOffset)
@@ -642,7 +647,7 @@ private struct CenteredCircularAvatarPicker: View {
                 let depth = abs(offset)
                 let isActive = depth == 0
 
-                let x = CGFloat(offset) * (spread ? spreadStep : Self.collapsedStep) + effectivePan
+                let x = CGFloat(offset) * (spread ? spreadStep : Self.collapsedStep) - centerShift + effectivePan
                 let y: CGFloat = spread ? -10 : 0
                 let scale: CGFloat = spread
                     ? (isActive ? Self.expandedScale * 1.05 : Self.expandedScale * 0.96)

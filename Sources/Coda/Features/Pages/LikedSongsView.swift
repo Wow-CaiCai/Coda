@@ -30,8 +30,15 @@ struct LikedSongsView: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var sources = LikedSongsSources()
-    /// Nil lists every platform.
+    /// Nil lists every platform. Shared with Cover Flow on iOS so switching platforms stays in sync.
+    #if os(iOS)
+    @ObservedObject private var flowCenter = PhoneFlowCenter.shared
+    private var selection: MusicProvider? { flowCenter.likedSongsProvider }
+    private var selectionBinding: Binding<MusicProvider?> { $flowCenter.likedSongsProvider }
+    #else
     @State private var selection: MusicProvider?
+    private var selectionBinding: Binding<MusicProvider?> { $selection }
+    #endif
     @State private var filter = ""
     @State private var showSearch = false
     @AppStorage("sort.likedSongs") private var sort: MusicLibrarySort = .original
@@ -71,7 +78,7 @@ struct LikedSongsView: View {
                 MusicLibraryHeader(title: String(localized: "我喜欢的音乐"), icon: "heart.fill",
                                    tracks: tracks, subtitle: provider?.name ?? String(localized: "全部平台"),
                                    filter: $filter, sort: $sort,
-                                   historySource: $selection, historyProviders: lists.map(\.provider),
+                                   historySource: selectionBinding, historyProviders: lists.map(\.provider),
                                    historyAll: (String(localized: "全部平台"), "heart.fill",
                                                 String(localized: "红心来源"), "likedSourceMenu"),
                                    showSearch: $showSearch,

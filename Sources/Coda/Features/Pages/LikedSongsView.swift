@@ -74,12 +74,22 @@ struct LikedSongsView: View {
                                    historySource: $selection, historyProviders: lists.map(\.provider),
                                    historyAll: (String(localized: "全部平台"), "heart.fill",
                                                 String(localized: "红心来源"), "likedSourceMenu"),
-                                   showSearch: $showSearch) {
+                                   showSearch: $showSearch,
+                                   onShufflePlay: {
+                                       if let single {
+                                           player.playShuffled(tracks: queue, source: .playlist(single.summary.id),
+                                                               context: .playlist(id: single.summary.id, name: single.summary.name))
+                                       } else {
+                                           player.playShuffled(tracks: queue, source: .none)
+                                           RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
+                                       }
+                                   }) {
                     if let single {
                         player.play(tracks: queue, source: .playlist(single.summary.id),
                                     context: .playlist(id: single.summary.id, name: single.summary.name))
                     } else {
                         player.play(tracks: queue, source: .none)
+                        RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
                     }
                 }
             }
@@ -106,7 +116,13 @@ struct LikedSongsView: View {
                     playbackQueue: queue,
                     showsLikeButton: false,
                     showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
-                    showsMoreMenu: true
+                    showsMoreMenu: true,
+                    onUnlike: { track in
+                        Task { await unlike(track, in: shown) }
+                    },
+                    onPlayTrack: single == nil ? {
+                        RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
+                    } : nil
                 )
             }
         }
@@ -129,6 +145,11 @@ struct LikedSongsView: View {
         .panelRefresh(key: "liked:\(account.libraryRevision):" + shown.map { "\($0.provider.rawValue):\($0.summary.id)" }.joined(separator: ",")) { _ in
             await load(shown)
         }
+        .onChange(of: tracks.count) { count in
+            if provider == nil && count > 0 {
+                RecentCollectionHistory.shared.updateLikedSongsCount(count)
+            }
+        }
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: tracks.isEmpty || error.isEmpty ? nil : error) { Task { await load(shown) } }
         }
@@ -140,6 +161,28 @@ struct LikedSongsView: View {
                 group.addTask { @MainActor in await source.content.load(summary: source.summary) }
             }
         }
+    }
+
+    private func unlike(_ track: Track, in shown: [Source]) async {
+        let trackProvider = account.provider(for: track)
+        guard trackProvider.supportsFavoriteChanges else { return }
+        if account.isLiked(track.id) {
+            await account.toggleLike(trackID: track.id)
+        } else {
+            do {
+                try await MusicProviderContext.scope(trackProvider) {
+                    try await MusicLibrary.likeTrack(id: track.id, like: false)
+                }
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+                return
+            }
+        }
+        guard !account.isLiked(track.id) else { return }
+        if let source = shown.first(where: { $0.provider == trackProvider }) {
+            await source.content.remove(track)
+        }
+        ToastCenter.shared.show(String(localized: "已移除\(trackProvider.name)喜欢"))
     }
 
     /// Each platform lists its latest likes first, so the lists are taken side by side.

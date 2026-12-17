@@ -180,10 +180,12 @@ struct MusicTrackPanel: View {
     var removableFromPlaylistID: Int?
     var onRemoved: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
+    var onUnlike: ((Track) -> Void)?
     var recommendationContext: RecommendationContext?
     var onRecommendationReduced: ((Track, Track) -> Void)?
     var trailingText: ((Track) -> String?)?
     var selection: Binding<Set<Int>>? = nil
+    var onPlayTrack: (() -> Void)? = nil
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.musicLibraryContentWidth) private var contentWidth
     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = Theme.Layout.trackRowHeight
@@ -213,12 +215,14 @@ struct MusicTrackPanel: View {
                       source: source, context: context, playbackQueue: playbackQueue,
                       removableFromPlaylistID: removableFromPlaylistID, onRemoved: onRemoved,
                       onDeleteFromCloud: onDeleteFromCloud,
+                      onUnlike: onUnlike,
                       recommendationContext: recommendationContext,
                       onRecommendationReduced: onRecommendationReduced,
                       trailingText: trailingText,
                       onLastTrackAppear: horizontalLayout == nil ? onLastTrackAppear : nil,
                       selection: selection,
-                      horizontalLayout: horizontalLayout)
+                      horizontalLayout: horizontalLayout,
+                      onPlayTrack: onPlayTrack)
     }
 
     private var usesSingleLineAlbumRow: Bool {
@@ -604,6 +608,8 @@ struct MusicLibraryHeader: View {
     @Binding var filter: String
     @Binding var sort: MusicLibrarySort
     var selectDownloads: (() -> Void)? = nil
+    var scanLocal: (() -> Void)? = nil
+    var isScanningLocal = false
     var downloadTaskCount: Int = 0
     var openDownloadTasks: (() -> Void)? = nil
     /// Platforms the more menu offers to upload to.
@@ -618,6 +624,7 @@ struct MusicLibraryHeader: View {
     var clear: (() -> Void)? = nil
     var showSearch: Binding<Bool>? = nil
     var searchPrompt: String = String(localized: "搜索歌曲")
+    var onShufflePlay: (() -> Void)? = nil
     let play: () -> Void
 
     var phoneLayout = PhonePageLayout()
@@ -651,7 +658,10 @@ struct MusicLibraryHeader: View {
         PlaylistPrimaryActions(
             isSaved: false, canSave: false, canPlay: !tracks.isEmpty,
             isSaving: false, onToggleSaved: {}, onPlayAll: play,
-            onShufflePlay: { PlayerService.shared.playShuffled(tracks: tracks, source: .none) },
+            onShufflePlay: {
+                if let onShufflePlay { onShufflePlay() }
+                else { PlayerService.shared.playShuffled(tracks: tracks, source: .none) }
+            },
             showsSaveButton: false, horizontalPadding: horizontalPadding,
             leadingMenu: historyProviders.isEmpty ? openDownloadTasks.map { open in
                 AnyView(DownloadTasksButton(count: downloadTaskCount, action: open))
@@ -697,6 +707,14 @@ struct MusicLibraryHeader: View {
                     .disabled(tracks.isEmpty)
                     .accessibilityIdentifier("select-downloads")
             }
+            if let scanLocal {
+                Button(action: scanLocal) {
+                    Label(isScanningLocal ? String(localized: "正在扫描本地…") : String(localized: "扫描本地"),
+                          systemImage: "folder.badge.plus")
+                }
+                .disabled(isScanningLocal)
+                .accessibilityIdentifier("scan-local-music")
+            }
             if let upload, !uploadTargets.isEmpty {
                 uploadActions(upload)
             }
@@ -716,7 +734,19 @@ struct MusicLibraryHeader: View {
         } else {
             Menu {
                 ForEach(uploadTargets) { target in
-                    Button(target.name) { upload(target) }
+                    Button {
+                        upload(target)
+                    } label: {
+                        #if os(iOS)
+                        Label {
+                            Text(target.name)
+                        } icon: {
+                            Image(uiImage: PlatformMark.menuImage(for: target))
+                        }
+                        #else
+                        Text(target.name)
+                        #endif
+                    }
                 }
             } label: { Label(title, systemImage: "square.and.arrow.up") }
                 .disabled(isUploading)

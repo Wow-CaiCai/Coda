@@ -161,6 +161,29 @@ struct PlatformMark: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(provider.name)
     }
+
+    #if os(iOS)
+    private static let menuIconCache = OSAllocatedUnfairLock<[String: UIImage]>(initialState: [:])
+
+    /// Template UIImage for native UIKit/SwiftUI `Menu` rows (single-color, crisp at screen scale).
+    static func menuImage(for provider: MusicProvider, size: CGFloat = 18) -> UIImage {
+        let key = "\(provider.rawValue)@\(Int(size))"
+        if let cached = menuIconCache.withLock({ $0[key] }) { return cached }
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: format)
+        let image = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let scale = size / 24
+            cg.scaleBy(x: scale, y: scale)
+            cg.addPath(PlatformGlyph.drawing(for: provider).cgPath)
+            cg.setFillColor(UIColor.label.cgColor)
+            cg.fillPath()
+        }.withRenderingMode(.alwaysTemplate)
+        menuIconCache.withLock { $0[key] = image }
+        return image
+    }
+    #endif
 }
 
 /// The platforms offering one merged result.

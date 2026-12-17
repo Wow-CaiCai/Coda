@@ -108,6 +108,7 @@ struct TrackRow: View {
     var onRemoved: (() -> Void)?
     var onRecommendationReduced: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
+    var onUnlike: ((Track) -> Void)?
     let onPlay: () -> Void
 
     private let player = PlayerService.shared
@@ -143,11 +144,13 @@ struct TrackRow: View {
          showsMoreMenu: Bool = false, omittedArtistName: String? = nil,
          chartRank: Int? = nil, previousChartRank: Int? = nil, chartGrowthRatio: Double? = nil,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
-         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
+         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil,
+         onUnlike: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
         self.chartGrowthRatio = chartGrowthRatio
         self.chartRank = chartRank
         self.previousChartRank = previousChartRank
         self.onDeleteFromCloud = onDeleteFromCloud
+        self.onUnlike = onUnlike
         self.track = track
         self.index = index
         self.style = style
@@ -690,6 +693,15 @@ struct TrackRow: View {
                 Label("从云盘中删除", systemImage: "trash")
             }
         }
+        #if os(iOS)
+        if let onUnlike, trackProvider.supportsFavoriteChanges {
+            Button(role: .destructive) {
+                onUnlike(track)
+            } label: {
+                Label(String(localized: "移除\(trackProvider.name)喜欢"), systemImage: "heart.slash")
+            }
+        }
+        #endif
         if let pid = removableFromPlaylistID {
             Button(role: .destructive) {
                 Task {
@@ -745,12 +757,26 @@ struct TrackRow: View {
         } else if !validArtists.isEmpty {
             Menu {
                 ForEach(validArtists) { artist in
-                    Button(artist.name) { openDestination(.artist(artist.id)) }
+                    Button {
+                        openDestination(.artist(artist.id))
+                    } label: {
+                        #if os(iOS)
+                        Label(artist.name, systemImage: "music.mic")
+                        #else
+                        Text(artist.name)
+                        #endif
+                    }
                 }
             } label: {
                 Label("查看歌手", systemImage: "music.mic")
             }
         }
+        #if os(iOS)
+        if LocalImportedMusic.shared.isLocalImport(track.id) {
+            Divider()
+            LocalImportedTrackMenuItems(track: track)
+        }
+        #else
         Divider()
         Button {
             Platform.copyToPasteboard(string: "https://music.163.com/#/song?id=\(track.id)")
@@ -758,6 +784,7 @@ struct TrackRow: View {
         } label: {
             Label("复制链接", systemImage: "link")
         }
+        #endif
     }
 }
 
@@ -1066,6 +1093,7 @@ struct TrackListView: View {
     var removableFromPlaylistID: Int?
     var onRemoved: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
+    var onUnlike: ((Track) -> Void)?
     var recommendationContext: RecommendationContext?
     var onRecommendationReduced: ((Track, Track) -> Void)?
     var trailingText: ((Track) -> String?)?
@@ -1073,6 +1101,7 @@ struct TrackListView: View {
     var selection: Binding<Set<Int>>?
     var layout: Layout = .stack
     var horizontalLayout: HorizontalLayout?
+    var onPlayTrack: (() -> Void)? = nil
 
     // Playback state belongs to TrackRow; the list only starts playback.
     private let player = PlayerService.shared
@@ -1183,10 +1212,12 @@ struct TrackListView: View {
             onRecommendationReduced: recommendationContext == nil || recommendationHandler == nil
                 ? nil
                 : { replacement in recommendationHandler?(track, replacement) },
-            onDeleteFromCloud: onDeleteFromCloud
+            onDeleteFromCloud: onDeleteFromCloud,
+            onUnlike: onUnlike
         ) {
             player.play(tracks: playbackQueue ?? tracks, source: source, startAt: track,
                         context: context)
+            onPlayTrack?()
         }
         return VStack(spacing: 0) {
             if let selection {

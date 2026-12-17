@@ -227,7 +227,19 @@ struct AddToPlaylistContent: View {
         #else
         Menu {
             ForEach(creationPlatforms, id: \.self) { platform in
-                Button(platform.name) { beginCreating(on: platform) }
+                Button {
+                    beginCreating(on: platform)
+                } label: {
+                    #if os(iOS)
+                    Label {
+                        Text(platform.name)
+                    } icon: {
+                        Image(uiImage: PlatformMark.menuImage(for: platform))
+                    }
+                    #else
+                    Text(platform.name)
+                    #endif
+                }
             }
         } label: { createMenuLabel }
             .disabled(isSaving || creationPlatforms.isEmpty)

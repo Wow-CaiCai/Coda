@@ -45,6 +45,10 @@ enum Theme {
         static let large: CGFloat = 12
         /// Playlist and album covers, matching the home radar cards.
         static let cover: CGFloat = 22
+        /// Tighter cover radius for 3-column library grids on iOS.
+        static let compactCover: CGFloat = 14
+        /// Cover radius for 2.5-card horizontal library shelves on compact iOS.
+        static let shelfCover: CGFloat = 18
         /// Tall featured / radar cards on the home top row.
         static let featured: CGFloat = 22
         /// Small square artist portraits (shelves, grids, report tiles).

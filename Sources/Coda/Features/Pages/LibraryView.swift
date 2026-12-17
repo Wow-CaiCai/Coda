@@ -67,7 +67,12 @@ struct LibraryView: View {
 
     private var libraryPage: some View {
         let entries = LibraryAccountEntry.enabled
-        return ProfileDetailPage(artworkBackdropURL: isPhone ? nil : entries.first?.avatarURL,
+        #if os(iOS)
+        let activeAvatar = entries.first(where: { $0.provider == account.provider })?.avatarURL ?? entries.first?.avatarURL
+        #else
+        let activeAvatar = entries.first?.avatarURL
+        #endif
+        return ProfileDetailPage(artworkBackdropURL: isPhone ? nil : activeAvatar,
                                  usesArtworkBackdrop: !isPhone) {
             // Its own stack, so the title can lift it on phone/compact; same spacing as the page's.
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
@@ -84,6 +89,22 @@ struct LibraryView: View {
     }
 
     private var accountHeader: some View {
+        #if os(iOS)
+        LibraryAccountHeader(
+            entries: LibraryAccountEntry.enabled,
+            hasCollections: !aggregate.providers.isEmpty,
+            onLogin: { showLogin = true },
+            onRecents: { openPhoneShortcut(.recents, requiresLogin: false) },
+            onDownloads: { openPhoneShortcut(.downloaded, requiresLogin: false) },
+            onCollections: { openPhoneShortcut(.collections, requiresLogin: false) },
+            extras: profileExtras,
+            activeProvider: account.provider,
+            onSelectProvider: switchPrimaryProvider,
+            onLiked: { openPhoneShortcut(.likedSongs, requiresLogin: false) },
+            hasLiked: !aggregate.providers.isEmpty,
+            menuExtras: profileMenuExtras
+        )
+        #else
         LibraryAccountHeader(
             entries: LibraryAccountEntry.enabled,
             hasCollections: !aggregate.providers.isEmpty,
@@ -93,7 +114,27 @@ struct LibraryView: View {
             onCollections: { openPhoneShortcut(.collections, requiresLogin: false) },
             extras: profileExtras
         )
+        #endif
     }
+
+    #if os(iOS)
+    private var profileMenuExtras: [LibraryShortcut] {
+        guard aggregate.providers.contains(where: { $0.supports(.playRanking) }) else { return [] }
+        return [
+            LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
+                openPhoneShortcut(.playRanking)
+            }
+        ]
+    }
+
+    private func switchPrimaryProvider(_ provider: MusicProvider) {
+        guard provider != account.provider, let item = aggregate.account(of: provider) else { return }
+        Task {
+            do { try await MusicAccountManager.shared.makeBase(item) }
+            catch { ToastCenter.shared.show(error.localizedDescription) }
+        }
+    }
+    #endif
 
     private func openPhoneShortcut(_ destination: Destination, requiresLogin: Bool = true) {
         if requiresLogin && !account.hasAuthCookie {

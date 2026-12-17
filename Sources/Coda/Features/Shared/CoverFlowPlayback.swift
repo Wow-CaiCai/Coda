@@ -6,6 +6,7 @@ enum CoverFlowTarget: Hashable {
     /// Every platform's version of one album, the one to play first.
     case album([Int], name: String)
     case playlist(Int, name: String)
+    case likedSongs
     case track(Int)
 
     func isCurrent(source: PlaySource, trackID: Int?) -> Bool {
@@ -36,6 +37,7 @@ final class CoverFlowPlayback: ObservableObject {
                 switch target {
                 case .album(let ids, let name): try await playAlbum(ids, name: name)
                 case .playlist(let id, let name): try await playPlaylist(id, name: name)
+                case .likedSongs: try await playLikedSongs()
                 case .track: break
                 }
             } catch is CancellationError {
@@ -72,6 +74,47 @@ final class CoverFlowPlayback: ObservableObject {
         RecentCollectionHistory.shared.rememberCover(kind: .playlist, id: id, coverURL: content.detail?.coverURL)
         PlayerService.shared.play(tracks: content.orderedTracks, source: content.detail?.playSource ?? .playlist(id),
                                   context: .playlist(id: id, name: name))
+    }
+
+    private func playLikedSongs() async throws {
+        if let cached = PhoneFlowCenter.shared.songs[.likedSongs], !cached.tracks.isEmpty {
+            PlayerService.shared.play(tracks: cached.tracks, source: .none)
+            RecentCollectionHistory.shared.recordLikedSongs(trackCount: cached.tracks.count)
+            return
+        }
+        let account = AccountStore.shared
+        let mode = AggregateMode.shared
+        let ids: [Int] = mode.providers.compactMap { provider in
+            if provider == account.provider, let liked = account.likedSongsPlaylist { return liked.id }
+            return mode.likedPlaylist(of: provider)?.id
+        }
+        guard !ids.isEmpty else {
+            ToastCenter.shared.show(String(localized: "还没有喜欢的歌曲"))
+            return
+        }
+        var lists: [[Track]] = []
+        for id in ids {
+            try Task.checkCancellation()
+            let content = PlaylistContent(playlistID: id)
+            await content.load()
+            if !content.orderedTracks.isEmpty { lists.append(content.orderedTracks) }
+        }
+        try Task.checkCancellation()
+        var merged: [Track] = []
+        var seen = Set<Int>()
+        let maxCount = lists.map(\.count).max() ?? 0
+        for index in 0..<maxCount {
+            for list in lists where index < list.count {
+                let track = list[index]
+                if seen.insert(track.id).inserted { merged.append(track) }
+            }
+        }
+        guard !merged.isEmpty else {
+            ToastCenter.shared.show(String(localized: "还没有喜欢的歌曲"))
+            return
+        }
+        PlayerService.shared.play(tracks: merged, source: .none)
+        RecentCollectionHistory.shared.recordLikedSongs(trackCount: merged.count)
     }
 }
 

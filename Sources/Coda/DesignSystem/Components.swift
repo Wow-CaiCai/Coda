@@ -138,12 +138,21 @@ struct SectionHeader: View {
                 Text(title)
                     .font(Theme.Typography.sectionTitle.weight(.semibold))
             }
+            #if os(iOS)
+            Spacer()
+            if let subtitle {
+                Text(subtitle)
+                    .font(Theme.Typography.secondary.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            #else
             if let subtitle {
                 Text(subtitle)
                     .font(Theme.Typography.secondary)
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            #endif
         }
         // Usually sits right above a horizontal shelf; see aboveHorizontalScroller.
         .aboveHorizontalScroller()

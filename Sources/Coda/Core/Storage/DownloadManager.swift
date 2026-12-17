@@ -132,7 +132,13 @@ final class DownloadManager: ObservableObject {
     }
 
     func downloadedSongs(in collectionID: String? = nil) -> [Track] {
-        guard let collectionID else { return downloadedTracks.map(\.track) }
+        guard let collectionID else {
+            #if os(iOS)
+            return downloadedTracks.map(\.track) + LocalImportedMusic.shared.tracks
+            #else
+            return downloadedTracks.map(\.track)
+            #endif
+        }
         guard let collection = collections.first(where: { $0.id == collectionID }) else { return [] }
         let available = Set(downloadedTracks.map(\.id))
         var seen: Set<Int> = []
@@ -567,8 +573,19 @@ final class DownloadManager: ObservableObject {
         }
         var succeeded = true
         if !deletingTracks.isEmpty {
-            do { try await store.removeDownloads(trackIDs: deletingTracks, accountScope: scope) }
-            catch { succeeded = false }
+            #if os(iOS)
+            let localIDs = deletingTracks.filter { LocalImportedMusic.shared.isLocalImport($0) }
+            if !localIDs.isEmpty {
+                LocalImportedMusic.shared.remove(trackIDs: localIDs)
+            }
+            let managedIDs = deletingTracks.subtracting(localIDs)
+            #else
+            let managedIDs = deletingTracks
+            #endif
+            if !managedIDs.isEmpty {
+                do { try await store.removeDownloads(trackIDs: managedIDs, accountScope: scope) }
+                catch { succeeded = false }
+            }
         }
         if !cancelled.isEmpty || !deletingTracks.isEmpty { await refreshLibrary() }
         await pruneCollections()
@@ -1198,6 +1215,31 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    #if os(iOS)
+    /// Explicitly scans the user-visible iOS Files folder (`Coda`) when triggered from the menu.
+    @discardableResult
+    func scanLocalImportedMusic() async -> Int {
+        var managedPaths = Set<String>()
+        if let publicDir = CodaPaths.publicDownloads,
+           let available = try? await store.availableRecords(accountScope: scope) {
+            for record in available {
+                if let name = record.fileName, !name.isEmpty {
+                    managedPaths.insert(publicDir.appendingPathComponent(name).standardizedFileURL.path)
+                }
+            }
+        }
+        let count = await LocalImportedMusic.shared.scan(excluding: managedPaths)
+        notifyLocalImportedMusicChanged()
+        LocalImportedMusic.shared.autoMatchMissingMetadata()
+        return count
+    }
+
+    func notifyLocalImportedMusicChanged() {
+        rebuildDownloadIndex()
+        objectWillChange.send()
+    }
+    #endif
+
     func refreshLibrary() async {
         let requestID = UUID()
         libraryScanID = requestID
@@ -1217,6 +1259,9 @@ final class DownloadManager: ObservableObject {
             }
         }
         guard libraryScanID == requestID, !Task.isCancelled else { return }
+        #if os(iOS)
+        LocalImportedMusic.shared.restoreCachedIfPresent()
+        #endif
         let merged = libraryMergedTrackIDs
         offlineTracks = (result.filter { !merged.contains($0.id) } + offlineTracks.filter { merged.contains($0.id) })
             .sorted(by: Self.precedes)
@@ -1709,6 +1754,9 @@ final class DownloadManager: ObservableObject {
         downloadedTracks = offlineTracks.filter(\.isDownloaded)
         downloadedTrackIDs = Set(downloadedTracks.map(\.id))
         downloadedTrackIDs.formUnion(jobs.filter { $0.status == .complete && !$0.owners.isEmpty }.map { $0.track.id })
+        #if os(iOS)
+        downloadedTrackIDs.formUnion(LocalImportedMusic.shared.trackIDs)
+        #endif
         refreshTrackStates()
     }
 
@@ -1736,7 +1784,12 @@ final class DownloadManager: ObservableObject {
         // song's own playability decides, as it does upstream.
         let isCached = cachedTrackIDs.contains(state.trackID)
         let cachedOffline = network.isKnown && !network.connected && isCached
-        let isOffline = offlineTracksByID[state.trackID] != nil || cachedOffline
+        #if os(iOS)
+        let isLocalImport = LocalImportedMusic.shared.isLocalImport(state.trackID)
+        #else
+        let isLocalImport = false
+        #endif
+        let isOffline = offlineTracksByID[state.trackID] != nil || isLocalImport || cachedOffline
         let downloadedAssets: [TrackDownloadState.DownloadedAsset] = (offlineTracksByID[state.trackID]?.assets ?? [])
             .filter { !$0.retainedBy.isEmpty }
             .sorted { lhs, rhs in

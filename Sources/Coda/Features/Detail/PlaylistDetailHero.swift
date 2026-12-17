@@ -782,8 +782,20 @@ struct HistorySourceMenu: View {
     var body: some View {
         Menu {
             Picker(title, selection: $selection) {
+                #if os(iOS)
+                Label(allTitle, systemImage: allIcon).tag(MusicProvider?.none)
+                ForEach(providers) { provider in
+                    Label {
+                        Text(provider.name)
+                    } icon: {
+                        Image(uiImage: PlatformMark.menuImage(for: provider))
+                    }
+                    .tag(MusicProvider?.some(provider))
+                }
+                #else
                 Text(allTitle).tag(MusicProvider?.none)
                 ForEach(providers) { Text($0.name).tag(MusicProvider?.some($0)) }
+                #endif
             }
             .pickerStyle(.inline)
         } label: {
@@ -797,6 +809,9 @@ struct HistorySourceMenu: View {
                 .contentShape(Circle())
                 #endif
         }
+        #if os(iOS)
+        .tint(.primary)
+        #endif
         .accessibilityLabel(title)
         .accessibilityValue(selection?.name ?? allTitle)
         .accessibilityIdentifier(accessibilityID)

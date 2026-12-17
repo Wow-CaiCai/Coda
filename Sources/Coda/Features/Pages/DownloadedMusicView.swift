@@ -18,6 +18,9 @@ struct DownloadedMusicView: View {
     @State private var confirmRemoval = false
     @State private var pendingRemoval: Set<Int> = []
     @State private var isRemoving = false
+    #if os(iOS)
+    @State private var isScanningLocal = false
+    #endif
 
     init(collectionID: String? = nil) {
         self.collectionID = collectionID
@@ -49,7 +52,8 @@ struct DownloadedMusicView: View {
                                        filter: $filter, sort: $sort, selectDownloads: {
                                            selectedIDs = []
                                            isSelecting = true
-                                       }, downloadTaskCount: pendingCount, openDownloadTasks: {
+                                       }, scanLocal: localScanAction, isScanningLocal: localScanningState,
+                                       downloadTaskCount: pendingCount, openDownloadTasks: {
                                            openDestination(.downloadTasks)
                                        }, showSearch: $showSearch) {
                         player.play(tracks: displayed, source: .none)
@@ -176,6 +180,39 @@ struct DownloadedMusicView: View {
         .padding(.top, phoneLayout.isEnabled ? 0 : Theme.Spacing.control)
     }
 
+    private var localScanAction: (() -> Void)? {
+        #if os(iOS)
+        guard collectionID == nil else { return nil }
+        return { startLocalScan() }
+        #else
+        return nil
+        #endif
+    }
+
+    private var localScanningState: Bool {
+        #if os(iOS)
+        isScanningLocal
+        #else
+        false
+        #endif
+    }
+
+    #if os(iOS)
+    private func startLocalScan() {
+        guard !isScanningLocal else { return }
+        isScanningLocal = true
+        Task {
+            defer { isScanningLocal = false }
+            let count = await downloads.scanLocalImportedMusic()
+            if count > 0 {
+                ToastCenter.shared.show(String(localized: "已扫描本地，共 \(count) 首"))
+            } else {
+                ToastCenter.shared.show(String(localized: "未在“文件 - Coda”中发现本地音频"))
+            }
+        }
+    }
+    #endif
+
     private func removeSelection() {
         let ids = pendingRemoval
         guard !ids.isEmpty else { return }
@@ -280,13 +317,17 @@ struct DownloadTasksView: View {
                         }
                     }
                     Menu {
-                        Button("重试失败任务") {
+                        Button {
                             let count = pending.filter { [.failed, .unavailable].contains($0.status) }.count
                             MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
                                 Task { await downloads.resumeAll(failedOnly: true, allowsMetered: metered) }
                             }
+                        } label: {
+                            Label("重试失败任务", systemImage: "arrow.clockwise")
                         }
-                        Button("取消未完成任务", role: .destructive) { confirmCancelAll = true }
+                        Button(role: .destructive) { confirmCancelAll = true } label: {
+                            Label("取消未完成任务", systemImage: "xmark.circle")
+                        }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(Theme.Typography.body.weight(.semibold))
@@ -446,7 +487,15 @@ struct TrackDownloadActions: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        if LocalImportedMusic.shared.isLocalImport(track.id) {
+            EmptyView()
+        } else if track.platformSong?.kugou?.cloud == nil {
+            downloadBody
+        }
+        #else
         if track.platformSong?.kugou?.cloud == nil { downloadBody }
+        #endif
     }
 
     @ViewBuilder private var downloadBody: some View {
@@ -584,6 +633,9 @@ struct DownloadCollectionButton: View {
     @State private var confirmRemoval = false
     @State private var pendingRemoval: Set<Int> = []
     @State private var isRemoving = false
+    #if os(iOS)
+    @State private var isScanningLocal = false
+    #endif
 
     private var collectionJobs: [DownloadJob] { downloads.jobs.filter { $0.owners.contains(owner) } }
     private var uniqueTrackIDs: Set<Int> { Set(tracks.map(\.id)) }
@@ -688,22 +740,39 @@ struct DownloadCollectionButton: View {
             DownloadQualityMenu(title: "下载全部") { activate(quality: $0) }
         }
         if collectionJobs.contains(where: { [.queued, .resolving, .downloading, .waitingNetwork].contains($0.status) }) {
-            Button("暂停下载") {
-                Task { await downloads.pauseCollection(owner)
-                }
+            Button {
+                Task { await downloads.pauseCollection(owner) }
+            } label: {
+                #if os(iOS)
+                Label("暂停下载", systemImage: "pause.circle")
+                #else
+                Text("暂停下载")
+                #endif
             }
         }
         if canResume && !menuPresentation {
-            Button("继续下载") {
+            Button {
                 let count = collectionJobs.filter { $0.status.canResume }.count
                 MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
                     Task { await downloads.resumeCollection(owner, allowsMetered: metered) }
                 }
+            } label: {
+                #if os(iOS)
+                Label("继续下载", systemImage: "play.circle")
+                #else
+                Text("继续下载")
+                #endif
             }
         }
         if canResume || (isActive && !menuPresentation) {
-            Button("停止下载") {
+            Button(role: .destructive) {
                 Task { await downloads.cancelCollection(owner) }
+            } label: {
+                #if os(iOS)
+                Label("停止下载", systemImage: "xmark.circle")
+                #else
+                Text("停止下载")
+                #endif
             }
         }
         if !downloadedIDs.isEmpty && (!menuPresentation || !isComplete) {

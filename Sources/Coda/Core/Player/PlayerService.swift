@@ -1873,6 +1873,13 @@ final class PlayerService: ObservableObject {
         // for the goal; one found after a source failed may not be.
         streamOrigin = AudioCacheOrigin(bestFor: attempts.excluded.isEmpty ? goal : nil)
 
+        #if os(iOS)
+        if let localURL = LocalImportedMusic.shared.fileURL(for: track.id) {
+            await playLocalImportedFile(localURL, for: track, generation: generation, resumeAt: resumeAt)
+            return
+        }
+        #endif
+
         // A downloaded copy beats the network, and is all there is without one.
         if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease, goal: goal) {
             await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
@@ -2518,6 +2525,21 @@ final class PlayerService: ObservableObject {
         let offline = usesOfflineQueue
         let activeProviders = LyricsSource.activeProviders
         var showedStored = false
+        #if os(iOS)
+        if !userInitiated, let localLRC = await LocalImportedMusic.shared.localLyrics(for: track.id) {
+            guard !Task.isCancelled, isCurrent() else { return }
+            let response = LyricResponse(
+                lrc: .init(lyric: localLRC),
+                tlyric: nil, romalrc: nil, yrc: nil, ytlrc: nil, yromalrc: nil,
+                lyricUser: nil, transUser: nil, nolyric: nil, uncollected: nil
+            )
+            displayLyrics(response)
+            lyricsSource = source
+            resolvedLyricsSource = source
+            updateLyricsCursor(at: livePlaybackTime)
+            return
+        }
+        #endif
         if offline || !userInitiated, let stored = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
            offline || stored.requested == source.rawValue {
             guard !Task.isCancelled, isCurrent() else { return }
@@ -3030,6 +3052,51 @@ final class PlayerService: ObservableObject {
         }
         return lease
     }
+
+    #if os(iOS)
+    /// Plays an audio file imported directly into the iOS Files `Coda` folder.
+    private func playLocalImportedFile(_ url: URL, for track: Track, generation: Int, resumeAt: TimeInterval) async {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            handleUnplayable(track)
+            return
+        }
+        let ext = url.pathExtension.lowercased()
+        let quality: AudioQuality = ["flac", "wav", "alac", "aif", "aiff"].contains(ext) ? .lossless : .exhigh
+        currentExternalSourceID = nil
+        externalSource = String(localized: "本地导入")
+        externalQualityTitle = AudioQualityOption.unifiedLocal(url: url, quality: quality, duration: track.duration).title
+        externalBitrate = AudioQualityCheck.localBitrate(url: url)
+        reportingBitrate = externalBitrate.map { $0 / 1000 }
+        servedQishuiQualityOption = nil
+        servedQuality = quality.rawValue
+        isTrial = false
+        _ = await installResolvedAsset(
+            AVURLAsset(url: url),
+            for: track,
+            generation: generation,
+            durationMS: track.durationMS > 0 ? track.durationMS : nil,
+            resumeAt: resumeAt
+        )
+        LocalImportedMusic.shared.matchMetadataOnPlayIfNeeded(for: track.id)
+    }
+
+    /// Refreshes in-memory queue and Now Playing metadata when a local imported file's
+    /// tags or cover art are matched, stripped, or renamed in the background.
+    func refreshLocalImportedTrack(_ updated: Track) {
+        for index in queue.indices where queue[index].id == updated.id {
+            queue[index] = updated
+        }
+        if currentTrack?.id == updated.id {
+            currentTrack = updated
+            NowPlayingManager.shared.updateMetadata(for: updated, duration: duration > 0 ? duration : updated.duration)
+            objectWillChange.send()
+            if lyrics == nil {
+                let gen = resolveGeneration
+                Task { await loadLyrics(for: updated, generation: gen) }
+            }
+        }
+    }
+    #endif
 
     private func playOfflineFile(_ lease: OfflinePlaybackLease, for track: Track, generation: Int,
                                  resumeAt: TimeInterval = 0) async {

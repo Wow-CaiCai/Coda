@@ -516,7 +516,14 @@ struct AccountDetailsView: View {
     var body: some View {
         Group {
             if rankingOnly ? account.profile != nil : aggregate.hasLibrary {
-                ProfileDetailPage(artworkBackdropURL: rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL,
+                #if os(iOS)
+                let backdropURL = rankingOnly
+                    ? account.profile?.avatarUrl
+                    : (libraryEntries.first(where: { $0.provider == account.provider })?.avatarURL ?? libraryEntries.first?.avatarURL)
+                #else
+                let backdropURL = rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL
+                #endif
+                ProfileDetailPage(artworkBackdropURL: backdropURL,
                                   usesArtworkBackdrop: true) {
                     if !rankingOnly {
                         libraryHeader
@@ -524,10 +531,17 @@ struct AccountDetailsView: View {
                             .padding(.top, Theme.Spacing.component)
                             .accessibilityIdentifier("accountPageHeader")
                     }
+                    #if os(iOS)
+                    if rankingOnly, account.provider.supports(.playRanking) {
+                        rankingHeader.padding(.horizontal, layout.contentInset)
+                        rankingSongs
+                    }
+                    #else
                     if account.provider.supports(.playRanking) {
                         rankingHeader.padding(.horizontal, layout.contentInset)
                         rankingSongs
                     }
+                    #endif
                     if !rankingOnly {
                         AggregateLibrarySections(sectionSpacing: layout.sectionSpacing)
                     }
@@ -590,6 +604,22 @@ struct AccountDetailsView: View {
 
     /// Every enabled account side by side, in the user's platform order.
     private var libraryHeader: some View {
+        #if os(iOS)
+        LibraryAccountHeader(
+            entries: libraryEntries,
+            hasCollections: aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }),
+            onLogin: openLogin.callAsFunction,
+            onRecents: { openDestination(.recents) },
+            onDownloads: { openDestination(.downloaded) },
+            onCollections: { openDestination(.collections) },
+            extras: iosLibraryExtras,
+            activeProvider: account.provider,
+            onSelectProvider: switchPrimaryProvider,
+            onLiked: { openDestination(.likedSongs) },
+            hasLiked: aggregate.providers.contains(where: { $0.descriptor.likedSongsAlwaysAvailable || aggregate.likedPlaylist(of: $0) != nil }),
+            menuExtras: iosLibraryMenuExtras
+        )
+        #else
         LibraryAccountHeader(
             entries: libraryEntries,
             hasCollections: aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }),
@@ -599,7 +629,38 @@ struct AccountDetailsView: View {
             onCollections: { openDestination(.collections) },
             extras: libraryExtras
         )
+        #endif
     }
+
+    #if os(iOS)
+    private var iosLibraryExtras: [LibraryShortcut] {
+        [
+            LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
+                openDestination(.cloud)
+            },
+            LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
+                openDestination(.listeningReport)
+            }
+        ]
+    }
+
+    private var iosLibraryMenuExtras: [LibraryShortcut] {
+        guard aggregate.providers.contains(where: { $0.supports(.playRanking) }) else { return [] }
+        return [
+            LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
+                openDestination(.playRanking)
+            }
+        ]
+    }
+
+    private func switchPrimaryProvider(_ provider: MusicProvider) {
+        guard provider != account.provider, let item = aggregate.account(of: provider) else { return }
+        Task {
+            do { try await MusicAccountManager.shared.makeBase(item) }
+            catch { ToastCenter.shared.show(error.localizedDescription) }
+        }
+    }
+    #endif
 
     private var libraryExtras: [LibraryShortcut] {
         var extras: [LibraryShortcut] = [

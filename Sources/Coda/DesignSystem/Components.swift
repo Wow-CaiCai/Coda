@@ -303,6 +303,8 @@ struct PlayerSliderRail: View {
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var thumbDiameter: CGFloat = NowPlayingSliderStyle.draggingThumbDiameter
     var showsThumb = false
+    var animatesValue = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geometry in
@@ -326,6 +328,7 @@ struct PlayerSliderRail: View {
                     fillColor
                         .frame(width: horizontal ? filledLength : thickness,
                                height: horizontal ? thickness : filledLength)
+                        .animation(animatesValue && !reduceMotion ? .easeOut(duration: 0.16) : nil, value: value)
                 }
                 .frame(width: horizontal ? length : thickness,
                        height: horizontal ? thickness : length)
@@ -358,6 +361,7 @@ struct PlayerSlider: View {
     var bufferedColor: Color? = nil
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
+    var animatesExternalChanges = false
     var onChanged: (Double) -> Void
     var onEnded: (Double) -> Void = { _ in }
     var onCancelled: () -> Void = { }
@@ -375,7 +379,8 @@ struct PlayerSlider: View {
                 trackHeight: trackHeight,
                 thumbDiameter: isDragging ? NowPlayingSliderStyle.draggingThumbDiameter
                     : NowPlayingSliderStyle.hoveringThumbDiameter,
-                showsThumb: isDragging || isHovering
+                showsThumb: isDragging || isHovering,
+                animatesValue: animatesExternalChanges && !isDragging
             )
             .contentShape(Rectangle())
             #if os(macOS)

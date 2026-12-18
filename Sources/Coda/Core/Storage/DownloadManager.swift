@@ -134,7 +134,17 @@ final class DownloadManager: ObservableObject {
     func downloadedSongs(in collectionID: String? = nil) -> [Track] {
         guard let collectionID else {
             #if os(iOS)
-            return downloadedTracks.map(\.track) + LocalImportedMusic.shared.tracks
+            let localEntries = LocalImportedMusic.shared.entries
+            if localEntries.isEmpty {
+                return downloadedTracks.map(\.track)
+            }
+            let combined: [(track: Track, date: Date)] =
+                downloadedTracks.map { ($0.track, $0.downloadedAt) }
+                + localEntries.map { ($0.track, $0.modifiedAt) }
+            return combined.sorted {
+                if $0.date != $1.date { return $0.date > $1.date }
+                return $0.track.name.localizedStandardCompare($1.track.name) == .orderedAscending
+            }.map(\.track)
             #else
             return downloadedTracks.map(\.track)
             #endif
@@ -1216,9 +1226,9 @@ final class DownloadManager: ObservableObject {
     }
 
     #if os(iOS)
-    /// Explicitly scans the user-visible iOS Files folder (`Coda`) when triggered from the menu.
+    /// Explicitly scans the user-visible iOS Files folder (`Coda`) when triggered from the menu or auto-scan.
     @discardableResult
-    func scanLocalImportedMusic() async -> Int {
+    func scanLocalImportedMusic() async -> LocalImportedMusic.ScanSummary {
         var managedPaths = Set<String>()
         if let publicDir = CodaPaths.publicDownloads,
            let available = try? await store.availableRecords(accountScope: scope) {
@@ -1228,10 +1238,10 @@ final class DownloadManager: ObservableObject {
                 }
             }
         }
-        let count = await LocalImportedMusic.shared.scan(excluding: managedPaths)
+        let result = await LocalImportedMusic.shared.scan(excluding: managedPaths)
         notifyLocalImportedMusicChanged()
         LocalImportedMusic.shared.autoMatchMissingMetadata()
-        return count
+        return result
     }
 
     func notifyLocalImportedMusicChanged() {
@@ -1307,7 +1317,10 @@ final class DownloadManager: ObservableObject {
     }
 
     nonisolated private static func precedes(_ lhs: OfflineLibraryTrack, _ rhs: OfflineLibraryTrack) -> Bool {
-        lhs.track.name.localizedStandardCompare(rhs.track.name) == .orderedAscending
+        if lhs.downloadedAt != rhs.downloadedAt {
+            return lhs.downloadedAt > rhs.downloadedAt
+        }
+        return lhs.track.name.localizedStandardCompare(rhs.track.name) == .orderedAscending
     }
 
     /// One finished song must not rescan the library: read that song's records

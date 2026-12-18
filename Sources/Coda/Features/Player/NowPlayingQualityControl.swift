@@ -472,7 +472,9 @@ struct NowPlayingQualityControl: View {
                             .font(.system(size: 13, weight: .medium))
                         Text("切换音源")
                             .font(.system(size: 14.5, weight: .medium))
-                        Spacer(minLength: 8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .overlay(alignment: .trailing) {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.5))

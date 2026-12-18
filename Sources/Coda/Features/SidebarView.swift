@@ -515,13 +515,13 @@ struct AccountDetailsView: View {
             if rankingOnly ? account.profile != nil : aggregate.hasLibrary {
                 #if os(iOS)
                 let backdropURL = rankingOnly
-                    ? account.profile?.avatarUrl
+                    ? nil
                     : LibraryAccountEntry.activeAvatarURL(in: libraryEntries, activeProvider: account.provider)
                 #else
-                let backdropURL = rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL
+                let backdropURL = rankingOnly ? nil : libraryEntries.first?.avatarURL
                 #endif
                 ProfileDetailPage(artworkBackdropURL: backdropURL,
-                                  usesArtworkBackdrop: true) {
+                                  usesArtworkBackdrop: !rankingOnly) {
                     if !rankingOnly {
                         libraryHeader
                             .padding(.horizontal, layout.contentInset)
@@ -832,9 +832,37 @@ struct AccountSwitcherPopover: View {
     @ObservedObject private var accountManager = MusicAccountManager.shared
     @ObservedObject private var aggregateMode = AggregateMode.shared
 
+    /// Outer padding + inner card radius are paired to stay concentric with the system popover.
+    private var popoverPadding: CGFloat {
+        #if os(iOS)
+        if #available(iOS 26.0, *) { return 12 }
+        return 6
+        #else
+        return 10
+        #endif
+    }
+
+    private var cardCornerRadius: CGFloat {
+        #if os(iOS)
+        if #available(iOS 26.0, *) { return 22 }
+        return 8
+        #else
+        return 12
+        #endif
+    }
+
+    private var cardSpacing: CGFloat {
+        #if os(iOS)
+        if #available(iOS 26.0, *) { return 10 }
+        return 8
+        #else
+        return 10
+        #endif
+    }
+
     var body: some View {
         ScrollView {
-            VStack(spacing: 10) {
+            VStack(spacing: cardSpacing) {
                 // In the order set in account management; platforms without an
                 // account are browsed as a guest, and signing in lives in settings.
                 ForEach(AccountCardEntry.all) { entry in
@@ -848,7 +876,7 @@ struct AccountSwitcherPopover: View {
                     }
                 }
             }
-            .padding(12)
+            .padding(popoverPadding)
         }
         .frame(width: 300)
         .frame(maxHeight: 460)
@@ -860,7 +888,7 @@ struct AccountSwitcherPopover: View {
 
     private func switcherRow(_ identity: AccountCardIdentity, isOn: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            SwitcherCard(identity: identity, isOn: isOn)
+            SwitcherCard(identity: identity, isOn: isOn, cornerRadius: cardCornerRadius)
         }
         .buttonStyle(SwitcherCardButtonStyle())
         .disabled(accountManager.isSwitching)

@@ -421,11 +421,13 @@ struct PlatformPlaylistsView: View {
 /// Renders a recent collection item: aggregated 「我喜欢的音乐」 uses a red gradient
 /// card with a top-left heart + song count badge (only outside, never inside LikedSongsView).
 @ViewBuilder
-private func recentCollectionCard(_ item: RecentCollectionItem, size: CGFloat, cornerRadius: CGFloat) -> some View {
+private func recentCollectionCard(_ item: RecentCollectionItem, size: CGFloat, cornerRadius: CGFloat,
+                                  showsKindSubtitle: Bool = false) -> some View {
+    let subtitle = showsKindSubtitle ? item.kindLabel : nil
     if item.kind == .likedSongs {
         AggregatedLikedCard(
             title: item.name,
-            subtitle: nil,
+            subtitle: subtitle,
             trackCount: item.trackCount,
             size: size,
             cornerRadius: cornerRadius
@@ -435,7 +437,7 @@ private func recentCollectionCard(_ item: RecentCollectionItem, size: CGFloat, c
             coverURL: item.coverURL?.resizedImageURL(384),
             playlistID: item.kind == .playlist ? item.itemID : nil,
             title: item.name,
-            subtitle: nil,
+            subtitle: subtitle,
             size: size,
             cornerRadius: cornerRadius,
             badge: item.provider
@@ -505,7 +507,11 @@ private struct AggregatedLikedCard: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text(title)
                     .font(Theme.Typography.coverCardTitle)
-                    .lineLimit(isCompactPhone ? 2 : 1, reservesSpace: isCompactPhone)
+                    #if os(iOS)
+                    .lineLimit(2, reservesSpace: true)
+                    #else
+                    .lineLimit(1)
+                    #endif
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
@@ -570,7 +576,8 @@ struct RecentCollectionsView: View {
                                 selectableCard(item)
                             } else {
                                 NavigationLink(value: item.destination) {
-                                    recentCollectionCard(item, size: Theme.Layout.cardSize, cornerRadius: Theme.Radius.compactCover)
+                                    recentCollectionCard(item, size: Theme.Layout.cardSize, cornerRadius: Theme.Radius.compactCover,
+                                                         showsKindSubtitle: true)
                                 }
                                 .buttonStyle(.interactiveCard)
                                 .contextMenu {
@@ -591,7 +598,8 @@ struct RecentCollectionsView: View {
                                 selectableCard(item)
                             } else {
                                 NavigationLink(value: item.destination) {
-                                    recentCollectionCard(item, size: Theme.Layout.cardSize, cornerRadius: Theme.Radius.cover)
+                                    recentCollectionCard(item, size: Theme.Layout.cardSize, cornerRadius: Theme.Radius.cover,
+                                                         showsKindSubtitle: true)
                                 }
                                 .buttonStyle(.interactiveCard)
                                 .contextMenu {
@@ -682,9 +690,11 @@ struct RecentCollectionsView: View {
         } label: {
             ZStack(alignment: .topTrailing) {
                 #if os(iOS)
-                recentCollectionCard(item, size: Theme.Layout.cardSize, cornerRadius: Theme.Radius.compactCover)
+                recentCollectionCard(item, size: Theme.Layout.cardSize, cornerRadius: Theme.Radius.compactCover,
+                                     showsKindSubtitle: true)
                 #else
-                recentCollectionCard(item, size: Theme.Layout.cardSize, cornerRadius: Theme.Radius.cover)
+                recentCollectionCard(item, size: Theme.Layout.cardSize, cornerRadius: Theme.Radius.cover,
+                                     showsKindSubtitle: true)
                 #endif
                 SelectionCheckmarkBadge(isSelected: isSelected)
             }
@@ -811,6 +821,7 @@ struct AggregateLibrarySections: View {
         return VStack(alignment: .leading, spacing: sectionSpacing) {
             #if os(iOS)
             LibraryCollapsibleSectionHeader(
+                icon: "play.circle",
                 title: title,
                 count: recentCollections.items.count,
                 previewItems: recentCollections.items.prefix(3).map { item in
@@ -1400,6 +1411,7 @@ private enum LibraryPreviewThumb: Hashable {
 
 /// Borderless iOS library section header with red disclosure chevron and trailing preview/collapse controls.
 private struct LibraryCollapsibleSectionHeader: View {
+    var icon: String? = nil
     let title: LocalizedStringKey
     let count: Int
     let previewItems: [LibraryPreviewThumb]
@@ -1411,11 +1423,20 @@ private struct LibraryCollapsibleSectionHeader: View {
     var body: some View {
         HStack(alignment: .center, spacing: Theme.Spacing.small) {
             Button(action: action) {
-                HStack(spacing: Theme.Spacing.tight) {
-                    Text(title)
-                        .font(Theme.Typography.sectionTitle.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    DisclosureChevron()
+                HStack(alignment: .center, spacing: Theme.Spacing.small) {
+                    if let icon {
+                        Image(systemName: icon)
+                            .font(.system(size: 18.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .frame(width: 20, height: 20)
+                            .accessibilityHidden(true)
+                    }
+                    HStack(spacing: Theme.Spacing.tight) {
+                        Text(title)
+                            .font(Theme.Typography.sectionTitle.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        DisclosureChevron()
+                    }
                 }
                 .contentShape(Rectangle())
             }

@@ -842,6 +842,9 @@ public struct IOSMainWindow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showLogin = false
+    /// Resolved foreground scheme of the active page (e.g. `.dark` over a dark
+    /// artwork detail view in Light Mode) so pre-iOS 26 floating bars adapt.
+    @State private var activePageColorScheme: ColorScheme?
     @State private var homePath: [Destination] = []
     @State private var explorePath: [Destination] = []
     @State private var libraryPath: [Destination] = []
@@ -1091,7 +1094,8 @@ public struct IOSMainWindow: View {
         }
         .modifier(MiniPlayerAccessoryModifier(
             transitionNamespace: nowPlayingTransition,
-            isEnabled: !isPhoneLandscape
+            isEnabled: !isPhoneLandscape,
+            legacyColorScheme: activePageColorScheme
         ))
     }
 
@@ -1172,9 +1176,11 @@ public struct IOSMainWindow: View {
             .onChange(of: selectedTab) { tab in
                 if pagerTab != tab { pagerTab = tab }
             }
+            .onPreferenceChange(AppPageColorSchemeKey.self) { activePageColorScheme = $0 }
 
             if !isPhoneLandscape {
                 GlassTabBar(items: IOSTab.barItems, selection: tabSelection, onReselect: popToRoot)
+                    .environment(\.colorScheme, activePageColorScheme ?? resolvedColorScheme)
                     .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
                     .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
                     .padding(.bottom, Theme.Layout.FloatingChrome.bottomMargin)
@@ -1427,6 +1433,7 @@ public struct IOSMainWindow: View {
             .opacity(isTabOnScreen ? 1 : 0)
             .animation(nil, value: isTabOnScreen)
             .allowsHitTesting(selectedTab == tab)
+            .transformPreference(AppPageColorSchemeKey.self) { if !isShown { $0 = nil } }
             .zIndex(isShown ? 1 : 0)
     }
 
@@ -1936,6 +1943,9 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
     let transitionNamespace: Namespace.ID
     /// Off while the phone is turned: `LandscapeChromeBar` carries the mini player.
     let isEnabled: Bool
+    /// Active page scheme for pre-iOS 26 docked overlay; unused on iOS 26+.
+    var legacyColorScheme: ColorScheme? = nil
+    @Environment(\.colorScheme) private var colorScheme
 
     /// Always attached so the TabView keeps its identity: adding the
     /// accessory later would rebuild every tab on first playback.
@@ -1969,6 +1979,7 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
         content.overlay(alignment: .bottom) {
             if isEnabled {
                 IOSMiniPlayerBar(presentation: .legacyOverlay, transitionNamespace: transitionNamespace)
+                    .environment(\.colorScheme, legacyColorScheme ?? colorScheme)
                     .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
                     .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
                     .padding(.bottom, Theme.Layout.FloatingChrome.bottomMargin

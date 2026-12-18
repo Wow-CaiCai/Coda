@@ -589,6 +589,7 @@ private struct SceneScrollProbe: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             connect()
+            position?.syncInsets()
         }
 
         func connect() {
@@ -718,16 +719,17 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
     private var observations: [NSKeyValueObservation] = []
     private var store: SceneScrollPositionStore?
     private var storageKey: SceneScrollPositionStore.Key?
-    /// `x` is measured from the leading content edge, not the raw content
-    /// offset: the left safe-area inset changes with rotation (and with the
-    /// snapshot layout of a backgrounded scene), and a raw landscape offset
-    /// restored in portrait leaves that inset as blank space before the content.
+    /// Both axes are stored relative to the leading/top safe-area inset rather
+    /// than as raw content offsets: rotation, dark/light mode transitions, and
+    /// dynamic top bars (such as selection headers) change `adjustedContentInset`,
+    /// and restoring a raw offset shifts the content under the bar or leaves a gap.
     private var offset: CGPoint? {
         didSet {
             if let storageKey, let offset { store?.offsets[storageKey] = offset }
         }
     }
     private var leadingInset: CGFloat?
+    private var topInset: CGFloat?
     private var startsAtTop = false
     private var suspended = false
     private var restoring = false
@@ -775,12 +777,13 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
         scroll.panGestureRecognizer.addTarget(self, action: #selector(userDidScroll))
         if offset == nil { startsAtTop = true }
         leadingInset = scroll.adjustedContentInset.left
+        topInset = scroll.adjustedContentInset.top
         observations = [
             scroll.observe(\.contentOffset, options: [.new]) { [weak self] scroll, _ in
                 guard let self else { return }
                 let scrolled = max(0, scroll.contentOffset.y + scroll.adjustedContentInset.top)
                 self.onTopScrollChange?(scrolled)
-                guard !self.applying, !self.followLeadingInset(of: scroll) else { return }
+                guard !self.applying, !self.followInsets(of: scroll) else { return }
                 if self.restoring { self.scheduleRestore() }
                 else if !self.suspended && !self.startsAtTop { self.offset = self.recorded(scroll) }
             },
@@ -788,7 +791,7 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
                 if self?.restoring == true { self?.scheduleRestore() }
             },
             scroll.observe(\.bounds, options: [.new]) { [weak self] scroll, _ in
-                guard let self, !self.applying, !self.followLeadingInset(of: scroll) else { return }
+                guard let self, !self.applying, !self.followInsets(of: scroll) else { return }
                 if self.restoring { self.scheduleRestore() }
             }
         ]
@@ -821,28 +824,52 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
     }
 
     private func recorded(_ scroll: UIScrollView) -> CGPoint {
-        CGPoint(x: scroll.contentOffset.x + scroll.adjustedContentInset.left, y: scroll.contentOffset.y)
+        CGPoint(
+            x: scroll.contentOffset.x + scroll.adjustedContentInset.left,
+            y: scroll.contentOffset.y + scroll.adjustedContentInset.top
+        )
     }
 
     private func contentOffset(for saved: CGPoint, in scroll: UIScrollView) -> CGPoint {
         let left = scroll.adjustedContentInset.left
-        return CGPoint(x: max(saved.x, 0) - left, y: saved.y)
+        let top = scroll.adjustedContentInset.top
+        return CGPoint(x: max(saved.x, 0) - left, y: max(saved.y, 0) - top)
     }
 
-    /// Rotation changes the leading safe-area inset without moving the
-    /// content. Keep the leading content edge where it was instead of letting
-    /// the old inset become a gap. Returns whether the offset was corrected.
-    private func followLeadingInset(of scroll: UIScrollView) -> Bool {
-        let inset = scroll.adjustedContentInset.left
-        guard let previous = leadingInset, previous != inset else {
-            leadingInset = inset
+    func syncInsets() {
+        guard let scroll = scrollView, !applying, !suspended else { return }
+        _ = followInsets(of: scroll)
+    }
+
+    /// Rotation, dark/light mode changes, and dynamic top bars (such as
+    /// selection headers) change `adjustedContentInset` without necessarily
+    /// keeping `contentOffset` anchored to the same visible content edge.
+    /// Preserve the scrolled distance so content neither slips under a top bar
+    /// nor gains a stray leading gap.
+    private func followInsets(of scroll: UIScrollView) -> Bool {
+        let left = scroll.adjustedContentInset.left
+        let top = scroll.adjustedContentInset.top
+        let leftChanged = leadingInset.map { abs($0 - left) > 0.5 } ?? false
+        let topChanged = topInset.map { abs($0 - top) > 0.5 } ?? false
+        guard leftChanged || topChanged else {
+            leadingInset = left
+            topInset = top
             return false
         }
-        leadingInset = inset
+        let previousLeft = leadingInset ?? left
+        let previousTop = topInset ?? top
+        leadingInset = left
+        topInset = top
         guard !scroll.isTracking, !scroll.isDecelerating else { return false }
-        let savedX = startsAtTop ? 0 : (offset?.x ?? scroll.contentOffset.x + previous)
-        let target = CGPoint(x: max(savedX, 0) - inset, y: scroll.contentOffset.y)
-        guard scroll.contentOffset != target else { return true }
+        let savedX = startsAtTop ? 0 : (offset?.x ?? scroll.contentOffset.x + previousLeft)
+        let savedY = startsAtTop ? 0 : (offset?.y ?? scroll.contentOffset.y + previousTop)
+        let target = CGPoint(
+            x: leftChanged ? max(savedX, 0) - left : scroll.contentOffset.x,
+            y: topChanged ? max(savedY, 0) - top : scroll.contentOffset.y
+        )
+        guard abs(scroll.contentOffset.x - target.x) > 0.5 || abs(scroll.contentOffset.y - target.y) > 0.5 else {
+            return true
+        }
         applying = true
         UIView.performWithoutAnimation { scroll.setContentOffset(target, animated: false) }
         applying = false
@@ -865,6 +892,7 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
             self.applying = true
             scroll.layoutIfNeeded()
             self.leadingInset = scroll.adjustedContentInset.left
+            self.topInset = scroll.adjustedContentInset.top
             let offset = self.startsAtTop
                 ? CGPoint(x: -scroll.adjustedContentInset.left, y: -scroll.adjustedContentInset.top)
                 : self.contentOffset(for: self.offset ?? self.recorded(scroll), in: scroll)

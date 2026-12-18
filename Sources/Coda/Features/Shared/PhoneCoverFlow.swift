@@ -211,6 +211,9 @@ struct CoverFlowOverlay: View {
     var topInset: CGFloat = 6
     /// Horizontal margin reserved on each side of the title for top floating controls.
     var titleHorizontalInset: CGFloat = LandscapeChromeBar.sideInset + 56
+    /// Trailing inset for the Cover Flow top-right filter/order button; wide windows
+    /// offset it past `WideTopChromeTrailing` so those buttons never cover it.
+    var topTrailingControlInset: CGFloat = LandscapeChromeBar.sideInset
     /// Height reserved below the row for the floating chrome bar.
     var bottomInset: CGFloat = LandscapeChromeBar.height + LandscapeChromeBar.bottomInset
 
@@ -505,7 +508,7 @@ struct CoverFlowOverlay: View {
         }
         .tint(.primary)
         .padding(.top, topInset)
-        .padding(.trailing, LandscapeChromeBar.sideInset)
+        .padding(.trailing, topTrailingControlInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .opacity(hidesRow || isTurning ? 0 : 1)
         .allowsHitTesting(!(hidesRow || isTurning))
@@ -579,7 +582,7 @@ struct CoverFlowOverlay: View {
         }
         .tint(.primary)
         .padding(.top, topInset)
-        .padding(.trailing, LandscapeChromeBar.sideInset)
+        .padding(.trailing, topTrailingControlInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .opacity(hidesRow || isTurning ? 0 : 1)
         .allowsHitTesting(!(hidesRow || isTurning))

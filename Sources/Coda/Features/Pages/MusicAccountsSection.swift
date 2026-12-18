@@ -93,7 +93,13 @@ struct MusicAccountsSection: View {
                 #endif
             }
         } footer: {
-            if isReordering { Text("拖动调整平台顺序，同一平台的账号一起移动。") }
+            #if os(iOS)
+            Text("长按拖动可调整平台顺序，排序将影响推荐页及各页面的歌单展示顺序。")
+            #else
+            Text(isReordering
+                 ? "拖动调整平台顺序，同一平台的账号会一起移动，排序将影响推荐页及各页面的歌单展示顺序。"
+                 : "点击「排序」可调整平台顺序，排序将影响推荐页及各页面的歌单展示顺序。")
+            #endif
         }
         .task(id: "\(manager.currentID ?? "guest")|\(manager.accounts.map { "\($0.id):\($0.credentials.hashValue)" }.sorted().joined(separator: "|"))") {
             do { try manager.rememberCurrent() } catch { presentation.errorMessage = error.localizedDescription }

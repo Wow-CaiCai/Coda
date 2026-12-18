@@ -925,6 +925,7 @@ struct VolumeSlider: View {
         PlayerSlider(
             fraction: Double(player.volume), axis: .vertical, fillColor: .primary,
             trackColor: .primary.opacity(NowPlayingSliderStyle.trackOpacity),
+            animatesExternalChanges: true,
             onChanged: { player.volume = Float($0) },
             onEnded: { player.volume = Float($0) }
         )

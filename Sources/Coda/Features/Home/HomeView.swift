@@ -344,11 +344,19 @@ struct CoverCardBody: View {
     }
 
     private var effectiveTitleLineLimit: Int {
-        isCompactPhone ? max(titleLineLimit, 2) : titleLineLimit
+        #if os(iOS)
+        max(titleLineLimit, 2)
+        #else
+        titleLineLimit
+        #endif
     }
 
     private var effectiveReservesSpace: Bool {
-        isCompactPhone ? true : reservesTitleSpace
+        #if os(iOS)
+        true
+        #else
+        reservesTitleSpace
+        #endif
     }
 
     var body: some View {
@@ -481,9 +489,7 @@ struct HomeToplistsSection: View {
         for chart in model.toplists {
             if let provider = model.toplistProviders[chart.id] {
                 if grouped[provider] == nil { order.append(provider) }
-                if (grouped[provider]?.count ?? 0) < 4 {
-                    grouped[provider, default: []].append(chart)
-                }
+                grouped[provider, default: []].append(chart)
             } else if unattributed.count < 4 {
                 unattributed.append(chart)
             }
@@ -491,12 +497,31 @@ struct HomeToplistsSection: View {
 
         if !order.isEmpty {
             return order.compactMap { provider in
-                guard let charts = grouped[provider], !charts.isEmpty else { return nil }
+                guard let all = grouped[provider], !all.isEmpty else { return nil }
+                let charts = Self.featuredCharts(for: provider, from: all)
                 return PlatformToplistColumn(id: provider.rawValue, provider: provider, charts: charts)
             }
         }
         guard !unattributed.isEmpty else { return [] }
         return [PlatformToplistColumn(id: "default", provider: nil, charts: unattributed)]
+    }
+
+    private static func featuredCharts(for provider: MusicProvider, from charts: [ToplistItem]) -> [ToplistItem] {
+        guard provider == .qq else { return Array(charts.prefix(4)) }
+        let preferredKeywords = ["流行指数", "热歌", "飙升", "新歌"]
+        var picked: [ToplistItem] = []
+        var seen = Set<Int>()
+        for keyword in preferredKeywords {
+            if let match = charts.first(where: { $0.name.contains(keyword) && seen.insert($0.id).inserted }) {
+                picked.append(match)
+            }
+        }
+        for chart in charts where picked.count < 4 {
+            if seen.insert(chart.id).inserted {
+                picked.append(chart)
+            }
+        }
+        return Array(picked.prefix(4))
     }
 
     private var compactShelfHeight: CGFloat {
@@ -750,23 +775,32 @@ private struct SearchToplistCompactRow: View, Equatable {
     let onPlay: (Track, [Track]) -> Void
 
     static let coverSize: CGFloat = 88
+    private static let coverCornerRadius: CGFloat = 15
+    /// Concentric with `coverCornerRadius`: inset (6) + badge radius (9) == 15.
+    private static let badgeInset: CGFloat = 6
+    private static let badgeDiameter: CGFloat = (coverCornerRadius - badgeInset) * 2
 
     var body: some View {
         HStack(alignment: .center, spacing: 13) {
             Button(action: onOpen) {
                 CachedAsyncImage(url: chart.coverImgUrl?.resizedImageURL(240), animated: false)
                     .frame(width: Self.coverSize, height: Self.coverSize)
-                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Self.coverCornerRadius, style: .continuous))
                     .overlay(alignment: .topLeading) {
                         if let provider {
-                            CoverPlatformMarks(providers: [provider])
+                            PlatformMark(provider: provider, size: 13)
+                                .foregroundStyle(.white)
+                                .frame(width: Self.badgeDiameter, height: Self.badgeDiameter)
+                                .background(Circle().fill(.black.opacity(0.24)))
+                                .padding(Self.badgeInset)
+                                .allowsHitTesting(false)
                         }
                     }
                     .overlay(
-                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        RoundedRectangle(cornerRadius: Self.coverCornerRadius, style: .continuous)
                             .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
                     )
-                    .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: Self.coverCornerRadius, style: .continuous))
             }
             .buttonStyle(.pressable)
             .accessibilityLabel(provider.map { "\($0.name) \(chart.name)" } ?? chart.name)

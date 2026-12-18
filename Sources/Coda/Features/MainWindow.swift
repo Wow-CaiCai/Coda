@@ -91,6 +91,7 @@ struct MainWindow: View {
     @StateObject private var scrollPositions = SceneScrollPositionStore()
     @State private var viewportSize = SceneViewportSize()
     @State private var legacyPageBackground: Color?
+    @State private var legacyPageColorScheme: ColorScheme?
     #endif
     // Observe only the chrome flags on both macOS and iOS. Every other PlayerService
     // change (queue, buffering, lyrics, quality) would otherwise re-render the window
@@ -406,7 +407,8 @@ struct MainWindow: View {
                 sideInset: 20,
                 bottomHeight: bottomHeight,
                 bottomOffset: bottomOffset,
-                onPageBackgroundChange: { legacyPageBackground = $0 }
+                onPageBackgroundChange: { legacyPageBackground = $0 },
+                onPageColorSchemeChange: { legacyPageColorScheme = $0 }
             ) {
                 browsingStage(size: size, topTitleInset: topInset, bottomCoverFlowInset: wideBottomChromeHeight + legacySystemInsets.bottom)
                     .padding(.bottom, compactWindowLayout ? legacyKeyboardOverlap : 0)
@@ -424,6 +426,7 @@ struct MainWindow: View {
             } bottom: {
                 if compactWindowLayout {
                     compactBottomChrome
+                        .environment(\.colorScheme, legacyPageColorScheme ?? colorScheme)
                 } else {
                     wideBottomBar(bottomInset: LandscapeChromeBar.bottomInset)
                 }
@@ -528,6 +531,8 @@ struct MainWindow: View {
             Group {
                 if showsCoverFlow, let page = wideCoverFlowPage {
                     let path = binding(for: selectedTab)
+                    let trailingButtonCount = (canToggleCoverFlow ? 1 : 0) + (!isShowingSettings ? 1 : 0)
+                    let topTrailingOffset = 20 + CGFloat(trailingButtonCount) * (FloatingGlassCircleButton.defaultDiameter + 8)
                     CoverFlowOverlay(
                         page: page,
                         previous: path.wrappedValue.isEmpty ? nil
@@ -547,6 +552,7 @@ struct MainWindow: View {
                         animatesEntrySlide: coverFlowAnimatesSlide,
                         topInset: topTitleInset,
                         titleHorizontalInset: 180,
+                        topTrailingControlInset: topTrailingOffset,
                         bottomInset: bottomCoverFlowInset
                     )
                     #if os(iOS)
@@ -600,6 +606,7 @@ struct MainWindow: View {
             .opacity(isHidden ? 0 : 1)
             .animation(nil, value: isHidden)
             .allowsHitTesting(selectedTab == tab)
+            .transformPreference(AppPageColorSchemeKey.self) { if !isShown { $0 = nil } }
             .zIndex(isShown ? 1 : 0)
     }
 

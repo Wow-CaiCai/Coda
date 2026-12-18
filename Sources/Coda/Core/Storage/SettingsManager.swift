@@ -229,6 +229,7 @@ final class SettingsManager: ObservableObject {
         static let wifiQuality = "settings.wifiPlaybackQuality"
         static let cellularQuality = "settings.cellularPlaybackQuality"
         static let downloadQuality = "settings.downloadQuality"
+        static let autoScanLocalMusic = "settings.autoScanLocalMusic"
         static let appearance = "settings.appearance"
         static let showTranslation = "settings.showLyricsTranslation"
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
@@ -379,6 +380,11 @@ final class SettingsManager: ObservableObject {
     /// The level new downloads request, following the current playback network tier when unset.
     var preferredDownloadQuality: AudioQuality {
         downloadQuality.fixedQuality ?? preferredPlaybackQuality
+    }
+
+    /// Automatically scan the iOS Files `Coda` folder for newly added local audio when entering Downloads.
+    @Published var autoScanLocalMusic: Bool {
+        didSet { RunLog.setting("自动扫描本地音乐", oldValue, autoScanLocalMusic); UserDefaults.standard.set(autoScanLocalMusic, forKey: Keys.autoScanLocalMusic) }
     }
 
     static let audioCacheSizeRangeMB = 100...10_000
@@ -580,6 +586,7 @@ final class SettingsManager: ObservableObject {
         playbackSourceMode = defaults.string(forKey: Keys.sourceMode).flatMap(PlaybackSourceMode.init) ?? .auto
         defaults.removeObject(forKey: Keys.autoPreferSource)
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback
+        autoScanLocalMusic = defaults.bool(forKey: Keys.autoScanLocalMusic)
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
         let storedWifiPrefetch = defaults.object(forKey: Keys.wifiPrefetchCount) as? Int ?? 3
         wifiPrefetchCount = Self.prefetchCountChoices.contains(storedWifiPrefetch) ? storedWifiPrefetch : 3

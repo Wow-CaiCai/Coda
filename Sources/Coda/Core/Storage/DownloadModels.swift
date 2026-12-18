@@ -95,6 +95,10 @@ struct OfflineLibraryTrack: Identifiable {
     var id: Int { track.id }
     var isDownloaded: Bool { assets.contains { !$0.retainedBy.isEmpty } }
     var byteCount: Int64 { assets.reduce(0) { $0 + $1.expectedFileSize } }
+    /// Most recent download/modification timestamp among the track's stored audio files.
+    var downloadedAt: Date {
+        assets.compactMap(\.verifiedModificationDate).max() ?? .distantPast
+    }
 }
 
 struct DownloadCatalog: Codable {

@@ -1014,8 +1014,11 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     }
 
     private func drawSymbol(_ name: String, cx: CGFloat, cy: CGFloat, pt: CGFloat) {
+        let isLinearDownload = name == "arrow.down"
+        let effectivePt = isLinearDownload ? pt * 1.06 : pt
         #if os(iOS)
-        let cfg = UIImage.SymbolConfiguration(pointSize: pt, weight: .semibold)
+        let weight: UIImage.SymbolWeight = isLinearDownload ? .heavy : .semibold
+        let cfg = UIImage.SymbolConfiguration(pointSize: effectivePt, weight: weight)
             .applying(UIImage.SymbolConfiguration.preferringMonochrome())
         let image = (UIImage(systemName: "\(name).fill", withConfiguration: cfg)
             ?? UIImage(systemName: name, withConfiguration: cfg))?
@@ -1023,7 +1026,8 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         guard let image else { return }
         image.draw(at: CGPoint(x: cx - image.size.width * 0.5, y: cy - image.size.height * 0.5))
         #else
-        let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: .semibold)
+        let weight: NSFont.Weight = isLinearDownload ? .heavy : .semibold
+        let cfg = NSImage.SymbolConfiguration(pointSize: effectivePt, weight: weight)
             .applying(.preferringMonochrome())
         let base = NSImage(systemSymbolName: "\(name).fill", accessibilityDescription: nil)
             ?? NSImage(systemSymbolName: name, accessibilityDescription: nil)

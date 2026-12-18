@@ -94,10 +94,15 @@ final class LocalImportedMusic: ObservableObject {
         entriesByID = Dictionary(restored.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
+    struct ScanSummary: Sendable, Equatable {
+        let added: Int
+        let total: Int
+    }
+
     /// Scans Documents for user-imported audio files, skipping files managed by `OfflineStore`.
     @discardableResult
-    func scan(excluding managedPaths: Set<String>) async -> Int {
-        guard !CodaPaths.isOfflineUITest else { return 0 }
+    func scan(excluding managedPaths: Set<String>) async -> ScanSummary {
+        guard !CodaPaths.isOfflineUITest else { return ScanSummary(added: 0, total: 0) }
         if !cacheLoaded {
             cacheByPath = Self.loadCache()
             cacheLoaded = true
@@ -105,20 +110,24 @@ final class LocalImportedMusic: ObservableObject {
         let token = UUID()
         scanToken = token
         let existingCache = cacheByPath
+        let previousPaths = Set(existingCache.keys)
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
         let result = await Task.detached(priority: .utility) {
             await Self.performScan(documents: documents, excluding: managedPaths, cache: existingCache)
         }.value
 
-        guard scanToken == token, !Task.isCancelled else { return entries.count }
+        guard scanToken == token, !Task.isCancelled else {
+            return ScanSummary(added: 0, total: entries.count)
+        }
         entries = result.entries
         entriesByID = Dictionary(result.entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if result.cacheChanged {
             cacheByPath = result.cache
             Self.saveCache(result.cache)
         }
-        return entries.count
+        let added = Set(result.entries.map(\.relativePath)).subtracting(previousPaths).count
+        return ScanSummary(added: added, total: entries.count)
     }
 
     /// Deletes user-selected imported audio files from Documents and cleans cached covers.

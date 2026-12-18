@@ -8,6 +8,15 @@ struct AppPageBackgroundKey: PreferenceKey {
     }
 }
 
+/// The active page's resolved foreground color scheme (e.g. `.dark` over a dark
+/// artwork backdrop in Light Mode) so floating pre-iOS 26 chrome matches it.
+struct AppPageColorSchemeKey: PreferenceKey {
+    static var defaultValue: ColorScheme?
+    static func reduce(value: inout ColorScheme?, nextValue: () -> ColorScheme?) {
+        value = nextValue() ?? value
+    }
+}
+
 private struct AppMainTitleBoundsKey: PreferenceKey {
     static var defaultValue: Anchor<CGRect>?
     static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
@@ -198,6 +207,7 @@ private struct AppRootNavigationTitle: ViewModifier {
 private struct AppNavigationBarBackground: ViewModifier {
     @State private var mainTitleHidden: Bool?
     @State private var pageBackground: Color?
+    @State private var pageColorScheme: ColorScheme?
     var phoneLayout = PhonePageLayout()
     @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
     #if os(macOS)
@@ -208,7 +218,7 @@ private struct AppNavigationBarBackground: ViewModifier {
             #if os(iOS)
             .toolbarRole(.navigationStack)
             .toolbar(phoneLayout.isEnabled && !phoneLandscapeChrome ? .visible : .hidden, for: .navigationBar)
-            .modifier(PhoneNavigationGlass(backgroundColor: pageBackground))
+            .modifier(PhoneNavigationGlass(backgroundColor: pageBackground, pageColorScheme: pageColorScheme))
             #else
             // MainWindowConfigurator controls NSToolbar visibility. Hiding the
             // SwiftUI window toolbar also removes the native window buttons
@@ -224,6 +234,7 @@ private struct AppNavigationBarBackground: ViewModifier {
             }
             #endif
             .onPreferenceChange(AppPageBackgroundKey.self) { pageBackground = $0 }
+            .onPreferenceChange(AppPageColorSchemeKey.self) { pageColorScheme = $0 }
     }
 
     private func titleTracking(_ content: Content) -> some View {
@@ -254,12 +265,18 @@ private struct AppNavigationBarBackground: ViewModifier {
 /// titles, buttons, scroll-edge transitions and the back gesture.
 private struct PhoneNavigationGlass: ViewModifier {
     let backgroundColor: Color?
+    let pageColorScheme: ColorScheme?
     var phoneLayout = PhonePageLayout()
     @ViewBuilder
     func body(content: Content) -> some View {
         if phoneLayout.isEnabled {
             if #available(iOS 26.0, *) { content }
-            else { content.background(LegacyPhoneNavigationGlass(backgroundColor: backgroundColor)) }
+            else {
+                content.background(LegacyPhoneNavigationGlass(
+                    backgroundColor: backgroundColor,
+                    pageColorScheme: pageColorScheme
+                ))
+            }
         } else { content }
     }
 }
@@ -268,6 +285,7 @@ private struct PhoneNavigationGlass: ViewModifier {
 /// large titles and pushed pages keep UIKit's sizing and back gestures.
 private struct LegacyPhoneNavigationGlass: UIViewControllerRepresentable {
     let backgroundColor: Color?
+    let pageColorScheme: ColorScheme?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -277,7 +295,7 @@ private struct LegacyPhoneNavigationGlass: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: NavigationGlassController, context: Context) {
         controller.pageBackground = backgroundColor.map { UIColor($0) }
-        controller.dark = colorScheme == .dark
+        controller.dark = (pageColorScheme ?? colorScheme) == .dark
         controller.reduceTransparency = reduceTransparency
         controller.applyAppearance()
     }
@@ -304,6 +322,17 @@ private final class NavigationGlassController: UIViewController {
         applyAppearance()
     }
 
+    /// The view controller pushed directly onto `navigationController`, which owns
+    /// the `UINavigationItem` UIKit cross-fades during push/pop transitions.
+    private var navigationOwner: UIViewController? {
+        guard let nav = navigationController else { return nil }
+        var current: UIViewController? = self
+        while let parent = current?.parent, parent !== nav {
+            current = parent
+        }
+        return current
+    }
+
     func applyAppearance() {
         // Updates can arrive while a retained tab is off screen. Its next
         // appearance will apply its own environment without recoloring another tab.
@@ -322,15 +351,25 @@ private final class NavigationGlassController: UIViewController {
             appearance.shadowColor = UIColor.white.withAlphaComponent(
                 GlassSurfaceStyle.highlightOpacity(dark: dark) * 0.35)
         }
-        bar.standardAppearance = appearance
-        // At the scroll edge, match the page without a material tint or seam.
+        // Keep the scroll-edge bar transparent so each page's own background shows
+        // through without painting an opaque dark block over a light parent during pop.
         let scrollEdge = UINavigationBarAppearance()
-        scrollEdge.configureWithOpaqueBackground()
-        scrollEdge.backgroundColor = pageBackground ?? .systemBackground
+        scrollEdge.configureWithTransparentBackground()
         scrollEdge.shadowColor = .clear
-        bar.scrollEdgeAppearance = scrollEdge
-        bar.compactAppearance = appearance
-        bar.compactScrollEdgeAppearance = scrollEdge
+
+        // Apply per-page on `navigationItem` rather than mutating the shared
+        // `navigationBar`, so UIKit cleanly interpolates appearances on swipe-back.
+        if let item = navigationOwner?.navigationItem {
+            item.standardAppearance = appearance
+            item.scrollEdgeAppearance = scrollEdge
+            item.compactAppearance = appearance
+            item.compactScrollEdgeAppearance = scrollEdge
+        } else {
+            bar.standardAppearance = appearance
+            bar.scrollEdgeAppearance = scrollEdge
+            bar.compactAppearance = appearance
+            bar.compactScrollEdgeAppearance = scrollEdge
+        }
     }
 
     private func faceHighlight() -> UIImage {

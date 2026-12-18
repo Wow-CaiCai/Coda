@@ -412,8 +412,8 @@ struct LibraryAccountHeader: View {
         HStack(spacing: Self.labeledRowSpacing) {
             #if os(iOS)
             let items = iosSixShortcuts
-            let primary = Array(items.prefix(3))
-            let secondary = Array(items.dropFirst(3))
+            let primary = Array(items.prefix(4))
+            let secondary = Array(items.dropFirst(4))
             ForEach(primary) { LibraryShortcutCapsuleLabel(title: $0.title, icon: $0.icon) }
             if includingExtras {
                 ForEach(secondary) { LibraryShortcutCapsuleLabel(title: $0.title, icon: $0.icon) }
@@ -445,8 +445,8 @@ struct LibraryAccountHeader: View {
         HStack(spacing: Self.labeledRowSpacing) {
             #if os(iOS)
             let items = iosSixShortcuts
-            let primary = Array(items.prefix(3))
-            let secondary = Array(items.dropFirst(3))
+            let primary = Array(items.prefix(4))
+            let secondary = Array(items.dropFirst(4))
             ForEach(primary) { item in
                 Button(action: item.action) { LibraryShortcutCapsule(title: item.title, icon: item.icon) }
                     .buttonStyle(.pressable)
@@ -497,8 +497,8 @@ struct LibraryAccountHeader: View {
         HStack(spacing: 0) {
             #if os(iOS)
             let items = iosSixShortcuts
-            let primary = Array(items.prefix(3))
-            let overflow = Array(items.dropFirst(3)) + menuExtras
+            let primary = Array(items.prefix(4))
+            let overflow = Array(items.dropFirst(4)) + menuExtras
             ForEach(Array(primary.enumerated()), id: \.element.id) { index, item in
                 if index > 0 { Spacer(minLength: 8) }
                 Button(action: item.action) { LibraryShortcutCircle(icon: item.icon) }
@@ -675,9 +675,12 @@ private struct CenteredCircularAvatarPicker: View {
                 let scale: CGFloat = spread
                     ? (isActive ? Self.expandedScale * 1.08 : Self.expandedScale * 0.90)
                     : (isActive ? 1.0 : max(0.72, 1.0 - CGFloat(depth) * 0.14))
-                let opacity: Double = spread
+                let dimAmount: Double = spread || isActive
+                    ? 0
+                    : min(0.45, Double(depth) * 0.20)
+                let saturationAmount: Double = spread || isActive
                     ? 1.0
-                    : (isActive ? 1.0 : max(0.55, 1.0 - Double(depth) * 0.22))
+                    : max(0.55, 1.0 - Double(depth) * 0.20)
 
                 Button {
                     guard n > 1 else { return }
@@ -691,6 +694,12 @@ private struct CenteredCircularAvatarPicker: View {
                     }
                 } label: {
                     avatarCircle(for: entry, side: Self.avatarSize)
+                        .saturation(saturationAmount)
+                        .overlay {
+                            if dimAmount > 0 {
+                                Circle().fill(.background).opacity(dimAmount)
+                            }
+                        }
                         .overlay {
                             Circle()
                                 .strokeBorder(
@@ -722,7 +731,6 @@ private struct CenteredCircularAvatarPicker: View {
                 }
                 .buttonStyle(.plain)
                 .offset(x: x, y: y)
-                .opacity(opacity)
                 .zIndex(Double(n - depth) + (isActive ? 1 : 0))
                 .accessibilityLabel(spread ? entry.provider.name : (n > 1 ? String(localized: "切换当前平台") : entry.nickname))
                 .accessibilityAddTraits(spread && isActive ? .isSelected : [])
@@ -760,6 +768,7 @@ private struct CenteredCircularAvatarPicker: View {
             placeholderAvatar(side: side)
         }
         .frame(width: side, height: side)
+        .background(.background)
         .clipShape(Circle())
     }
 
@@ -864,8 +873,21 @@ private struct LibraryAvatarStack: View {
             ForEach(Array(entries.prefix(behind + 1).enumerated()), id: \.element.id) { depth, entry in
                 #if os(iOS)
                 let isActive = activeProvider == nil ? depth == 0 : entry.provider == activeProvider
+                let dimAmount: Double = isActive
+                    ? 0
+                    : (fansOut ? 0.22 : min(0.45, Double(depth) * 0.20))
+                let saturationAmount: Double = isActive
+                    ? 1.0
+                    : (fansOut ? 0.78 : max(0.55, 1.0 - Double(depth) * 0.20))
                 let avatarView = avatar(entry)
                     .frame(width: side, height: side)
+                    .background(.background)
+                    .saturation(saturationAmount)
+                    .overlay {
+                        if dimAmount > 0 {
+                            Circle().fill(.background).opacity(dimAmount)
+                        }
+                    }
                     .clipShape(Circle())
                     .overlay(
                         Circle().strokeBorder(
@@ -874,7 +896,6 @@ private struct LibraryAvatarStack: View {
                         )
                     )
                     .scaleEffect(fansOut ? (isActive ? 1.0 : 0.92) : 1 - CGFloat(depth) * 0.12, anchor: .trailing)
-                    .opacity(fansOut ? (isActive ? 1 : 0.8) : (depth == 0 ? 1 : 0.75 - Double(depth) * 0.15))
 
                 if fansOut, entries.count > 1, let onSelectProvider {
                     Button {
@@ -894,13 +915,21 @@ private struct LibraryAvatarStack: View {
                         .zIndex(isActive ? Double(entries.count + 2) : Double(entries.count - depth))
                 }
                 #else
+                let dimAmount: Double = fansOut || depth == 0 ? 0 : min(0.45, Double(depth) * 0.20)
+                let saturationAmount: Double = fansOut || depth == 0 ? 1.0 : max(0.55, 1.0 - Double(depth) * 0.20)
                 avatar(entry)
                     .frame(width: side, height: side)
+                    .background(.background)
+                    .saturation(saturationAmount)
+                    .overlay {
+                        if dimAmount > 0 {
+                            Circle().fill(.background).opacity(dimAmount)
+                        }
+                    }
                     .clipShape(Circle())
                     .overlay(Circle().strokeBorder(.background, lineWidth: depth == 0 ? 0 : 2))
                     .scaleEffect(fansOut ? 1 : 1 - CGFloat(depth) * 0.12, anchor: .trailing)
                     .offset(x: CGFloat(depth) * step)
-                    .opacity(fansOut || depth == 0 ? 1 : 0.75 - Double(depth) * 0.15)
                     .zIndex(Double(entries.count - depth))
                 #endif
             }

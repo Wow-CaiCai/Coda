@@ -46,12 +46,17 @@ struct StorageSpaceSections: View {
 
                 Button(action: onManageDownloads) {
                     HStack {
-                        Label("已下载", systemImage: "arrow.down.circle")
+                        Label {
+                            Text("已下载")
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "arrow.down.circle")
+                                .foregroundStyle(Theme.accent)
+                        }
                         Spacer()
                         Text(size(.downloads)).foregroundStyle(.secondary).monospacedDigit()
                         DisclosureChevron()
                     }
-                    .foregroundStyle(.primary)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -65,6 +70,23 @@ struct StorageSpaceSections: View {
                     Label("下载音质", systemImage: "waveform")
                 }
                 .accessibilityIdentifier("storageDownloadQuality")
+
+                #if os(iOS)
+                Toggle(isOn: $settings.autoScanLocalMusic) {
+                    Label {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                            Text("自动扫描本地音乐")
+                            Text("进入「已下载」页面时自动扫描「文件 - Coda」中的本地音频")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } icon: {
+                        Image(systemName: "folder.badge.gearshape")
+                    }
+                }
+                .accessibilityIdentifier("storageAutoScanLocalMusic")
+                #endif
 
                 ForEach(StorageItem.visible, id: \.self) { item in
                     itemRow(item)

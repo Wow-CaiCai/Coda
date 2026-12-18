@@ -47,10 +47,21 @@ struct SwitcherCard: View {
     let isOn: Bool
     /// Shows a reorder grip in place of the on/off mark.
     var isReordering = false
+    /// Corner radius of the card; defaults to the platform's standard grouped card radius.
+    var cornerRadius: CGFloat = SwitcherCard.defaultCornerRadius
 
     private static let avatarSize: CGFloat = 40
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 16, style: .continuous) }
+    static var defaultCornerRadius: CGFloat {
+        #if os(iOS)
+        if #available(iOS 26.0, *) { return 26 }
+        return 12
+        #else
+        return 14
+        #endif
+    }
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: cornerRadius, style: .continuous) }
 
     private var background: MusicAccountCardBackground.Style {
         isOn ? .flowing(identity.provider) : .muted(identity.provider)

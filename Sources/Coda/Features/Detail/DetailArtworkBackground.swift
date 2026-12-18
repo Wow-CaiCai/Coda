@@ -254,6 +254,8 @@ struct DetailArtworkBackground: ViewModifier {
             }
             .preference(key: AppPageBackgroundKey.self,
                         value: usesArtworkBackground ? palette.background(for: systemScheme) : nil)
+            .preference(key: AppPageColorSchemeKey.self,
+                        value: usesArtworkBackground ? resolvedForegroundScheme : nil)
             .environment(\.colorScheme, usesArtworkBackground ? resolvedForegroundScheme : systemScheme)
             #if os(iOS)
             .modifier(LegacyBarColorScheme(scheme: usesArtworkBackground ? resolvedForegroundScheme : systemScheme))

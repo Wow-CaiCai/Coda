@@ -63,6 +63,7 @@ final class LocalImportedMusic: ObservableObject {
 
     func isLocalImport(_ trackID: Int) -> Bool { entriesByID[trackID] != nil }
     func fileURL(for trackID: Int) -> URL? { entriesByID[trackID]?.fileURL }
+    func track(for trackID: Int) -> Track? { entriesByID[trackID]?.track }
 
     /// Reads sidecar `.lrc` (same basename) if present.
     func localLyrics(for trackID: Int) async -> String? {

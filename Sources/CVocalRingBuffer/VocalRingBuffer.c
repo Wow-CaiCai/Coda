@@ -6,7 +6,7 @@
 #include <string.h>
 
 #define VOCAL_RB_SNAPSHOT_CAP 4096u
-#define VOCAL_RB_SEEK_FADE_IN_FRAMES 512u
+#define VOCAL_RB_SEEK_FADE_IN_FRAMES 1024u
 #define VOCAL_RB_GAIN_SMOOTH_ALPHA 0.005f
 
 struct VocalRingBuffer {
@@ -54,6 +54,10 @@ struct VocalRingBuffer {
     float wetMix; // 0.0 = pure bypass, 1.0 = pure separated mix
     float lastSepL;
     float lastSepR;
+    float lastOutL;
+    float lastOutR;
+    float seekMuteGain;
+    float seekMuteFadeStep;
     float crossfadeInStep;
     float crossfadeOutStep;
     float underrunFadeStep;
@@ -127,12 +131,17 @@ VocalRingBuffer *vocal_ring_buffer_create(uint32_t capacityFrames, double sample
 
     rb->currentVocalGain = defaultGain;
     rb->wetMix = 0.0f;
+    rb->lastOutL = 0.0f;
+    rb->lastOutR = 0.0f;
+    rb->seekMuteGain = 1.0f;
+    // 15ms click-free fade-out into seek mute, 120ms musical cosine fade-in on seek resume,
     // 50ms cold-start crossfade in, 35ms fade out, 20ms underrun fallback
+    rb->seekMuteFadeStep = 1.0f / fmaxf(1.0f, (float)(sampleRate * 0.015));
     rb->crossfadeInStep = 1.0f / fmaxf(1.0f, (float)(sampleRate * 0.050));
     rb->crossfadeOutStep = 1.0f / fmaxf(1.0f, (float)(sampleRate * 0.035));
     rb->underrunFadeStep = 1.0f / fmaxf(1.0f, (float)(sampleRate * 0.020));
     rb->seekFadeRemaining = 0;
-    rb->seekFadeTotal = VOCAL_RB_SEEK_FADE_IN_FRAMES;
+    rb->seekFadeTotal = (uint32_t)fmaxf(1.0f, (float)(sampleRate * 0.120));
 
     atomic_init(&rb->snapshotState, 0);
     atomic_init(&rb->snapshotTargetFrames, 0);
@@ -495,9 +504,9 @@ bool vocal_ring_buffer_process_interleaved(
             frameHasSeparated = true;
         }
 
-        // During a Sing-mode seek, keep output silent instead of leaking original vocals
-        // until the first post-seek separated frame is ready, then snap directly into wet mix
-        // with a click-free 512-sample fade-in.
+        // During a Sing-mode seek, smoothly fade out previous output to silence over 10ms
+        // instead of hard-cutting (which causes a pop) or leaking original vocals, then snap
+        // directly into wet mix with a click-free cosine fade-in once separated frames arrive.
         if (seekMuted) {
             bool pastArmFrame = (armFrame < 0) || (currentFrame >= armFrame);
             if (frameHasSeparated && pastArmFrame) {
@@ -505,13 +514,30 @@ bool vocal_ring_buffer_process_interleaved(
                 seekMuteBudget = 0;
                 atomic_store_explicit(&rb->seekMute, false, memory_order_release);
                 atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
+                rb->seekMuteGain = 1.0f;
                 rb->wetMix = 1.0f;
                 rb->seekFadeRemaining = rb->seekFadeTotal;
                 curState = VOCAL_MIXER_ACTIVE;
             } else if (seekMuteBudget > 0) {
                 seekMuteBudget -= 1;
-                for (uint32_t ch = 0; ch < channelCount; ++ch) {
-                    interleavedBypassPCM[i * channelCount + ch] = 0.0f;
+                if (rb->seekMuteGain > 0.0f) {
+                    rb->seekMuteGain -= rb->seekMuteFadeStep;
+                    if (rb->seekMuteGain < 0.0f) rb->seekMuteGain = 0.0f;
+                    float g = cosine_blend(rb->seekMuteGain);
+                    rb->lastOutL *= 0.988f;
+                    rb->lastOutR *= 0.988f;
+                    if (channelCount >= 2) {
+                        interleavedBypassPCM[i * channelCount] = rb->lastOutL * g;
+                        interleavedBypassPCM[i * channelCount + 1] = rb->lastOutR * g;
+                    } else {
+                        interleavedBypassPCM[i] = rb->lastOutL * g;
+                    }
+                } else {
+                    for (uint32_t ch = 0; ch < channelCount; ++ch) {
+                        interleavedBypassPCM[i * channelCount + ch] = 0.0f;
+                    }
+                    rb->lastOutL = 0.0f;
+                    rb->lastOutR = 0.0f;
                 }
                 curState = VOCAL_MIXER_ARMED;
                 continue;
@@ -520,8 +546,11 @@ bool vocal_ring_buffer_process_interleaved(
                 seekMuted = false;
                 atomic_store_explicit(&rb->seekMute, false, memory_order_release);
                 atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
+                rb->seekMuteGain = 1.0f;
                 rb->seekFadeRemaining = rb->seekFadeTotal;
             }
+        } else {
+            rb->seekMuteGain = 1.0f;
         }
 
         // State & wetMix transitions
@@ -596,15 +625,18 @@ bool vocal_ring_buffer_process_interleaved(
             }
         }
 
-        // Apply short 512-sample Fade-In after a Seek reset to guarantee click-free recovery.
+        // Apply short cosine Fade-In after a Seek reset to guarantee click-free recovery.
         if (rb->seekFadeRemaining > 0) {
             uint32_t done = rb->seekFadeTotal - rb->seekFadeRemaining;
-            float fade = (float)done / (float)rb->seekFadeTotal;
+            float fade = cosine_blend((float)done / (float)rb->seekFadeTotal);
             for (uint32_t ch = 0; ch < channelCount; ++ch) {
                 interleavedBypassPCM[i * channelCount + ch] *= fade;
             }
             rb->seekFadeRemaining -= 1;
         }
+
+        rb->lastOutL = interleavedBypassPCM[i * channelCount];
+        rb->lastOutR = (channelCount >= 2) ? interleavedBypassPCM[i * channelCount + 1] : rb->lastOutL;
     }
 
     if (seekMuted) {

@@ -849,3 +849,4 @@
 "开始下载" = "Download";
 "每次只能导入一个模型文件，请重新选择" = "Please select only one model file at a time.";
 "链接返回的是网页而非模型文件，请使用真实文件直链" = "The URL returned a web page instead of a model file. Please use a direct download link.";
+"音频被其他软件或系统打断，已暂停播放" = "Playback paused due to another app or system audio interruption.";

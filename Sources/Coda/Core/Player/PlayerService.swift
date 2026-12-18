@@ -519,6 +519,14 @@ final class PlayerService: ObservableObject {
                 }
             }
         }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.resumeAfterInterruptionOnForegroundIfNeeded()
+            }
+        }
         #endif
 
         startClockSampling()
@@ -574,6 +582,7 @@ final class PlayerService: ObservableObject {
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
+    private var resumeOnForegroundAfterInterruption = false
     private var sessionMixesWithOthers = SettingsManager.shared.mixWithOtherApps
     private var mixSettingObservation: AnyCancellable?
 
@@ -637,6 +646,7 @@ final class PlayerService: ObservableObject {
             }
         case .began:
             wasPlayingBeforeInterruption = isPlaying
+            resumeOnForegroundAfterInterruption = isPlaying
             if isPlaying {
                 // Freeze decoding too, so resume can restart the hardware after
                 // the system releases our audio session.
@@ -651,11 +661,42 @@ final class PlayerService: ObservableObject {
             let shouldResume = wasPlayingBeforeInterruption && options.contains(.shouldResume)
             wasPlayingBeforeInterruption = false
             guard shouldResume else { return }
-            engine.play()
-            isPlaying = engine.state == .playing || engine.state == .loading
-            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+            resumeOnForegroundAfterInterruption = false
+            resumeAfterInterruption()
         @unknown default:
             break
+        }
+    }
+
+    /// Many third-party apps (e.g. short-video / social apps) interrupt playback
+    /// without notifying `.shouldResume` on deactivation. When the user returns to
+    /// Coda and nothing else is playing audio, resume automatically; if another app
+    /// or the system still holds audio, inform the user that playback stays paused.
+    private func resumeAfterInterruptionOnForegroundIfNeeded() {
+        guard resumeOnForegroundAfterInterruption else { return }
+        resumeOnForegroundAfterInterruption = false
+        guard !isPlaying, currentTrack != nil else { return }
+        if AVAudioSession.sharedInstance().isOtherAudioPlaying {
+            ToastCenter.shared.show(String(localized: "音频被其他软件或系统打断，已暂停播放"))
+            return
+        }
+        wasPlayingBeforeInterruption = false
+        PlaybackDiagnostics.note("resuming on foreground after interruption at=\(Int(progress))")
+        resumeAfterInterruption(notifyIfBlocked: true)
+    }
+
+    private func resumeAfterInterruption(notifyIfBlocked: Bool = false) {
+        if engine.hasCurrentItem {
+            engine.play()
+            isPlaying = engine.state == .playing || engine.state == .loading
+            if isPlaying {
+                scrobbleStartIfNeeded()
+            } else if notifyIfBlocked {
+                ToastCenter.shared.show(String(localized: "音频被其他软件或系统打断，已暂停播放"))
+            }
+            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+        } else if let track = currentTrack {
+            startPlaying(track, resumeAt: progress)
         }
     }
     #endif
@@ -747,6 +788,10 @@ final class PlayerService: ObservableObject {
     }
 
     func togglePlayPause() {
+        #if os(iOS)
+        wasPlayingBeforeInterruption = false
+        resumeOnForegroundAfterInterruption = false
+        #endif
         RunLog.info(.playback, isPlaying ? "点击暂停" : "点击播放 \(currentTrack.map(PlaybackDiagnostics.name) ?? "（无歌曲）")")
         if isLoadingQishuiFeed || fmLoadID != nil {
             pause()
@@ -775,6 +820,10 @@ final class PlayerService: ObservableObject {
     }
 
     func pause() {
+        #if os(iOS)
+        wasPlayingBeforeInterruption = false
+        resumeOnForegroundAfterInterruption = false
+        #endif
         if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
         fmLoadID = nil
         cancelQishuiFeedLoad()
@@ -877,8 +926,8 @@ final class PlayerService: ObservableObject {
         cancelAutoMix()
         pendingSeek = (target, itemID)
         seekCompletion = completion
-        engine.seek(to: target)
         SingModeController.shared.handleSeekStarted()
+        engine.seek(to: target)
         updateLyricsCursor(at: target)
         lyricsCursor.seekRevision &+= 1
         NowPlayingManager.shared.updateElapsed(target, rate: 0)
@@ -3143,11 +3192,22 @@ final class PlayerService: ObservableObject {
     /// tags, cover art, or filename (which changes its track ID) are updated.
     func refreshLocalImportedTrack(_ updated: Track, previousID: Int? = nil) {
         let matchID = previousID ?? updated.id
+        var changed = false
         for index in queue.indices where queue[index].id == matchID {
             queue[index] = updated
+            changed = true
+        }
+        for index in shuffledQueue.indices where shuffledQueue[index].id == matchID {
+            shuffledQueue[index] = updated
+            changed = true
+        }
+        for index in playNextList.indices where playNextList[index].id == matchID {
+            playNextList[index] = updated
+            changed = true
         }
         if currentTrack?.id == matchID {
             currentTrack = updated
+            changed = true
             NowPlayingManager.shared.updateMetadata(for: updated, duration: duration > 0 ? duration : updated.duration)
             if lyrics == nil {
                 lyricsLoad?.task.cancel()
@@ -3155,6 +3215,29 @@ final class PlayerService: ObservableObject {
                 let gen = resolveGeneration
                 Task { await loadLyrics(for: updated, generation: gen) }
             }
+        }
+        if changed {
+            persistState()
+        }
+    }
+
+    /// Re-hydrates restored local imported tracks from `LocalImportedMusic`'s index
+    /// so freshly matched metadata/covers (and updated sandbox container `file://` URLs)
+    /// are always present immediately on relaunch.
+    private func rehydrateRestoredLocalImportedTracks() {
+        LocalImportedMusic.shared.restoreCachedIfPresent()
+        let local = LocalImportedMusic.shared
+        for index in queue.indices where queue[index].id < 0 {
+            if let fresh = local.track(for: queue[index].id) { queue[index] = fresh }
+        }
+        for index in shuffledQueue.indices where shuffledQueue[index].id < 0 {
+            if let fresh = local.track(for: shuffledQueue[index].id) { shuffledQueue[index] = fresh }
+        }
+        for index in playNextList.indices where playNextList[index].id < 0 {
+            if let fresh = local.track(for: playNextList[index].id) { playNextList[index] = fresh }
+        }
+        if let current = currentTrack, current.id < 0, let fresh = local.track(for: current.id) {
+            currentTrack = fresh
         }
     }
     #endif
@@ -3515,8 +3598,11 @@ final class PlayerService: ObservableObject {
             do {
                 try session.validate()
                 applyPlaybackSession(session)
+                #if os(iOS)
+                rehydrateRestoredLocalImportedTracks()
+                #endif
                 audioQualityBadgeState = state.audioQualityBadge
-                NowPlayingManager.shared.updateMetadata(for: session.currentTrack, duration: duration)
+                NowPlayingManager.shared.updateMetadata(for: currentTrack ?? session.currentTrack, duration: duration)
                 let savedQueue = session.queue
                 Task { @MainActor in
                     await PlatformCatalogStore.shared.prepareCatalog()

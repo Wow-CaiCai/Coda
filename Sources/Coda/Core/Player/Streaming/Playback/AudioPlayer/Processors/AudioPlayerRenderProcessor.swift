@@ -304,10 +304,9 @@ final class AudioPlayerRenderProcessor: NSObject {
         }
 
         // Pure C11 lock-free vocal separation mix (zero locks / zero ARC / zero allocations).
-        // Skip mixing while a seek is still settling so stale pre-seek frames cannot drain the new target buffer.
-        let isSettlingSeek = state == .waitingForDataAfterSeek || state == .waitingForData
+        // Always invoke even while settling a seek so `seekMute` smoothly fades out tail frames
+        // instead of letting raw unprocessed bypass audio burst through before seek completes.
         if let slot = vocalRenderSlot,
-           !isSettlingSeek,
            totalFramesCopied > 0,
            outputAudioFormat.mFormatFlags & kAudioFormatFlagIsFloat != 0,
            outputAudioFormat.mBitsPerChannel == 32,

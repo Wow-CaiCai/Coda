@@ -41,6 +41,8 @@ struct VocalRingBuffer {
     // Control atomics
     _Atomic float targetVocalGain;
     _Atomic bool mixEnabled;
+    _Atomic bool seekMute;
+    _Atomic uint32_t seekMuteBudget;
     _Atomic int64_t armStartFrame;
     _Atomic uint32_t underrunRecoveryFrames;
     _Atomic int32_t state;
@@ -115,6 +117,8 @@ VocalRingBuffer *vocal_ring_buffer_create(uint32_t capacityFrames, double sample
     float defaultGain = powf(10.0f, (-26.0f + 26.0f * 0.25f) / 20.0f);
     atomic_init(&rb->targetVocalGain, defaultGain);
     atomic_init(&rb->mixEnabled, false);
+    atomic_init(&rb->seekMute, false);
+    atomic_init(&rb->seekMuteBudget, 0);
     atomic_init(&rb->armStartFrame, -1);
     atomic_init(&rb->underrunRecoveryFrames, (uint32_t)(sampleRate * 2.0));
     atomic_init(&rb->state, VOCAL_MIXER_BYPASS);
@@ -183,6 +187,19 @@ void vocal_ring_buffer_set_enabled(VocalRingBuffer *rb, bool enabled) {
     atomic_store_explicit(&rb->mixEnabled, enabled, memory_order_release);
     if (!enabled) {
         atomic_store_explicit(&rb->armStartFrame, -1, memory_order_release);
+        atomic_store_explicit(&rb->seekMute, false, memory_order_release);
+        atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
+    }
+}
+
+void vocal_ring_buffer_set_seek_mute(VocalRingBuffer *rb, bool muted) {
+    if (muted) {
+        uint32_t budget = (uint32_t)(rb->sampleRate * 1.5);
+        atomic_store_explicit(&rb->seekMuteBudget, budget, memory_order_relaxed);
+        atomic_store_explicit(&rb->seekMute, true, memory_order_release);
+    } else {
+        atomic_store_explicit(&rb->seekMute, false, memory_order_release);
+        atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
     }
 }
 
@@ -453,6 +470,8 @@ bool vocal_ring_buffer_process_interleaved(
     }
 
     bool anyWetRendered = false;
+    bool seekMuted = wantsSeparated && atomic_load_explicit(&rb->seekMute, memory_order_acquire);
+    uint32_t seekMuteBudget = seekMuted ? atomic_load_explicit(&rb->seekMuteBudget, memory_order_relaxed) : 0;
 
     for (uint32_t i = 0; i < frameCount; ++i) {
         int64_t currentFrame = streamStartFrame + (int64_t)i;
@@ -474,6 +493,35 @@ bool vocal_ring_buffer_process_interleaved(
             available -= 1;
             bufferHeadFrame += 1;
             frameHasSeparated = true;
+        }
+
+        // During a Sing-mode seek, keep output silent instead of leaking original vocals
+        // until the first post-seek separated frame is ready, then snap directly into wet mix
+        // with a click-free 512-sample fade-in.
+        if (seekMuted) {
+            bool pastArmFrame = (armFrame < 0) || (currentFrame >= armFrame);
+            if (frameHasSeparated && pastArmFrame) {
+                seekMuted = false;
+                seekMuteBudget = 0;
+                atomic_store_explicit(&rb->seekMute, false, memory_order_release);
+                atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
+                rb->wetMix = 1.0f;
+                rb->seekFadeRemaining = rb->seekFadeTotal;
+                curState = VOCAL_MIXER_ACTIVE;
+            } else if (seekMuteBudget > 0) {
+                seekMuteBudget -= 1;
+                for (uint32_t ch = 0; ch < channelCount; ++ch) {
+                    interleavedBypassPCM[i * channelCount + ch] = 0.0f;
+                }
+                curState = VOCAL_MIXER_ARMED;
+                continue;
+            } else {
+                // Safety valve expired: release mute cleanly back to bypass
+                seekMuted = false;
+                atomic_store_explicit(&rb->seekMute, false, memory_order_release);
+                atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
+                rb->seekFadeRemaining = rb->seekFadeTotal;
+            }
         }
 
         // State & wetMix transitions
@@ -559,6 +607,9 @@ bool vocal_ring_buffer_process_interleaved(
         }
     }
 
+    if (seekMuted) {
+        atomic_store_explicit(&rb->seekMuteBudget, seekMuteBudget, memory_order_relaxed);
+    }
     if (atomic_load_explicit(&rb->resetVersion, memory_order_acquire) == reqReset) {
         atomic_store_explicit(&rb->readPos, r, memory_order_release);
     }

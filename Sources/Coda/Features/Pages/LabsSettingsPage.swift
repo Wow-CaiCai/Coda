@@ -275,16 +275,34 @@ struct LabsSettingsPage: View {
     }
 
     private func presentLocalModelPicker() {
-        // Use [.item, .folder] so users can pick .zip, .aar, .mlpackage, or .mlmodelc bundles cleanly
-        // across both iOS UIDocumentPickerViewController and macOS fileImporter.
+        #if os(iOS)
+        // Match PluginsView / CustomSourcesSection / SyncSettingsSection:
+        // On re-signed iOS installs, single-selection or open-in-place pickers
+        // can leave .zip files unresponsive when tapped. Multiple selection adds
+        // the top-right "打开" button, and `asCopy: true` downloads iCloud files
+        // and copies them into the sandbox automatically (never combine `.folder`
+        // with `asCopy: true` on iOS).
+        let types: [UTType] = [.item, .data, .zip]
+        let asCopy = true
+        let allowsMultipleSelection = true
+        #else
         let types: [UTType] = [.item, .folder]
-        fileImporter.present(types, asCopy: false, allowsMultipleSelection: false) { result in
+        let asCopy = false
+        let allowsMultipleSelection = false
+        #endif
+        fileImporter.present(types, asCopy: asCopy, allowsMultipleSelection: allowsMultipleSelection) { result in
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
+                guard urls.count == 1 else {
+                    pickerErrorMessage = String(localized: "每次只能导入一个模型文件，请重新选择")
+                    return
+                }
                 modelManager.importLocalModel(from: url)
             case .failure(let error):
-                pickerErrorMessage = error.localizedDescription
+                if (error as? CocoaError)?.code != .userCancelled {
+                    pickerErrorMessage = error.localizedDescription
+                }
             }
         }
     }

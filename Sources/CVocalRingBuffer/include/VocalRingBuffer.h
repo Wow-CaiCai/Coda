@@ -61,6 +61,10 @@ float vocal_ring_buffer_get_target_vocal_gain(const VocalRingBuffer * _Nonnull r
 /// back to bypass audio.
 void vocal_ring_buffer_set_enabled(VocalRingBuffer * _Nonnull rb, bool enabled);
 
+/// Suppresses original-vocal bypass leak while seeking in Sing mode until the
+/// first post-seek separated frames arrive (capped internally at 1.5s as a safety valve).
+void vocal_ring_buffer_set_seek_mute(VocalRingBuffer * _Nonnull rb, bool muted);
+
 /// Arms cold-start crossfade-in at `armStartFrame` (in AudioPlayer's output
 /// stream frame coordinates). If `armStartFrame < 0`, crossfade starts as soon
 /// as matching frames are available.

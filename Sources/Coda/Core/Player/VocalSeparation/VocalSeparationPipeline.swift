@@ -122,19 +122,21 @@ final class VocalSeparationPipeline: @unchecked Sendable {
     }
 
     /// Temporarily pauses separation while `AudioPlayer` is mid-seek so stale pre-seek
-    /// render callbacks cannot consume newly buffered target frames.
+    /// render callbacks cannot consume newly buffered target frames, while suppressing
+    /// original-vocal bypass leak until post-seek separated audio is ready.
     func beginSeekPause() {
         stateLock.lock()
         currentTaskToken &+= 1
         realtimeReachedEOF = false
         stateLock.unlock()
-        vocal_ring_buffer_set_enabled(ringBuffer, false)
-        _ = vocal_ring_buffer_reset(ringBuffer, false)
+        vocal_ring_buffer_set_seek_mute(ringBuffer, true)
+        _ = vocal_ring_buffer_reset(ringBuffer, true)
     }
 
     /// Starts or resumes mid-song cold start from `currentStreamFrame` (in AudioPlayer's output sample rate).
-    /// Keeps Bypass playing seamlessly while pre-inferring the first chunk ~0.5s ahead,
-    /// then arms a 50ms crossfade at the target frame.
+    /// On cold start, keeps Bypass playing seamlessly while pre-inferring the first chunk ~0.5s ahead,
+    /// then arms a 50ms crossfade at the target frame. On post-seek (`recalibrateDelay`), keeps seek-mute
+    /// active with a tight lead so original vocals never leak before separated frames arrive.
     func start(fromStreamFrame currentStreamFrame: Int64, isColdStart: Bool, recalibrateDelay: Bool = false) {
         stateLock.lock()
         isStopped = false
@@ -149,8 +151,19 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         }
         stateLock.unlock()
 
+        if !recalibrateDelay {
+            vocal_ring_buffer_set_seek_mute(ringBuffer, false)
+        }
         let generation = vocal_ring_buffer_reset(ringBuffer, !isColdStart)
-        let leadFrames: Int64 = (isColdStart || recalibrateDelay) ? Int64((outputSampleRate * 0.5).rounded()) : 0
+        let leadSeconds: Double
+        if recalibrateDelay {
+            leadSeconds = (stemCache?.isCompleted == true) ? 0.12 : 0.25
+        } else if isColdStart {
+            leadSeconds = 0.50
+        } else {
+            leadSeconds = 0.0
+        }
+        let leadFrames = Int64((outputSampleRate * leadSeconds).rounded())
         let targetStreamFrame = max(0, currentStreamFrame + leadFrames)
 
         if isColdStart || recalibrateDelay || !hasCalibratedDelay {
@@ -182,6 +195,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         realtimeReachedEOF = false
         stateLock.unlock()
 
+        vocal_ring_buffer_set_seek_mute(ringBuffer, false)
         vocal_ring_buffer_set_enabled(ringBuffer, false)
         _ = vocal_ring_buffer_reset(ringBuffer, false)
     }
@@ -211,6 +225,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
     private func runStreamingLoop(startOutputFrame: Int64, generation: UInt64, token: UInt64) {
         guard let reader = try? Stereo44kFileReader(url: sourceURL, targetSampleRate: spec.sampleRate) else {
+            vocal_ring_buffer_set_seek_mute(ringBuffer, false)
             onStatusChange?(false, PipelineError.failedToOpenAudioFile.localizedDescription)
             return
         }
@@ -244,6 +259,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             shape: [1, 4, NSNumber(value: spec.dimF), NSNumber(value: spec.dimT)],
             dataType: .float32
         ) else {
+            vocal_ring_buffer_set_seek_mute(ringBuffer, false)
             onStatusChange?(false, PipelineError.failedToCreateMultiArray.localizedDescription)
             return
         }
@@ -351,6 +367,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             if isFirstChunk {
                 let firstRead = reader.readSequential(count: chunkSamples)
                 guard firstRead.validCount > 0 else {
+                    vocal_ring_buffer_set_seek_mute(ringBuffer, false)
                     markRealtimeEOFAndSchedulePrecompute()
                     break
                 }
@@ -412,6 +429,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 inputArray: inputArray,
                 outputScratch: &outputScratch
             ) else {
+                vocal_ring_buffer_set_seek_mute(ringBuffer, false)
                 onStatusChange?(false, "模型推理失败")
                 return
             }

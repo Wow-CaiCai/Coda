@@ -32,6 +32,8 @@ final class VocalModelManager: ObservableObject {
     enum ModelError: LocalizedError {
         case insufficientDiskSpace(availableMB: Int)
         case invalidURL
+        case httpError(statusCode: Int)
+        case receivedHTMLPage
         case sha256Mismatch(expected: String, actual: String)
         case modelNotFoundInPackage
         case incompatibleModel(String)
@@ -43,6 +45,19 @@ final class VocalModelManager: ObservableObject {
                 return String(localized: "可用存储空间不足（当前约 \(availableMB) MB，至少需要 200 MB）")
             case .invalidURL:
                 return String(localized: "请输入有效的 http / https 下载直链")
+            case .httpError(let statusCode):
+                switch statusCode {
+                case 401, 403:
+                    return String(localized: "下载被服务器拒绝（HTTP \(statusCode)），链接可能已失效或需要浏览器验证")
+                case 404:
+                    return String(localized: "未找到模型文件（HTTP 404），请检查直链地址")
+                case 429:
+                    return String(localized: "请求过于频繁（HTTP 429），请稍后重试")
+                default:
+                    return String(localized: "下载失败，服务器返回 HTTP \(statusCode)")
+                }
+            case .receivedHTMLPage:
+                return String(localized: "链接返回的是网页而非模型文件，请使用真实文件直链")
             case .sha256Mismatch:
                 return String(localized: "文件 SHA-256 校验失败，请确认链接或文件完整")
             case .modelNotFoundInPackage:
@@ -120,7 +135,16 @@ final class VocalModelManager: ObservableObject {
             do {
                 try Self.checkFreeDiskSpace(at: rootDir)
                 let accessed = pickedURL.startAccessingSecurityScopedResource()
-                defer { if accessed { pickedURL.stopAccessingSecurityScopedResource() } }
+                defer {
+                    if accessed { pickedURL.stopAccessingSecurityScopedResource() }
+                    #if os(iOS)
+                    // Clean up the sandbox Inbox copy created by UIDocumentPicker(asCopy: true).
+                    let tmpPath = FileManager.default.temporaryDirectory.standardizedFileURL.path
+                    if pickedURL.standardizedFileURL.path.hasPrefix(tmpPath) {
+                        try? FileManager.default.removeItem(at: pickedURL)
+                    }
+                    #endif
+                }
 
                 state = .extracting
                 let result = try await Task.detached(priority: .userInitiated) {
@@ -153,8 +177,10 @@ final class VocalModelManager: ObservableObject {
     /// Downloads a model archive (`.zip` / `.aar`) from a user-provided direct URL,
     /// optionally verifies SHA-256, extracts, compiles, and caches it.
     func downloadModel(from urlString: String, expectedSHA256: String? = nil) {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
+        let trimmed = urlString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        guard let url = Self.parseDownloadURL(trimmed),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             state = .failed(ModelError.invalidURL.localizedDescription)
@@ -433,6 +459,21 @@ final class VocalModelManager: ObservableObject {
         return total
     }
 
+    nonisolated private static func parseDownloadURL(_ raw: String) -> URL? {
+        if let direct = URL(string: raw), direct.host != nil {
+            return direct
+        }
+        // Fallback for iOS 16 or pasted links containing unencoded Chinese / spaces.
+        // Keep `%` allowed so existing percent-escapes are not double-encoded.
+        let allowed = CharacterSet.urlFragmentAllowed.union(CharacterSet(charactersIn: "%"))
+        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed),
+              let url = URL(string: encoded),
+              url.host != nil else {
+            return nil
+        }
+        return url
+    }
+
     nonisolated private static func sanitizePathComponent(_ raw: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
         let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
@@ -444,6 +485,9 @@ final class VocalModelManager: ObservableObject {
 // MARK: - URLSessionDownloadDelegate Bridge
 
 private final class DownloadSessionBridge: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private static let browserUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
     private let onProgress: @Sendable (Double) -> Void
     private let lock = NSLock()
     private var continuation: CheckedContinuation<URL, Error>?
@@ -459,11 +503,20 @@ private final class DownloadSessionBridge: NSObject, URLSessionDownloadDelegate,
         try await withCheckedThrowingContinuation { cont in
             lock.lock()
             continuation = cont
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
             config.waitsForConnectivity = true
+            config.timeoutIntervalForRequest = 60
+            config.timeoutIntervalForResource = 1800
+            config.httpAdditionalHeaders = [
+                "User-Agent": Self.browserUserAgent,
+                "Accept": "*/*",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
+            ]
             let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
             self.session = session
-            let task = session.downloadTask(with: url)
+            var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let task = session.downloadTask(with: request)
             self.task = task
             lock.unlock()
             task.resume()
@@ -515,9 +568,16 @@ private final class DownloadSessionBridge: NSObject, URLSessionDownloadDelegate,
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            finish(with: .failure(URLError(.badServerResponse)))
-            return
+        if let http = downloadTask.response as? HTTPURLResponse {
+            guard (200...299).contains(http.statusCode) else {
+                finish(with: .failure(VocalModelManager.ModelError.httpError(statusCode: http.statusCode)))
+                return
+            }
+            let contentType = (http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if contentType.contains("text/html") {
+                finish(with: .failure(VocalModelManager.ModelError.receivedHTMLPage))
+                return
+            }
         }
         let suggestedExt = downloadTask.response?.suggestedFilename
             .flatMap { URL(fileURLWithPath: $0).pathExtension }

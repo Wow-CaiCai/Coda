@@ -816,7 +816,7 @@ private struct AnimatedLyricsViewportMask: View {
             .offset(y: -clampedOverlay)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.34), value: clampedOverlay)
         }
-        .frame(height: safeHeight)
+        .frame(height: safeHeight, alignment: .bottom)
         .clipped()
         .mask {
             LinearGradient(stops: [

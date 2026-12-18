@@ -847,3 +847,5 @@
 "支持 .zip / .aar / .mlpackage 模型文件，仅在本机离线运行。" = "Supports .zip, .aar, and .mlpackage models. Runs offline on device.";
 "导入模型后，歌词页右下角将显示唱歌按钮" = "After importing, the Sing button appears at the bottom right of lyrics.";
 "开始下载" = "Download";
+"每次只能导入一个模型文件，请重新选择" = "Please select only one model file at a time.";
+"链接返回的是网页而非模型文件，请使用真实文件直链" = "The URL returned a web page instead of a model file. Please use a direct download link.";

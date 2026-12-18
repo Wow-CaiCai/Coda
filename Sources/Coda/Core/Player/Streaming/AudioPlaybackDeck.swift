@@ -34,6 +34,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private var playbackRate: Float = 1
     private var outputVolume: Float = 1
     private var spectrumTapEnabled = true
+    private var attachedVocalRingBuffer: OpaquePointer?
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
     var cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)?
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
@@ -43,6 +44,14 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var hasCurrentItem: Bool { itemID != nil }
     var sourceURL: URL? { source }
     var isReady: Bool { state == .playing || state == .paused }
+    var outputSampleRate: Double { player?.outputSampleRate ?? 44_100 }
+    var currentPlayedFrames: Int64 { player?.absoluteFramesPlayed ?? 0 }
+    var isVocalSeparationActivelyRendering: Bool { player?.isVocalSeparationActivelyRendering ?? false }
+
+    func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
+        attachedVocalRingBuffer = pointer
+        player?.attachVocalRingBuffer(pointer)
+    }
     var currentPlaybackTime: TimeInterval? {
         guard let player, !isSeeking, initialSeek == nil, loadContinuation == nil else { return nil }
         return finishedPosition ?? max(player.progress, 0)
@@ -119,6 +128,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         player.volume = outputVolume
         player.setRenderGain(0, rampDuration: 0)
         player.delegate = self
+        player.attachVocalRingBuffer(attachedVocalRingBuffer)
         autoMixEqualizer.attach(to: player)
         if spectrumTapEnabled, let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
@@ -234,8 +244,10 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         queuedGapless = nil
         suppressGaplessLoading = false
         player?.delegate = nil
+        player?.attachVocalRingBuffer(nil)
         player?.fadeOutAndStop()
         player = nil
+        attachedVocalRingBuffer = nil
         initialSeek = nil
         isSeeking = false
         wantsPlayback = false

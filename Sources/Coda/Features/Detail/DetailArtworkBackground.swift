@@ -223,7 +223,12 @@ struct DetailArtworkBackground: ViewModifier {
 
     private var resolvedForegroundScheme: ColorScheme {
         if systemScheme == .dark { return .dark }
-        return foregroundScheme ?? systemScheme
+        if let foregroundScheme { return foregroundScheme }
+        if let url = artworkURL.flatMap(URL.init(string:)),
+           let cached = DetailArtworkProvider.shared.cachedAssets(for: url) {
+            return cached.isDark ? .dark : .light
+        }
+        return systemScheme
     }
 
     func body(content: Content) -> some View {
@@ -365,17 +370,17 @@ struct PreblurredArtworkView: View {
 }
 
 #if os(iOS)
-/// Before iOS 26 the bars follow the artwork's light/dark verdict. From iOS 26
-/// on they are Liquid Glass, which picks light or dark from what is actually
-/// beneath it; a fixed scheme stops that, and leaves the tab bar at odds with
-/// the mini player above it.
+/// Keeps the navigation bar (back/more/done buttons & title) in sync with the
+/// artwork's light/dark verdict on all iOS versions. Before iOS 26 we also tint
+/// `.tabBar`; from iOS 26 on we leave `.tabBar` to Liquid Glass + `TabAccessoryGlassSync`
+/// so the tab bar and mini player stay matched.
 private struct LegacyBarColorScheme: ViewModifier {
     let scheme: ColorScheme
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content
+            content.toolbarColorScheme(scheme, for: .navigationBar)
         } else {
             content.toolbarColorScheme(scheme, for: .navigationBar, .tabBar)
         }

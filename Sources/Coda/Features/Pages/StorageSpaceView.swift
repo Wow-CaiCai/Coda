@@ -295,11 +295,11 @@ extension AppDataKind {
 
     var detail: String {
         switch self {
-        case .temporary: String(localized: "未完成或中断的网络下载、上传等临时文件，可放心删除。")
+        case .temporary: String(localized: "未完成的网络下载以及实时人声分离生成的临时伴奏缓存，可放心删除。")
         case .library: String(localized: "已打开歌单与平台曲库目录的本地副本，用于加快加载和离线浏览。删除后联网时重新获取。")
         case .networkCache: String(localized: "系统保存的接口响应。删除后部分页面首次加载会稍慢。")
         case .analysis: String(localized: "自动混音为播放过的歌曲计算的节拍与响度分析。删除后在需要时重新分析。")
-        case .models: String(localized: "已停用的增强过渡曾下载的模型文件，可放心删除。")
+        case .models: String(localized: "已导入的实时人声分离神经网络模型，删除后需重新导入或下载才能使用唱歌模式。")
         case .diagnostics: String(localized: "播放过渡采样、调试记录与登录诊断，仅用于排查问题。")
         case .offlineIndex: String(localized: "已下载歌曲的索引、歌词与封面，删除下载时一并移除。")
         case .account: String(localized: "登录凭据、账号信息与设备标识，退出登录后删除。")

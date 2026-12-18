@@ -250,6 +250,7 @@ final class SettingsManager: ObservableObject {
         ]
         #if os(iOS)
         static let motionCover = "settings.motionCover"
+        static let motionCoverDataSaver = "settings.motionCoverDataSaver"
         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
         static let mixWithOtherApps = "settings.mixWithOtherApps"
         static let showLockScreenLyrics = "settings.showLockScreenLyrics"
@@ -263,6 +264,7 @@ final class SettingsManager: ObservableObject {
         static let wifiPrefetchCount = "settings.wifiPrefetchCount"
         static let cellularPrefetchCount = "settings.cellularPrefetchCount"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
+        static let vocalSeparationEnabled = "settings.vocalSeparationEnabled"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
     }
 
@@ -530,6 +532,15 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("动态封面", oldValue, motionCoverEnabled); UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCover) }
     }
 
+    /// Skip downloading new motion covers on cellular / personal hotspot connections;
+    /// already-cached motion covers still play normally.
+    @Published var motionCoverDataSaverEnabled: Bool {
+        didSet {
+            RunLog.setting("动态封面省流模式", oldValue, motionCoverDataSaverEnabled)
+            UserDefaults.standard.set(motionCoverDataSaverEnabled, forKey: Keys.motionCoverDataSaver)
+        }
+    }
+
     /// Shake the device to flip between portrait and landscape, even with
     /// the system orientation lock on.
     @Published var shakeToRotate: Bool {
@@ -547,6 +558,15 @@ final class SettingsManager: ObservableObject {
     /// Defaults to true and persists across launches; iPhone landscape always shows Cover Flow.
     @Published var wideCoverFlowEnabled: Bool {
         didSet { RunLog.setting("宽屏封面流", oldValue, wideCoverFlowEnabled); UserDefaults.standard.set(wideCoverFlowEnabled, forKey: Keys.wideCoverFlowEnabled) }
+    }
+
+    /// Experimental real-time on-device vocal separation (Apple Music Sing style).
+    @Published var vocalSeparationEnabled: Bool {
+        didSet {
+            RunLog.setting("实时人声分离", oldValue, vocalSeparationEnabled)
+            UserDefaults.standard.set(vocalSeparationEnabled, forKey: Keys.vocalSeparationEnabled)
+            SingModeController.shared.handleModelAvailabilityChanged()
+        }
     }
 
     static let mainWindowAmbientBackgroundIntensityRange = 0.5...1.5
@@ -625,10 +645,12 @@ final class SettingsManager: ObservableObject {
         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
         showLockScreenLyrics = defaults.object(forKey: Keys.showLockScreenLyrics) as? Bool ?? true
         motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
+        motionCoverDataSaverEnabled = defaults.bool(forKey: Keys.motionCoverDataSaver)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true
+        vocalSeparationEnabled = defaults.bool(forKey: Keys.vocalSeparationEnabled)
         defaults.set(false, forKey: Keys.mainWindowAmbientBackground)
         let storedAmbientBackgroundIntensity = defaults.object(
             forKey: Keys.mainWindowAmbientBackgroundIntensity

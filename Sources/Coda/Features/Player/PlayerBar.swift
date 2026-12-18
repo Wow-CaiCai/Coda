@@ -164,28 +164,36 @@ struct AdaptiveCapsulePlayerBar: View {
                     .accessibilityHint("打开正在播放")
                     .accessibilityIdentifier("iPadOpenNowPlaying")
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 4) {
+                    let titleText = player.currentTrack?.name ?? String(localized: "未在播放")
+                    let subtitle = subtitleText
+                    HStack(spacing: 4) {
+                        SyncedMarqueePair(
+                            resetKey: "\(player.currentTrack?.id ?? 0)-\(titleText)-\(subtitle)",
+                            spacing: 1,
+                            alignment: .leading,
+                            showsSecondary: true
+                        ) {
                             Button(action: showNowPlaying) {
-                                Text(player.currentTrack?.name ?? String(localized: "未在播放"))
+                                Text(titleText)
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                             }
                             .buttonStyle(.plain)
-
-                            if let track = player.currentTrack {
-                                inlineFavoriteStar(for: track)
+                        } secondary: {
+                            Button(action: showNowPlaying) {
+                                Text(subtitle)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
+                            .buttonStyle(.plain)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                        Button(action: showNowPlaying) {
-                            Text(subtitleText)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                        if let track = player.currentTrack {
+                            inlineFavoriteStar(for: track)
                         }
-                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }

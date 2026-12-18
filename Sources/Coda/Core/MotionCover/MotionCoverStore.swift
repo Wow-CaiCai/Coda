@@ -25,17 +25,43 @@ final class MotionCoverStore {
     private let directory: URL
     private let fetcher: MotionCoverFetcher
     private let now: () -> Date
+    private let allowsCellularDownloads: @MainActor () -> Bool
+    private let isOnCellularNetwork: @MainActor () -> Bool
     private var entries: [String: Entry]
     /// Network failures are only held for a while, and never saved.
     private var failures: [String: Date] = [:]
     private var inflight: [String: Task<URL?, Error>] = [:]
     private var generation = 0
 
-    init(directory: URL = CodaPaths.motionCovers, fetcher: MotionCoverFetcher = .init(), now: @escaping () -> Date = Date.init) {
+    init(
+        directory: URL = CodaPaths.motionCovers,
+        fetcher: MotionCoverFetcher = .init(),
+        now: @escaping () -> Date = Date.init,
+        allowsCellularDownloads: @escaping @MainActor () -> Bool = MotionCoverStore.defaultAllowsCellularDownloads,
+        isOnCellularNetwork: @escaping @MainActor () -> Bool = MotionCoverStore.defaultIsOnCellularNetwork
+    ) {
         self.directory = directory
         self.fetcher = fetcher
         self.now = now
+        self.allowsCellularDownloads = allowsCellularDownloads
+        self.isOnCellularNetwork = isOnCellularNetwork
         entries = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: Self.index(in: directory)))) ?? [:]
+    }
+
+    private static func defaultAllowsCellularDownloads() -> Bool {
+        #if os(iOS)
+        return !SettingsManager.shared.motionCoverDataSaverEnabled
+        #else
+        return true
+        #endif
+    }
+
+    private static func defaultIsOnCellularNetwork() -> Bool {
+        #if os(iOS)
+        return DownloadManager.shared.network.expensive
+        #else
+        return false
+        #endif
     }
 
     private static func index(in directory: URL) -> URL { directory.appendingPathComponent("index.json") }
@@ -89,8 +115,9 @@ final class MotionCoverStore {
     func video(for track: Track) async -> URL? {
         guard let album = Self.albumKey(track) else { return nil }
         let song = Self.songKey(track, album: album)
-        return await resolve(cacheKey: album, unmatchedKey: song, logLabel: "Apple Music 专辑") {
-            try await self.fetcher.find(track)
+        let allowsCellular = allowsCellularDownloads()
+        return await resolve(cacheKey: album, unmatchedKey: song, logLabel: "Apple Music 专辑", allowsCellular: allowsCellular) {
+            try await self.fetcher.find(track, allowsCellular: allowsCellular)
         }
     }
 
@@ -100,26 +127,34 @@ final class MotionCoverStore {
             return await video(for: first)
         }
         guard let key = Self.albumKey(name: name, artist: artist) else { return nil }
-        return await resolve(cacheKey: key, unmatchedKey: key, logLabel: "Apple Music 专辑") {
-            try await self.fetcher.findAlbum(name: name, artist: artist, tracks: tracks)
+        let allowsCellular = allowsCellularDownloads()
+        return await resolve(cacheKey: key, unmatchedKey: key, logLabel: "Apple Music 专辑", allowsCellular: allowsCellular) {
+            try await self.fetcher.findAlbum(name: name, artist: artist, tracks: tracks, allowsCellular: allowsCellular)
         }
     }
 
     /// The hero motion video for an artist detail page.
     func video(forArtist name: String, aliases: [String] = []) async -> URL? {
         guard let key = Self.artistKey(name: name) else { return nil }
-        return await resolve(cacheKey: key, unmatchedKey: key, logLabel: "Apple Music 歌手") {
-            try await self.fetcher.findArtist(name: name, aliases: aliases)
+        let allowsCellular = allowsCellularDownloads()
+        return await resolve(cacheKey: key, unmatchedKey: key, logLabel: "Apple Music 歌手", allowsCellular: allowsCellular) {
+            try await self.fetcher.findArtist(name: name, aliases: aliases, allowsCellular: allowsCellular)
         }
     }
 
     private func resolve(cacheKey: String,
                          unmatchedKey: String,
                          logLabel: String,
+                         allowsCellular: Bool,
                          lookup: @escaping @Sendable () async throws -> MotionCoverMatcher.Outcome) async -> URL? {
         if let url = cachedFile(forKey: cacheKey) {
             try? FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
             return url
+        }
+        // Data Saver skips new network lookups/downloads on cellular (including VPN over cellular)
+        // without marking the album as failed, so returning to Wi-Fi fetches it immediately.
+        if !allowsCellular && isOnCellularNetwork() {
+            return nil
         }
         if isCurrent(entries[cacheKey]) || isCurrent(entries[unmatchedKey]) { return nil }
         if let failed = failures[unmatchedKey], now().timeIntervalSince(failed) < Self.failureLifetime { return nil }
@@ -127,22 +162,39 @@ final class MotionCoverStore {
         // Not tied to the caller: navigating away quickly must not throw away a
         // lookup that the next view for the same album/artist would start again.
         let task = inflight[unmatchedKey] ?? Task {
-            try await self.load(cacheKey: cacheKey, unmatchedKey: unmatchedKey, logLabel: logLabel, lookup: lookup)
+            try await self.load(
+                cacheKey: cacheKey,
+                unmatchedKey: unmatchedKey,
+                logLabel: logLabel,
+                allowsCellular: allowsCellular,
+                lookup: lookup
+            )
         }
         inflight[unmatchedKey] = task
         defer { if inflight[unmatchedKey] == task { inflight[unmatchedKey] = nil } }
         do {
             return try await task.value
         } catch {
+            if Self.isBlockedByDataSaver(error) || (!allowsCellularDownloads() && isOnCellularNetwork()) {
+                return nil
+            }
             failures[unmatchedKey] = now()
             RunLog.warning(.playback, "动态封面查找失败：\(RunLog.describe(error))")
             return nil
         }
     }
 
+    private static func isBlockedByDataSaver(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        return urlError.networkUnavailableReason == .expensive
+            || urlError.networkUnavailableReason == .constrained
+            || urlError.networkUnavailableReason == .cellular
+    }
+
     private func load(cacheKey: String,
                       unmatchedKey: String,
                       logLabel: String,
+                      allowsCellular: Bool,
                       lookup: @Sendable () async throws -> MotionCoverMatcher.Outcome) async throws -> URL? {
         let started = generation
         switch try await lookup() {
@@ -150,7 +202,11 @@ final class MotionCoverStore {
             let name = "\(mediaID).mp4"
             let url = directory.appendingPathComponent(name)
             if !FileManager.default.fileExists(atPath: url.path) {
-                try await fetcher.download(playlist, to: url)
+                let permitCellular = allowsCellular && allowsCellularDownloads()
+                if !permitCellular && isOnCellularNetwork() {
+                    return nil
+                }
+                try await fetcher.download(playlist, to: url, allowsCellular: permitCellular)
             }
             // Cleared meanwhile: leave nothing behind.
             guard generation == started else {
@@ -236,34 +292,43 @@ struct MotionCoverFetcher: Sendable {
         return URLSession(configuration: configuration)
     }()
 
-    func find(_ track: Track) async throws -> MotionCoverMatcher.Outcome {
-        try await matcher().find(track)
+    func find(_ track: Track, allowsCellular: Bool = true) async throws -> MotionCoverMatcher.Outcome {
+        try await matcher(allowsCellular: allowsCellular).find(track)
     }
 
-    func findAlbum(name: String, artist: String, tracks: [Track]) async throws -> MotionCoverMatcher.Outcome {
-        try await matcher().findAlbum(name: name, artist: artist, tracks: tracks)
+    func findAlbum(name: String, artist: String, tracks: [Track], allowsCellular: Bool = true) async throws -> MotionCoverMatcher.Outcome {
+        try await matcher(allowsCellular: allowsCellular).findAlbum(name: name, artist: artist, tracks: tracks)
     }
 
-    func findArtist(name: String, aliases: [String]) async throws -> MotionCoverMatcher.Outcome {
-        try await matcher().findArtist(name: name, aliases: aliases)
+    func findArtist(name: String, aliases: [String], allowsCellular: Bool = true) async throws -> MotionCoverMatcher.Outcome {
+        try await matcher(allowsCellular: allowsCellular).findArtist(name: name, aliases: aliases)
     }
 
-    private func matcher() -> MotionCoverMatcher {
+    private func matcher(allowsCellular: Bool) -> MotionCoverMatcher {
         MotionCoverMatcher(
             searchPage: { term in
-                try await page("search", query: [URLQueryItem(name: "term", value: term)])
+                try await page("search", query: [URLQueryItem(name: "term", value: term)], allowsCellular: allowsCellular)
             },
-            albumPage: { id in try await page("album/\(id)") },
-            artistPage: { id in try await page("artist/\(id)") }
+            albumPage: { id in try await page("album/\(id)", allowsCellular: allowsCellular) },
+            artistPage: { id in try await page("artist/\(id)", allowsCellular: allowsCellular) }
         )
     }
 
-    private func page(_ path: String, query: [URLQueryItem] = []) async throws -> String {
+    private func makeRequest(for url: URL, allowsCellular: Bool) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.allowsCellularAccess = allowsCellular
+        request.allowsExpensiveNetworkAccess = allowsCellular
+        request.allowsConstrainedNetworkAccess = false
+        return request
+    }
+
+    private func page(_ path: String, query: [URLQueryItem] = [], allowsCellular: Bool) async throws -> String {
         for _ in 0..<2 {
             let code = await Self.storefront.code
             var address = URLComponents(string: "https://music.apple.com/\(code)/\(path)")!
             if !query.isEmpty { address.queryItems = query }
-            let (data, response) = try await session.data(from: address.url!)
+            let request = makeRequest(for: address.url!, allowsCellular: allowsCellular)
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw MotionCoverStore.Failure.badResponse }
             if http.statusCode == 404 { return "" }
             guard (200..<300).contains(http.statusCode) else { throw MotionCoverStore.Failure.badResponse }
@@ -282,13 +347,14 @@ struct MotionCoverFetcher: Sendable {
         return code
     }
 
-    func download(_ master: URL, to destination: URL) async throws {
-        guard let variant = MotionCoverPlaylist.variant(in: try await text(master), at: master),
-              let media = MotionCoverPlaylist.mediaFile(in: try await text(variant), at: variant) else {
+    func download(_ master: URL, to destination: URL, allowsCellular: Bool = true) async throws {
+        guard let variant = MotionCoverPlaylist.variant(in: try await text(master, allowsCellular: allowsCellular), at: master),
+              let media = MotionCoverPlaylist.mediaFile(in: try await text(variant, allowsCellular: allowsCellular), at: variant) else {
             throw MotionCoverStore.Failure.unusablePlaylist
         }
         guard media.length <= MotionCoverStore.maximumFileBytes else { throw MotionCoverStore.Failure.tooLarge }
-        let (file, response) = try await session.download(from: media.url)
+        let request = makeRequest(for: media.url, allowsCellular: allowsCellular)
+        let (file, response) = try await session.download(for: request)
         defer { try? FileManager.default.removeItem(at: file) }
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
         guard (response as? HTTPURLResponse)?.statusCode == 200, size == media.length else { throw MotionCoverStore.Failure.badResponse }
@@ -297,8 +363,9 @@ struct MotionCoverFetcher: Sendable {
         try FileManager.default.moveItem(at: file, to: destination)
     }
 
-    private func text(_ url: URL) async throws -> String {
-        let (data, response) = try await session.data(from: url)
+    private func text(_ url: URL, allowsCellular: Bool) async throws -> String {
+        let request = makeRequest(for: url, allowsCellular: allowsCellular)
+        let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw MotionCoverStore.Failure.badResponse }
         return String(decoding: data, as: UTF8.self)
     }

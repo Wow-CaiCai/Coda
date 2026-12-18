@@ -74,8 +74,18 @@ struct MainWindow: View {
 #endif
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
-    @State private var popRouters: [IOSTab: ActionRouter] = [.home: ActionRouter(), .search: ActionRouter(), .library: ActionRouter()]
-    @State private var tabVisibility: [IOSTab: TabVisibility] = [.home: TabVisibility(), .search: TabVisibility(), .library: TabVisibility()]
+    @State private var popRouters: [IOSTab: ActionRouter] = [
+        .home: ActionRouter(),
+        .explore: ActionRouter(),
+        .search: ActionRouter(),
+        .library: ActionRouter()
+    ]
+    @State private var tabVisibility: [IOSTab: TabVisibility] = [
+        .home: TabVisibility(),
+        .explore: TabVisibility(),
+        .search: TabVisibility(),
+        .library: TabVisibility()
+    ]
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
@@ -209,8 +219,6 @@ struct MainWindow: View {
                 explorePath = []
                 searchPath = []
                 libraryPath = []
-                selectedTab = .home
-                pagerTab = .home
             }
             .onChange(of: windowSettings.showDesktopLyrics) { _ in
                 DesktopLyricsController.shared.sync(with: windowSettings.showDesktopLyrics)
@@ -505,12 +513,13 @@ struct MainWindow: View {
         )
     }
 
-    /// Kept structurally stable across wide ↔ compact width transitions so all three
+    /// Kept structurally stable across wide ↔ compact width transitions so all four
     /// navigation stacks preserve their scroll positions and pushed pages during resize.
     private func browsingStage(size: CGSize, topTitleInset: CGFloat, bottomCoverFlowInset: CGFloat) -> some View {
         ZStack {
             ZStack {
                 tabPage(.home, width: size.width) { HomeView() }
+                tabPage(.explore, width: size.width) { ExploreView().id(accountSession.sessionRevision) }
                 tabPage(.search, width: size.width) {
                     SearchView(query: "", focusRequested: $searchFocusRequested).id(accountSession.sessionRevision)
                 }

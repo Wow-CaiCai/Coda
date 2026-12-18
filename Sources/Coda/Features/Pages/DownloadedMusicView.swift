@@ -89,7 +89,6 @@ struct DownloadedMusicView: View {
                 .disabled(isRemoving)
             }
         }
-        .id(phoneLayout.isEnabled ? isSelecting : false)
         .onChange(of: sort) { newSort in
             UserDefaults.standard.set(newSort.rawValue, forKey: Self.sortStorageKey(for: collectionID))
         }
@@ -98,11 +97,11 @@ struct DownloadedMusicView: View {
             if isSelecting && phoneLayout.isEnabled {
                 selectionHeader(tracks: displayed)
                     .padding(.vertical, 10)
-                    .background(.bar)
+                    .background(.ultraThinMaterial)
                     .overlay(alignment: .bottom) { Divider() }
             }
         }
-        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled && !isSelecting)
+        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled && !isSelecting ? .top : [])
         #endif
         .loadingCrossfade(!downloads.isReady && downloads.errorMessage == nil)

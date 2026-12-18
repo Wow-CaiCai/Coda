@@ -20,10 +20,9 @@ enum AppDataKind: String, CaseIterable, Hashable {
     /// Kinds the current platform can produce.
     static var visible: [AppDataKind] {
         #if os(macOS)
-        // The Mac temporary folder is shared with other apps, so it is not counted.
-        allCases.filter { $0 != .temporary }
+        allCases
         #else
-        allCases.filter { $0 != .analysis && $0 != .models }
+        allCases.filter { $0 != .analysis }
         #endif
     }
 }

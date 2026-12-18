@@ -5,6 +5,8 @@ final class StreamingAudioCacheWriter {
     private nonisolated let file: StreamingAudioCacheFile
     private var retainedLeaseID: UUID?
     private var cancelled = false
+    /// Populated once the streaming cache finishes committing to its final local file URL.
+    private(set) var completedFileURL: URL?
 
     private init(file: StreamingAudioCacheFile) { self.file = file }
 
@@ -47,6 +49,7 @@ final class StreamingAudioCacheWriter {
                             case .retained(let entry, let lease):
                                 if let writer = box, !writer.cancelled {
                                     writer.retainedLeaseID = lease
+                                    writer.completedFileURL = entry.fileURL
                                     writer.file.attachCommittedFile(url: entry.fileURL, totalLength: completed.byteCount)
                                 } else {
                                     try? await cache.release(lease)

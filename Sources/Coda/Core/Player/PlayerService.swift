@@ -318,9 +318,44 @@ final class PlayerService: ObservableObject {
 
     /// Live playback position straight from the player, for smooth per-frame
     /// karaoke highlighting (the published `progress` is intentionally coarse).
+    /// When real-time vocal separation is actively rendering, compensates for
+    /// hardware/Bluetooth output latency so word-by-word lyrics stay tightly aligned.
     var livePlaybackTime: TimeInterval {
         if let pendingSeek, engine.itemID == pendingSeek.itemID { return pendingSeek.target }
-        return engine.currentPlaybackTime ?? progress
+        let raw = engine.currentPlaybackTime ?? progress
+        if engine.isVocalSeparationActivelyRendering {
+            return max(0, raw - AudioOutputLatency.currentSeconds())
+        }
+        return raw
+    }
+
+    // MARK: - Vocal Separation Bridge
+
+    /// Complete local audio file URL for the current track (downloaded, cached, or local import),
+    /// or `nil` while still streaming.
+    var currentCompleteLocalAudioURL: URL? {
+        if let url = currentAudioURL, url.isFileURL { return url }
+        return streamCache?.completedFileURL
+    }
+
+    /// True while the current track is actively streaming into the local audio cache.
+    var isCurrentTrackCachingToDisk: Bool {
+        streamCache != nil && streamCache?.completedFileURL == nil
+    }
+
+    var activeOutputSampleRate: Double { engine.outputSampleRate }
+    var activePlayedFrames: Int64 { engine.currentPlayedFrames }
+
+    func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
+        engine.attachVocalRingBuffer(pointer)
+    }
+
+    func detachVocalRingBuffer() {
+        engine.attachVocalRingBuffer(nil)
+    }
+
+    func cancelAutoMixForVocalSeparation() {
+        cancelAutoMix()
     }
     private var pendingSeek: (target: TimeInterval, itemID: UUID)?
     private var seekCompletion: (@MainActor () -> Void)?
@@ -462,6 +497,7 @@ final class PlayerService: ObservableObject {
                       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
                 let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
                 PlaybackDiagnostics.note("route change reason=\(reasonValue) outputs=\(outputs) playing=\(self.isPlaying)")
+                AudioOutputLatency.refreshAsync()
                 guard reason == .oldDeviceUnavailable, self.isPlaying else { return }
                 self.pause()
             }
@@ -486,6 +522,11 @@ final class PlayerService: ObservableObject {
         #endif
 
         startClockSampling()
+        AudioOutputLatency.refreshAsync()
+        SingModeController.shared.bind(playerService: self)
+        Task.detached(priority: .utility) {
+            VocalStemCache.pruneCache()
+        }
 
         lyricsSettingsObservation = SettingsManager.shared.$verbatimLyrics
             .removeDuplicates().dropFirst().sink { [weak self] enabled in
@@ -837,6 +878,7 @@ final class PlayerService: ObservableObject {
         pendingSeek = (target, itemID)
         seekCompletion = completion
         engine.seek(to: target)
+        SingModeController.shared.handleSeekStarted()
         updateLyricsCursor(at: target)
         lyricsCursor.seekRevision &+= 1
         NowPlayingManager.shared.updateElapsed(target, rate: 0)
@@ -1293,6 +1335,7 @@ final class PlayerService: ObservableObject {
         self.pendingSeek = nil
         progress = livePlaybackTime
         zzTrace("finishSeek progress=\(progress)")
+        SingModeController.shared.handleSeekCompleted()
         updateLyricsCursor(at: progress)
         lyricsCursor.seekRevision &+= 1
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
@@ -1303,6 +1346,7 @@ final class PlayerService: ObservableObject {
     }
 
     private func clearEngine() {
+        SingModeController.shared.handlePlaybackStoppedOrCleared()
         cancelAutoMix()
         currentTrackCacheProgress = nil
         localAudioPlaybackKind = nil
@@ -2244,6 +2288,9 @@ final class PlayerService: ObservableObject {
                     if self.localAudioPlaybackKind == nil {
                         self.localAudioPlaybackKind = .cached
                     }
+                    if let localURL = self.currentCompleteLocalAudioURL {
+                        SingModeController.shared.handleLocalCacheCompleted(fileURL: localURL)
+                    }
                 })
             guard generation == resolveGeneration, installationID == engineInstallationID else {
                 writer?.cancel()
@@ -2287,6 +2334,7 @@ final class PlayerService: ObservableObject {
             progress = livePlaybackTime
             updateLyricsCursor(at: progress)
             lyricsCursor.seekRevision &+= 1
+            SingModeController.shared.handleTrackChanged()
             if isPlaying { scrobbleStartIfNeeded() }
             zzTrace("install loaded t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
         }
@@ -2691,6 +2739,10 @@ final class PlayerService: ObservableObject {
 
     private func prepareAutoMixIfNeeded() {
         guard let track = currentTrack, let url = currentAudioURL else { return }
+        guard !SingModeController.shared.isSingModeEnabled else {
+            cancelAutoMixPreparation()
+            return
+        }
         let automixOn = SettingsManager.shared.automixEnabled
         let gaplessOn = !automixOn && SettingsManager.shared.gaplessPlaybackEnabled
         let enabled = (automixOn || gaplessOn) && !isSwitchingAudioQuality && pendingSeek == nil
@@ -2811,6 +2863,9 @@ final class PlayerService: ObservableObject {
                     if self.localAudioPlaybackKind == nil {
                         self.localAudioPlaybackKind = .cached
                     }
+                    if let localURL = self.currentCompleteLocalAudioURL {
+                        SingModeController.shared.handleLocalCacheCompleted(fileURL: localURL)
+                    }
                 })
         }
         return incoming
@@ -2926,6 +2981,7 @@ final class PlayerService: ObservableObject {
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
         updateLyricsCursor(at: progress)
         lyricsCursor.seekRevision &+= 1
+        SingModeController.shared.handleTrackChanged()
         if isPlaying { scrobbleStartIfNeeded() }
         persistState()
         Task { await loadLyrics(for: track, generation: generation) }

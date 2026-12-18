@@ -118,6 +118,33 @@ open class AudioPlayer {
         return entry.framesPlayed
     }
 
+    /// Absolute frame position from track start (`seekTime * sampleRate + framesPlayed`),
+    /// matching the coordinate space used by `AudioPlayerRenderProcessor` for vocal separation.
+    public var absoluteFramesPlayed: Int64 {
+        guard playerContext.internalState != .pendingNext else { return 0 }
+        playerContext.entriesLock.lock()
+        let playingEntry = playerContext.audioPlayingEntry
+        playerContext.entriesLock.unlock()
+        guard let entry = playingEntry else { return 0 }
+        entry.lock.lock()
+        let seekBase = Int64((entry.seekTime * outputAudioFormat.sampleRate).rounded())
+        let played = Int64(entry.framesState.played)
+        entry.lock.unlock()
+        return seekBase + played
+    }
+
+    public var outputSampleRate: Double {
+        outputAudioFormat.sampleRate
+    }
+
+    public var isVocalSeparationActivelyRendering: Bool {
+        playerRenderProcessor.isVocalSeparationActivelyRendering
+    }
+
+    public func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
+        playerRenderProcessor.attachVocalRingBuffer(pointer)
+    }
+
     public private(set) var customAttachedNodes = [AVAudioNode]()
 
     /// The current configuration of the player.
@@ -164,6 +191,9 @@ open class AudioPlayer {
 
     private let serializationQueue: DispatchQueue
     public let sourceQueue: DispatchQueue
+    #if os(macOS)
+    private var configurationChangeObserver: NSObjectProtocol?
+    #endif
 
     private let entryProvider: AudioEntryProviding
 
@@ -209,12 +239,32 @@ open class AudioPlayer {
         configPlayerContext()
         configPlayerNode()
         setupEngine()
+        #if os(macOS)
+        configurationChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            AudioOutputLatency.refreshAsync()
+            guard let self else { return }
+            self.serializationQueue.async {
+                guard self.playerContext.internalState == .playing, !self.isEngineRunning else { return }
+                try? self.startEngineIfNeeded()
+            }
+        }
+        #endif
     }
 
     deinit {
+        #if os(macOS)
+        if let observer = configurationChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        #endif
         // A quick track change can release this player right after a pass on
         // `sourceQueue` restarted its output. Stop every render path before
         // freeing the buffers the render callback reads.
+        playerRenderProcessor.attachVocalRingBuffer(nil)
         audioEngine.stop()
         if let unit = outputUnit {
             unit.stopHardware()

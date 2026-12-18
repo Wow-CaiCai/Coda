@@ -64,7 +64,16 @@ final class AudioPlaybackEngine {
     var sourceURL: URL? { activeDeck.sourceURL }
     var channelCount: AVAudioChannelCount { activeDeck.channelCount }
     var currentPlaybackTime: TimeInterval? { activeDeck.currentPlaybackTime }
+    var outputSampleRate: Double { activeDeck.outputSampleRate }
+    var currentPlayedFrames: Int64 { activeDeck.currentPlayedFrames }
+    var isVocalSeparationActivelyRendering: Bool { activeDeck.isVocalSeparationActivelyRendering }
     var expectsPlaybackToContinue: Bool { wantsPlayback }
+
+    func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
+        for deck in decks {
+            deck.attachVocalRingBuffer(deck === activeDeck ? pointer : nil)
+        }
+    }
 
     func playbackDuration(referenceDuration: TimeInterval) -> TimeInterval? {
         activeDeck.playbackDuration(referenceDuration: referenceDuration)

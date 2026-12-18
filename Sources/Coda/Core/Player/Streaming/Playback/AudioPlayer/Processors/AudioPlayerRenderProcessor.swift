@@ -6,6 +6,7 @@
 //
 
 import AVFoundation
+import CVocalRingBuffer
 
 final class AudioPlayerRenderProcessor: NSObject {
     /// The AVAudioEngine's `AVAudioEngineManualRenderingBlock` render block from manual rendering
@@ -24,6 +25,20 @@ final class AudioPlayerRenderProcessor: NSObject {
     private var gainStepPerFrame: Float = 0.0
     private var fadeCompletion: (() -> Void)?
 
+    // Lock-free C11 atomic render slot bridging the real-time audio thread and VocalRingBuffer.
+    private let vocalRenderSlot: OpaquePointer?
+
+    func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
+        if let slot = vocalRenderSlot {
+            vocal_render_slot_set_buffer(slot, pointer)
+        }
+    }
+
+    var isVocalSeparationActivelyRendering: Bool {
+        guard let slot = vocalRenderSlot else { return false }
+        return vocal_render_slot_is_actively_rendering(slot)
+    }
+
     // Seam de-click state (audio render thread only): cancels any instantaneous
     // sample discontinuity across a 0ms single-engine gapless track boundary.
     private var seamDeclickTotalFrames: Int = 0
@@ -39,6 +54,13 @@ final class AudioPlayerRenderProcessor: NSObject {
         self.playerContext = playerContext
         self.rendererContext = rendererContext
         self.outputAudioFormat = outputAudioFormat
+        self.vocalRenderSlot = vocal_render_slot_create()
+    }
+
+    deinit {
+        if let slot = vocalRenderSlot {
+            vocal_render_slot_destroy(slot)
+        }
     }
 
     func attachCallback(on player: AVAudioUnit, audioFormat: AVAudioFormat) {
@@ -209,6 +231,8 @@ final class AudioPlayerRenderProcessor: NSObject {
 
         var extraFramesPlayedNotAssigned = 0
         var framesPlayedForCurrent = Int(totalFramesCopied)
+        let seekBaseFrames = Int64((currentPlayingEntry.seekTime * outputAudioFormat.mSampleRate).rounded())
+        let streamStartFrameForCurrent = seekBaseFrames + Int64(currentPlayingEntry.framesState.played)
 
         if currentPlayingEntry.framesState.lastFrameQueued >= 0 {
             let playedFrames = currentPlayingEntry.framesState.lastFrameQueued - currentPlayingEntry.framesState.played
@@ -277,6 +301,25 @@ final class AudioPlayerRenderProcessor: NSObject {
 
         if !armedSeamThisCallback {
             applySeamDeclickIfNeeded(buffer: bufferList.mBuffers, totalFrames: Int(totalFramesCopied))
+        }
+
+        // Pure C11 lock-free vocal separation mix (zero locks / zero ARC / zero allocations).
+        // Skip mixing while a seek is still settling so stale pre-seek frames cannot drain the new target buffer.
+        let isSettlingSeek = state == .waitingForDataAfterSeek || state == .waitingForData
+        if let slot = vocalRenderSlot,
+           !isSettlingSeek,
+           totalFramesCopied > 0,
+           outputAudioFormat.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+           outputAudioFormat.mBitsPerChannel == 32,
+           let rawData = bufferList.mBuffers.mData {
+            let pcm = rawData.assumingMemoryBound(to: Float.self)
+            _ = vocal_render_slot_process_interleaved(
+                slot,
+                pcm,
+                totalFramesCopied,
+                outputAudioFormat.mChannelsPerFrame,
+                streamStartFrameForCurrent
+            )
         }
 
         rendererContext.inputAudioBufferList[0].mBuffers.mDataByteSize = bufferList.mBuffers.mDataByteSize

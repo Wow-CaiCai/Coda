@@ -1902,8 +1902,15 @@ private final class TabAccessoryGlassSync {
             pendingIsLight = nil
             return
         }
-        // Coalesce transient Liquid Glass trait bounces during navigation push / backdrop dissolve
-        // so the bottom accessory doesn't flash dark -> light -> dark.
+        // When returning to light, apply immediately once the bar itself flips back;
+        // keep a brief coalesce when switching to dark to avoid push-transition flashes.
+        if !isLight {
+            pendingSwitchTask?.cancel()
+            pendingSwitchTask = nil
+            pendingIsLight = nil
+            applyStyle(isLight: false)
+            return
+        }
         if pendingIsLight == isLight, pendingSwitchTask != nil { return }
         pendingSwitchTask?.cancel()
         pendingIsLight = isLight

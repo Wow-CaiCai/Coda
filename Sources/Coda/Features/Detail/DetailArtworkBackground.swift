@@ -257,7 +257,7 @@ struct DetailArtworkBackground: ViewModifier {
                                 // covers them, avoiding a gray dip halfway through a dissolve.
                                 .transition(reduceMotion ? .identity : .asymmetric(
                                     insertion: .opacity,
-                                    removal: .opacity.animation(.linear(duration: 0.001).delay(0.55))))
+                                    removal: .opacity.animation(.linear(duration: 0.001).delay(0.25))))
                                 .zIndex(Double(backgroundID))
                         }
                         .frame(width: geometry.size.width, height: geometry.size.height)

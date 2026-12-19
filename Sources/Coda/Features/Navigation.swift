@@ -133,6 +133,7 @@ private enum DesktopChromeLayout {
 enum SidebarItem: Hashable {
     case downloaded
     case home
+    case explore
     case fm
     case search
     case account
@@ -160,6 +161,7 @@ enum Destination: Hashable {
     case newAlbums
     case recommendedArtists
     case recents
+    case likedSongs
     case playRanking
     case listeningReport
     case collections
@@ -171,6 +173,7 @@ enum Destination: Hashable {
     case exploreCategory(String)
     case aggregate(AggregatePage)
     case platformPlaylists(MusicProvider)
+    case recentCollections
 }
 
 extension Destination {
@@ -280,6 +283,8 @@ struct DestinationsModifier: ViewModifier {
             HomeBrowseView(kind: .artists)
         case .recents:
             RecentsView()
+        case .likedSongs:
+            LikedSongsView()
         case .playRanking:
             AccountDetailsView(rankingOnly: true)
         case .listeningReport:
@@ -302,6 +307,8 @@ struct DestinationsModifier: ViewModifier {
             AggregatePageView(page: page)
         case .platformPlaylists(let provider):
             PlatformPlaylistsView(provider: provider)
+        case .recentCollections:
+            RecentCollectionsView()
         }
     }
 }

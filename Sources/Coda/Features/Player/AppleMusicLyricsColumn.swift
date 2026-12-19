@@ -15,11 +15,114 @@ extension EnvironmentValues {
 #if os(iOS)
 import UIKit
 
-struct NowPlayingLyricsInterface {
-    let isVisible: Bool
-    let bottomOverlayHeight: CGFloat
-    let onVisibilityChange: (Bool) -> Void
-    let onInteraction: () -> Void
+/// Shared state for floating portrait/landscape lyrics controls.
+/// Held inside a non-publishing box by `NowPlayingView` so toggling collapsed
+/// state or resetting the 3-second idle timer never re-evaluates `NowPlayingView`
+/// or `AppleMusicLyricsColumn` — only the small leaf overlays and GPU mask react.
+@MainActor
+final class NowPlayingLyricsInterface: ObservableObject {
+    @Published private(set) var isCollapsed: Bool = false
+    @Published private(set) var bottomOverlayHeight: CGFloat = 320
+
+    /// Latest playback/layout flags updated by `NowPlayingView` without
+    /// publishing view invalidations.
+    var showsArtwork: Bool = false {
+        didSet {
+            if showsArtwork {
+                cancelIdleTimer()
+                if isCollapsed { isCollapsed = false }
+            }
+        }
+    }
+    var isPlaying: Bool = false
+    var usesLyricsInterface: Bool = false
+    var isVoiceOverEnabled: Bool = false
+    var isQualityPopoverPresented: Bool = false
+    private(set) var isInteractionActive: Bool = false
+
+    private var idleTimerTask: Task<Void, Never>?
+
+    var isVisible: Bool { !isCollapsed }
+
+    private var canAutoHideNow: Bool {
+        !showsArtwork && isPlaying && usesLyricsInterface && !isVoiceOverEnabled
+            && !isInteractionActive && !isQualityPopoverPresented
+    }
+
+    func updateBottomOverlayHeight(_ height: CGFloat) {
+        guard height > 0, abs(height - bottomOverlayHeight) > 0.5 else { return }
+        bottomOverlayHeight = height
+    }
+
+    func setInteractionActive(_ active: Bool) {
+        guard isInteractionActive != active else { return }
+        isInteractionActive = active
+        registerActivity()
+    }
+
+    func registerActivity() {
+        if isCollapsed {
+            isCollapsed = false
+        }
+        scheduleIdleTimer()
+    }
+
+    func revealWithoutAnimation() {
+        if isCollapsed {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                isCollapsed = false
+            }
+        }
+        scheduleIdleTimer()
+    }
+
+    func restartIdleTimer() {
+        scheduleIdleTimer()
+    }
+
+    func cancelIdleTimer() {
+        idleTimerTask?.cancel()
+        idleTimerTask = nil
+    }
+
+    /// A tap on blank lyric space toggles the controls. Hiding by hand also
+    /// works while paused; VoiceOver keeps them visible.
+    func toggleFromTap() {
+        guard !showsArtwork, !isCollapsed, usesLyricsInterface, !isVoiceOverEnabled,
+              !isInteractionActive, !isQualityPopoverPresented else {
+            registerActivity()
+            return
+        }
+        cancelIdleTimer()
+        isCollapsed = true
+    }
+
+    func setVisible(_ visible: Bool) {
+        if visible {
+            registerActivity()
+        } else {
+            guard !isCollapsed, canAutoHideNow else { return }
+            cancelIdleTimer()
+            isCollapsed = true
+        }
+    }
+
+    private func scheduleIdleTimer() {
+        idleTimerTask?.cancel()
+        guard !isCollapsed, canAutoHideNow else {
+            idleTimerTask = nil
+            return
+        }
+        idleTimerTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) }
+            catch { return }
+            guard !Task.isCancelled, let self, !self.isCollapsed, self.canAutoHideNow else { return }
+            self.isCollapsed = true
+            self.idleTimerTask = nil
+        }
+    }
 }
 
 private struct NowPlayingLyricsInitialFocusPreparedKey: EnvironmentKey {
@@ -52,6 +155,7 @@ struct AppleMusicLyricsColumn: View {
     /// (and diff every row) on unrelated updates such as volume or buffering.
     private var player: PlayerService { .shared }
     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
+    @ObservedObject private var blurGate = LyricBlurGate.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.nowPlayingLyricsPresented) private var isPresented
     #if os(iOS)
@@ -60,6 +164,7 @@ struct AppleMusicLyricsColumn: View {
     #endif
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
     @State private var activeIndex: Int?
+    @State private var displayedActiveIndices: Set<Int> = []
     @State private var isUserScrolling = false
     @State private var scrollGeometry = LyricScrollGeometry()
     #if os(macOS)
@@ -123,7 +228,7 @@ struct AppleMusicLyricsColumn: View {
                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
                             AppleMusicLyricRow(
                                 line: line,
-                                isActive: cursor.activeIndices.contains(index),
+                                isActive: (isPresented ? cursor.activeIndices : displayedActiveIndices).contains(index),
                                 distance: index - (activeIndex ?? 0),
                                 isBrowsing: isUserScrolling,
                                 isSeekTarget: seekFeedback?.index == index,
@@ -164,7 +269,7 @@ struct AppleMusicLyricsColumn: View {
                         }
                         Color.clear.frame(height: viewport.size.height * (1 - anchor.y))
                     }
-                    .padding(.horizontal, flushPanelEdges ? 0 : 28)
+                    .padding(.horizontal, flushPanelEdges ? 24 : 28)
                     .coordinateSpace(name: "appleMusicLyricContent")
                     .background {
                         GeometryReader { content in
@@ -180,7 +285,7 @@ struct AppleMusicLyricsColumn: View {
                         // toggle the controls. Lyric buttons only seek.
                         Color.clear
                             .contentShape(Rectangle())
-                            .onTapGesture { lyricsInterface?.onInteraction() }
+                            .onTapGesture { lyricsInterface?.toggleFromTap() }
                             .accessibilityHidden(true)
                     }
                     .background {
@@ -201,8 +306,13 @@ struct AppleMusicLyricsColumn: View {
                 .clipped()
                 .accessibilityIdentifier("syncedLyricsScroll")
                 .mask {
-                    lyricsViewportMask(height: viewport.size.height)
+                    #if os(iOS)
+                    LyricsViewportMaskView(height: viewport.size.height, interface: lyricsInterface)
+                    #else
+                    StaticLyricsViewportMask()
+                    #endif
                 }
+                .padding(.horizontal, flushPanelEdges ? -24 : 0)
                 .task(id: movement?.id) {
                     #if os(macOS)
                     await runDesktopMovement(proxy: proxy, height: viewport.size.height)
@@ -260,9 +370,25 @@ struct AppleMusicLyricsColumn: View {
                 .onChange(of: isPresented) { visible in
                     seekFeedback = nil
                     if visible {
-                        follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                        movement = nil
+                        guard activeIndex != cursor.activeIndex || displayedActiveIndices != cursor.activeIndices else {
+                            return
+                        }
+                        // Defer one tick so frame 1 of the artwork shrink animation
+                        // stays free of synchronous lyrics list layout work.
+                        DispatchQueue.main.async {
+                            guard isPresented else { return }
+                            displayedActiveIndices = cursor.activeIndices
+                            activeIndex = cursor.activeIndex
+                            follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                        }
                     } else {
                         movement = nil
+                    }
+                }
+                .onChange(of: cursor.activeIndices) { indices in
+                    if isPresented {
+                        displayedActiveIndices = indices
                     }
                 }
                 .onChange(of: reduceMotion) { reduced in
@@ -270,6 +396,7 @@ struct AppleMusicLyricsColumn: View {
                 }
                 .onAppear {
                     activeIndex = cursor.activeIndex
+                    displayedActiveIndices = cursor.activeIndices
                     scrollGeometry.followedIndex = cursor.activeIndex
                     scrollGeometry.handledRevision = cursor.seekRevision
                     // Wait for the scroll view to lay out before restoring position.
@@ -298,7 +425,7 @@ struct AppleMusicLyricsColumn: View {
                         activeIndex = index
                         scrollGeometry.followedIndex = index
                     } else if index != scrollGeometry.followedIndex {
-                        follow(index, proxy: proxy, height: viewport.size.height, animated: true)
+                        follow(index, proxy: proxy, height: viewport.size.height, animated: !blurGate.suppressed)
                     }
                 }
                 .onChange(of: cursor.seekRevision) { _ in
@@ -342,23 +469,6 @@ struct AppleMusicLyricsColumn: View {
                 }
             }
         }
-    }
-
-    private func lyricsViewportMask(height: CGFloat) -> some View {
-        #if os(iOS)
-        let overlay = lyricsInterface.map { $0.isVisible ? $0.bottomOverlayHeight : 0 } ?? 0
-        #else
-        let overlay: CGFloat = 0
-        #endif
-        let bottom = min(1, max(0.12, (height - overlay) / max(height, 1)))
-        return LinearGradient(stops: [
-            .init(color: .clear, location: 0),
-            .init(color: .black, location: min(0.10, bottom * 0.2)),
-            .init(color: .black, location: max(0.10, bottom - 0.10)),
-            .init(color: .clear, location: bottom),
-            .init(color: .clear, location: 1)
-        ], startPoint: .top, endPoint: .bottom)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.34), value: bottom)
     }
 
     private func follow(
@@ -556,6 +666,10 @@ private struct LyricScrollMovement {
         (origin > destination ? offset - destination : destination - offset) <= 0.5
     }
 
+    func containsRow(_ index: Int) -> Bool {
+        rows[index] != nil
+    }
+
     private let origin: CGFloat
     private let destination: CGFloat
     private let rows: [Int: Row]
@@ -627,10 +741,24 @@ private struct LyricScrollSpring {
 private struct LyricScrollPosition: ViewModifier {
     let index: Int
     let movement: LyricScrollMovement?
+    let geometry: LyricScrollGeometry
+
+    func body(content: Content) -> some View {
+        if let movement, movement.containsRow(index) {
+            content.modifier(ActiveLyricScrollPosition(index: index, movement: movement, geometry: geometry))
+        } else {
+            content
+        }
+    }
+}
+
+private struct ActiveLyricScrollPosition: ViewModifier {
+    let index: Int
+    let movement: LyricScrollMovement
     @ObservedObject var geometry: LyricScrollGeometry
 
     func body(content: Content) -> some View {
-        let offset = movement?.offset(for: index, scrollOffset: geometry.movingOffset) ?? 0
+        let offset = movement.offset(for: index, scrollOffset: geometry.movingOffset)
         content
             .offset(y: offset)
             .animation(nil, value: offset)
@@ -644,7 +772,69 @@ private struct LyricSeekFeedback {
     let revision: UInt
 }
 
+private struct StaticLyricsViewportMask: View {
+    var body: some View {
+        LinearGradient(stops: [
+            .init(color: .clear, location: 0),
+            .init(color: .black, location: 0.10),
+            .init(color: .black, location: 0.90),
+            .init(color: .clear, location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+    }
+}
+
 #if os(iOS)
+private struct LyricsViewportMaskView: View {
+    let height: CGFloat
+    let interface: NowPlayingLyricsInterface?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if let interface {
+            AnimatedLyricsViewportMask(height: height, interface: interface, reduceMotion: reduceMotion)
+        } else {
+            StaticLyricsViewportMask()
+        }
+    }
+}
+
+/// GPU-friendly lyrics bottom mask: keeps the fade gradient geometry completely static
+/// and animates only `.offset(y:)` so CoreAnimation slides the mask on the render server
+/// instead of interpolating `LinearGradient` stops on the CPU every frame.
+private struct AnimatedLyricsViewportMask: View {
+    let height: CGFloat
+    @ObservedObject var interface: NowPlayingLyricsInterface
+    let reduceMotion: Bool
+
+    var body: some View {
+        let safeHeight = max(height, 1)
+        let rawOverlay = interface.isCollapsed ? 0 : interface.bottomOverlayHeight
+        let clampedOverlay = min(max(rawOverlay, 0), safeHeight * 0.88)
+        let bottomFade = safeHeight * 0.10
+
+        ZStack(alignment: .bottom) {
+            Color.clear
+            VStack(spacing: 0) {
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: bottomFade)
+            }
+            .frame(height: safeHeight * 2)
+            .offset(y: -clampedOverlay)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.34), value: clampedOverlay)
+        }
+        .frame(height: safeHeight, alignment: .bottom)
+        .clipped()
+        .mask {
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: 0.10),
+                .init(color: .black, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+        }
+    }
+}
+
 /// Bridges normalized scroll-offset tracking to iOS 16. Observing the
 /// existing scroll view avoids an extra recognizer competing with lyric taps.
 private struct LyricsInterfaceScrollObserver: UIViewRepresentable {
@@ -653,29 +843,47 @@ private struct LyricsInterfaceScrollObserver: UIViewRepresentable {
     func makeUIView(context: Context) -> Probe {
         let view = Probe()
         view.isUserInteractionEnabled = false
-        view.interface = interface
+        view.attach(interface: interface)
         return view
     }
 
     func updateUIView(_ view: Probe, context: Context) {
-        if view.interface?.isVisible != interface.isVisible {
-            view.tracker.begin(isInterfaceVisible: interface.isVisible)
-        }
-        view.interface = interface
+        view.attach(interface: interface)
         view.connect()
     }
 
     static func dismantleUIView(_ view: Probe, coordinator: ()) {
         view.disconnect()
+        view.detachInterface()
     }
 
     final class Probe: UIView {
-        var interface: NowPlayingLyricsInterface?
+        private weak var interface: NowPlayingLyricsInterface?
+        private var collapseCancellable: AnyCancellable?
         private var lastViewportSize = CGSize.zero
         var tracker = LyricsScrollInterfaceVisibilityTracker()
         private weak var scrollView: UIScrollView?
         private var observation: NSKeyValueObservation?
         private var lastOffset: CGFloat = 0
+
+        @MainActor
+        func attach(interface: NowPlayingLyricsInterface) {
+            guard self.interface !== interface else { return }
+            self.interface = interface
+            collapseCancellable?.cancel()
+            collapseCancellable = interface.$isCollapsed
+                .removeDuplicates()
+                .dropFirst()
+                .sink { [weak self] collapsed in
+                    self?.tracker.begin(isInterfaceVisible: !collapsed)
+                }
+        }
+
+        func detachInterface() {
+            collapseCancellable?.cancel()
+            collapseCancellable = nil
+            interface = nil
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -745,7 +953,7 @@ private struct LyricsInterfaceScrollObserver: UIViewRepresentable {
                 return
             }
             if let visible = tracker.update(offsetDelta: delta, hideThreshold: 200) {
-                interface?.onVisibilityChange(visible)
+                interface?.setVisible(visible)
             }
         }
     }
@@ -783,13 +991,17 @@ final class LyricBlurGate: ObservableObject {
             .store(in: &subscriptions)
     }
 
-    private func beginTransition() {
+    func beginArtworkTransition(duration: TimeInterval = 0.45) {
+        beginTransition(duration: duration)
+    }
+
+    private func beginTransition(duration: TimeInterval = 0.70) {
         transitioning = true
         refresh()
         settle?.cancel()
         settle = Task { [weak self] in
-            // The zoom presentation runs about half a second; allow it to land.
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            // Allow the zoom or artwork-to-lyrics presentation to land.
+            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
             self.transitioning = false
             self.refresh()
@@ -868,16 +1080,23 @@ private struct AppleMusicLyricRow: View, Equatable {
         }
     }
 
+    private var isTrailing: Bool { line.isTrailingAligned }
+    private var horizontalAlignment: HorizontalAlignment { isTrailing ? .trailing : .leading }
+    private var frameAlignment: Alignment { isTrailing ? .trailing : .leading }
+    private var textAlignment: TextAlignment { isTrailing ? .trailing : .leading }
+    private var nsTextAlignment: NSTextAlignment { isTrailing ? .right : .left }
+    private var scaleAnchor: UnitPoint { isTrailing ? .trailing : .leading }
+
     /// TTML background vocals: the same karaoke renderer at a smaller size,
     /// dimmer than the lead so the two parts read apart.
     @ViewBuilder
     private var backgroundVocal: some View {
         if let background = line.background {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: horizontalAlignment, spacing: 0) {
                 LyricMainText(
-                    line: background.line(id: line.id, time: line.time), isActive: isActive,
+                    line: background.line(id: line.id, time: line.time, agent: line.agent), isActive: isActive,
                     size: fontSize * 0.62, weight: .semibold,
-                    verbatim: settings.verbatimLyrics, inactiveOpacity: 1
+                    verbatim: settings.verbatimLyrics, alignment: nsTextAlignment, inactiveOpacity: 1
                 )
                 .opacity(0.78)
                 if settings.showLyricsTranslation, let translation = background.translation {
@@ -893,13 +1112,13 @@ private struct AppleMusicLyricRow: View, Equatable {
 
     var body: some View {
         Button(action: seek) {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: horizontalAlignment, spacing: 0) {
                 romanization
                 // Keep the typesetting constant and animate a transform instead
                 // of changing the font size: wrapping stays stable on line changes.
                 LyricMainText(
                     line: line, isActive: isActive, size: fontSize, weight: .bold,
-                    verbatim: settings.verbatimLyrics, inactiveOpacity: 1
+                    verbatim: settings.verbatimLyrics, alignment: nsTextAlignment, inactiveOpacity: 1
                 )
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
@@ -911,15 +1130,14 @@ private struct AppleMusicLyricRow: View, Equatable {
                 backgroundVocal
             }
             .foregroundStyle(.white)
-            .multilineTextAlignment(.leading)
+            .multilineTextAlignment(textAlignment)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: frameAlignment)
             .opacity(opacity)
-            .scaleEffect(isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: .leading)
-            // A transparent shadow still costs an offscreen pass per visible row.
+            .scaleEffect(isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: scaleAnchor)
             // Karaoke glyphs carry their own glow; blurring the whole row again
             // on every wipe frame drops frames.
-            .shadow(color: .white.opacity(glows ? 0.14 : 0), radius: glows ? 12 : 0)
+            .shadow(color: .white.opacity(glows ? 0.26 : 0), radius: glows ? 16 : 0)
             .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18),
                        value: opacity)
             .blur(radius: blur)

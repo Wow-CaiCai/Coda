@@ -89,6 +89,25 @@ struct Track: Codable, Hashable, Identifiable {
         embeddedPrivilege = nil
     }
 
+    /// Lightweight track constructed from a user-imported local audio file.
+    init(localID: Int, name: String, artists: [ArtistRef], album: AlbumRef, durationMS: Int) {
+        id = localID
+        self.name = name
+        platformSong = nil
+        self.artists = artists
+        self.album = album
+        self.durationMS = durationMS
+        alias = []
+        transNames = []
+        fee = 0
+        mvID = 0
+        trackNo = 0
+        disc = nil
+        noCopyright = false
+        isCloud = false
+        embeddedPrivilege = nil
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)

@@ -20,6 +20,13 @@ struct DownloadNoticePrompt: Identifiable {
     let accept: () -> Void
 }
 
+struct CollectionDownloadRemovalPrompt: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let confirm: () -> Void
+}
+
 @MainActor
 final class MeteredDownloadCenter: ObservableObject {
     static let shared = MeteredDownloadCenter()
@@ -27,6 +34,7 @@ final class MeteredDownloadCenter: ObservableObject {
 
     @Published var prompt: MeteredDownloadPrompt?
     @Published var notice: DownloadNoticePrompt?
+    @Published var removalPrompt: CollectionDownloadRemovalPrompt?
     @Published var sourceRequest: DownloadSourceRequest?
     /// 音源优选 for the song that is playing; hosted here with the other
     /// presentations menus cannot hold.
@@ -57,22 +65,51 @@ final class MeteredDownloadCenter: ObservableObject {
         confirmNetwork(bulk: bulk, count: count, network: network, run: run)
     }
 
-    /// One song: opens the source list, so the user sees what every enabled
-    /// source offers before picking. Needs the same source and consent.
-    func chooseSource(for track: Track) {
-        guard CustomSourceStore.shared.hasEnabledSources else {
-            ToastCenter.shared.show(CustomSourceDownload.Failure.noSource.localizedDescription)
-            return
+    func requestRemoval(title: String, message: String, confirm: @escaping () -> Void) {
+        removalPrompt = nil
+        presentAfterMenuDismiss {
+            self.removalPrompt = CollectionDownloadRemovalPrompt(title: title, message: message, confirm: confirm)
         }
-        guard hasAcceptedNotice else {
-            notice = DownloadNoticePrompt { [weak self] in
-                guard let self else { return }
-                self.defaults.set(true, forKey: Self.noticeAcceptedKey)
-                self.chooseSource(for: track)
+    }
+
+    /// One song: opens the download source sheet (cached, official tiers, and
+    /// on-demand custom sources).
+    func chooseSource(for track: Track) {
+        let hasSources = CustomSourceStore.shared.hasEnabledSources
+        if hasSources && !hasAcceptedNotice {
+            presentAfterMenuDismiss {
+                self.notice = DownloadNoticePrompt { [weak self] in
+                    guard let self else { return }
+                    self.defaults.set(true, forKey: Self.noticeAcceptedKey)
+                    self.chooseSource(for: track)
+                }
             }
             return
         }
-        sourceRequest = DownloadSourceRequest(track: track)
+        // Clear any stale request and defer past UIMenu dismissal so UIKit does
+        // not drop the sheet presentation while the context menu is closing.
+        sourceRequest = nil
+        presentAfterMenuDismiss {
+            self.sourceRequest = DownloadSourceRequest(track: track)
+        }
+    }
+
+    func choosePlaybackSource(for track: Track) {
+        playbackSourceRequest = nil
+        presentAfterMenuDismiss {
+            self.playbackSourceRequest = DownloadSourceRequest(track: track)
+        }
+    }
+
+    private func presentAfterMenuDismiss(_ work: @escaping @MainActor () -> Void) {
+        #if os(iOS)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            work()
+        }
+        #else
+        work()
+        #endif
     }
 
     /// The network half of `request`, once a source and consent are in place.
@@ -83,11 +120,24 @@ final class MeteredDownloadCenter: ObservableObject {
 }
 
 struct MeteredDownloadAlert: ViewModifier {
-    @ObservedObject var center = MeteredDownloadCenter.shared
     var enabled = true
 
     func body(content: Content) -> some View {
         content
+            // Host in an isolated sibling view so MeteredDownloadCenter changes
+            // never invalidate or re-diff NowPlayingView / main window trees.
+            .background(MeteredDownloadAlertHost(enabled: enabled))
+    }
+}
+
+private struct MeteredDownloadAlertHost: View {
+    @ObservedObject var center = MeteredDownloadCenter.shared
+    let enabled: Bool
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
             .alert(title, isPresented: Binding(get: { enabled && center.prompt != nil && center.notice == nil }, set: {
                 if enabled && !$0 { center.prompt = nil }
             }), presenting: enabled ? center.prompt : nil) { prompt in
@@ -109,6 +159,21 @@ struct MeteredDownloadAlert: ViewModifier {
                 Button("取消", role: .cancel) { center.notice = nil }
             } message: { _ in
                 Text(DownloadNotice.text)
+            })
+            .background(Color.clear.alert(
+                center.removalPrompt?.title ?? "",
+                isPresented: Binding(get: { enabled && center.removalPrompt != nil }, set: {
+                    if enabled && !$0 { center.removalPrompt = nil }
+                }),
+                presenting: enabled ? center.removalPrompt : nil
+            ) { prompt in
+                Button("移除下载", role: .destructive) {
+                    center.removalPrompt = nil
+                    prompt.confirm()
+                }
+                Button("取消", role: .cancel) { center.removalPrompt = nil }
+            } message: { prompt in
+                Text(prompt.message)
             })
             .sheet(item: Binding(get: { enabled ? center.sourceRequest : nil }, set: {
                 if enabled, $0 == nil { center.sourceRequest = nil }

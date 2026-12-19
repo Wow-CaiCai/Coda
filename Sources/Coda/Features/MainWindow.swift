@@ -74,8 +74,18 @@ struct MainWindow: View {
 #endif
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
-    @State private var popRouters: [IOSTab: ActionRouter] = [.home: ActionRouter(), .search: ActionRouter(), .library: ActionRouter()]
-    @State private var tabVisibility: [IOSTab: TabVisibility] = [.home: TabVisibility(), .search: TabVisibility(), .library: TabVisibility()]
+    @State private var popRouters: [IOSTab: ActionRouter] = [
+        .home: ActionRouter(),
+        .explore: ActionRouter(),
+        .search: ActionRouter(),
+        .library: ActionRouter()
+    ]
+    @State private var tabVisibility: [IOSTab: TabVisibility] = [
+        .home: TabVisibility(),
+        .explore: TabVisibility(),
+        .search: TabVisibility(),
+        .library: TabVisibility()
+    ]
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
@@ -91,6 +101,7 @@ struct MainWindow: View {
     @StateObject private var scrollPositions = SceneScrollPositionStore()
     @State private var viewportSize = SceneViewportSize()
     @State private var legacyPageBackground: Color?
+    @State private var legacyPageColorScheme: ColorScheme?
     #endif
     // Observe only the chrome flags on both macOS and iOS. Every other PlayerService
     // change (queue, buffering, lyrics, quality) would otherwise re-render the window
@@ -120,6 +131,7 @@ struct MainWindow: View {
     @State private var leavingTabCoveredByCoverFlow = false
     @State private var slideCount = 0
     @State private var homePath: [Destination] = []
+    @State private var explorePath: [Destination] = []
     @State private var searchPath: [Destination] = []
     @State private var libraryPath: [Destination] = []
     @State private var searchFocusRequested = false
@@ -139,6 +151,7 @@ struct MainWindow: View {
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {
         switch tab {
         case .home: return $homePath
+        case .explore: return $explorePath
         case .search: return $searchPath
         case .library: return $libraryPath
         }
@@ -203,10 +216,9 @@ struct MainWindow: View {
         stageWithLifecycle
             .onChange(of: accountSession.sessionRevision) { _ in
                 homePath = []
+                explorePath = []
                 searchPath = []
                 libraryPath = []
-                selectedTab = .home
-                pagerTab = .home
             }
             .onChange(of: windowSettings.showDesktopLyrics) { _ in
                 DesktopLyricsController.shared.sync(with: windowSettings.showDesktopLyrics)
@@ -403,7 +415,8 @@ struct MainWindow: View {
                 sideInset: 20,
                 bottomHeight: bottomHeight,
                 bottomOffset: bottomOffset,
-                onPageBackgroundChange: { legacyPageBackground = $0 }
+                onPageBackgroundChange: { legacyPageBackground = $0 },
+                onPageColorSchemeChange: { legacyPageColorScheme = $0 }
             ) {
                 browsingStage(size: size, topTitleInset: topInset, bottomCoverFlowInset: wideBottomChromeHeight + legacySystemInsets.bottom)
                     .padding(.bottom, compactWindowLayout ? legacyKeyboardOverlap : 0)
@@ -421,6 +434,7 @@ struct MainWindow: View {
             } bottom: {
                 if compactWindowLayout {
                     compactBottomChrome
+                        .environment(\.colorScheme, legacyPageColorScheme ?? colorScheme)
                 } else {
                     wideBottomBar(bottomInset: LandscapeChromeBar.bottomInset)
                 }
@@ -499,12 +513,13 @@ struct MainWindow: View {
         )
     }
 
-    /// Kept structurally stable across wide ↔ compact width transitions so all three
+    /// Kept structurally stable across wide ↔ compact width transitions so all four
     /// navigation stacks preserve their scroll positions and pushed pages during resize.
     private func browsingStage(size: CGSize, topTitleInset: CGFloat, bottomCoverFlowInset: CGFloat) -> some View {
         ZStack {
             ZStack {
                 tabPage(.home, width: size.width) { HomeView() }
+                tabPage(.explore, width: size.width) { ExploreView().id(accountSession.sessionRevision) }
                 tabPage(.search, width: size.width) {
                     SearchView(query: "", focusRequested: $searchFocusRequested).id(accountSession.sessionRevision)
                 }
@@ -525,6 +540,8 @@ struct MainWindow: View {
             Group {
                 if showsCoverFlow, let page = wideCoverFlowPage {
                     let path = binding(for: selectedTab)
+                    let trailingButtonCount = (canToggleCoverFlow ? 1 : 0) + (!isShowingSettings ? 1 : 0)
+                    let topTrailingOffset = 20 + CGFloat(trailingButtonCount) * (FloatingGlassCircleButton.defaultDiameter + 8)
                     CoverFlowOverlay(
                         page: page,
                         previous: path.wrappedValue.isEmpty ? nil
@@ -544,6 +561,7 @@ struct MainWindow: View {
                         animatesEntrySlide: coverFlowAnimatesSlide,
                         topInset: topTitleInset,
                         titleHorizontalInset: 180,
+                        topTrailingControlInset: topTrailingOffset,
                         bottomInset: bottomCoverFlowInset
                     )
                     #if os(iOS)
@@ -597,6 +615,7 @@ struct MainWindow: View {
             .opacity(isHidden ? 0 : 1)
             .animation(nil, value: isHidden)
             .allowsHitTesting(selectedTab == tab)
+            .transformPreference(AppPageColorSchemeKey.self) { if !isShown { $0 = nil } }
             .zIndex(isShown ? 1 : 0)
     }
 
@@ -608,6 +627,7 @@ struct MainWindow: View {
         let path = binding(for: tab)
         let scrollSection: SidebarItem = switch tab {
         case .home: .home
+        case .explore: .explore
         case .search: .search
         case .library: .account
         }
@@ -777,6 +797,7 @@ struct MainWindow: View {
     private func popToRoot(_ tab: IOSTab) {
         switch tab {
         case .home: homePath = []
+        case .explore: explorePath = []
         case .search: searchPath = []
         case .library: libraryPath = []
         }
@@ -834,6 +855,8 @@ struct MainWindow: View {
             switch item {
             case .home:
                 openShortcut(.tab(.home))
+            case .explore:
+                openShortcut(.tab(.explore))
             case .search:
                 openShortcut(.tab(.search))
             case .account:
@@ -1194,12 +1217,12 @@ struct ToastView: View {
 
     var body: some View {
         Text(toast.message)
-            .font(.system(size: 12.5, weight: .medium))
-            .multilineTextAlignment(.leading)
+            .font(.system(size: 13, weight: .medium))
+            .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .compatGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .compatGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
     }
 }
@@ -1244,6 +1267,8 @@ struct SidebarDestinationView: View {
             DownloadedMusicView()
         case .home:
             HomeView()
+        case .explore:
+            ExploreView().id(account.sessionRevision)
         case .fm:
             FMView()
         case .account:
@@ -1252,7 +1277,6 @@ struct SidebarDestinationView: View {
             SettingsView()
                 .navigationTitle("设置")
         case .search:
-            // 探索 (search plus the 精选 shelves) lives in the detail column on both Mac and iPad.
             SearchView(query: "", focusRequested: searchFocusRequested).id(account.sessionRevision)
         case .likedSongs:
             if account.likedSongsPlaylist != nil || !AggregateMode.shared.providers.isEmpty {
@@ -1288,3 +1312,19 @@ struct SidebarDestinationView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+#if DEBUG
+#Preview("主窗口") {
+    #if os(macOS)
+    MainWindow()
+        .environmentObject(PlayerService.shared)
+        .environmentObject(AccountStore.shared)
+        .environmentObject(SettingsManager.shared)
+        .environmentObject(ToastCenter.shared)
+        .tint(Theme.accent)
+        .frame(width: 1000, height: 680)
+    #else
+    IOSMainWindow()
+    #endif
+}
+#endif

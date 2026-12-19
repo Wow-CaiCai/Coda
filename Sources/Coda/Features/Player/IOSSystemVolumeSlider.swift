@@ -72,6 +72,7 @@ struct IOSSystemVolumeSlider: View {
         private weak var trackedSlider: UISlider?
         private var volumeObservation: NSKeyValueObservation?
         private var lastSliderChange = Date.distantPast
+        private var isTrackingSlider = false
 
         init(trackHeight: CGFloat) {
             self.trackHeight = trackHeight
@@ -90,7 +91,7 @@ struct IOSSystemVolumeSlider: View {
             applyStyle(trackHeight: trackHeight)
             volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) {
                 [weak self] _, _ in
-                DispatchQueue.main.async { self?.updateRail() }
+                DispatchQueue.main.async { self?.updateRail(animated: true) }
             }
         }
 
@@ -107,9 +108,11 @@ struct IOSSystemVolumeSlider: View {
             if let slider = volumeSlider, slider !== trackedSlider {
                 trackedSlider = slider
                 slider.addTarget(self, action: #selector(sliderValueChanged), for: .valueChanged)
+                slider.addTarget(self, action: #selector(sliderTouchDown), for: .touchDown)
+                slider.addTarget(self, action: #selector(sliderTouchEnded), for: [.touchUpInside, .touchUpOutside, .touchCancel])
                 slider.accessibilityLabel = "音量"
             }
-            updateRail()
+            updateRail(animated: false)
         }
 
         func applyStyle(trackHeight: CGFloat) {
@@ -136,12 +139,23 @@ struct IOSSystemVolumeSlider: View {
 
         @objc private func sliderValueChanged() {
             lastSliderChange = Date()
-            updateRail()
+            updateRail(animated: false)
         }
 
-        private func updateRail() {
+        @objc private func sliderTouchDown() {
+            isTrackingSlider = true
+            updateRail(animated: true)
+        }
+
+        @objc private func sliderTouchEnded() {
+            isTrackingSlider = false
+            updateRail(animated: true)
+        }
+
+        private func updateRail(animated: Bool = false) {
             let width = bounds.width
-            let height = min(trackHeight, bounds.height)
+            let baseHeight = min(trackHeight, bounds.height)
+            let height = isTrackingSlider ? min(baseHeight + 2.5, bounds.height) : baseHeight
             let y = (bounds.height - height) / 2
             // While dragging (and briefly after, until the session catches up) the
             // slider leads the system volume; otherwise follow the session so
@@ -156,13 +170,20 @@ struct IOSSystemVolumeSlider: View {
             }
             let fraction = CGFloat(value.isFinite ? min(max(value, 0), 1) : 0)
             let filled = fillEnd(fraction: fraction, width: width)
+            let shouldAnimate = animated && width > 0 && !UIAccessibility.isReduceMotionEnabled
             CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            if shouldAnimate {
+                CATransaction.setDisableActions(false)
+                CATransaction.setAnimationDuration(0.18)
+                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            } else {
+                CATransaction.setDisableActions(true)
+            }
             trackLayer.frame = CGRect(x: 0, y: y, width: width, height: height)
             trackLayer.cornerRadius = height / 2
             fillLayer.frame = CGRect(x: 0, y: y, width: filled, height: height)
             fillLayer.cornerRadius = min(filled, height) / 2
-            fillLayer.isHidden = fraction <= 0 || filled <= 0
+            fillLayer.opacity = (fraction <= 0 || filled <= 0) ? 0 : 1
             CATransaction.commit()
         }
 

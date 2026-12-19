@@ -398,7 +398,7 @@ public final class PerformanceMonitor {
                 name = withUnsafeBytes(of: extended.pth_name) { bytes in
                     String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
                 }
-                if name.isEmpty { name = "未命名线程" }
+                if name.isEmpty { name = "系统工作池" }
             }
             result.append(ThreadTime(id: identifier.thread_id, name: name, seconds: seconds))
         }

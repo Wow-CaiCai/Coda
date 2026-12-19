@@ -69,6 +69,7 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private let mp4Restructure: RemoteMp4Restructure
+    private var mp4RequiredRestructure = false
 
     public let underlyingQueue: DispatchQueue
     let streamOperationQueue: OperationQueue
@@ -216,7 +217,7 @@ public class RemoteAudioSource: AudioStreamSource {
         relativePosition = 0
         seekOffset = offset
 
-        if !supportsSeek, offset != relativePosition {
+        if !supportsSeek, offset != relativePosition, networkingClient.cachedChunkReader == nil {
             return
         }
 
@@ -275,13 +276,54 @@ public class RemoteAudioSource: AudioStreamSource {
                 }
                 return
             }
+            // When seeking back to byte 0 (e.g. VBR MP3 or FLAC without a seek table),
+            // serve already-cached bytes directly from local disk instead of re-fetching
+            // the whole file over HTTP.
+            if qmcDecryptor == nil, qishuiSourceURL == nil, parsedHeaderOutput != nil,
+               let reader = networkingClient.cachedChunkReader,
+               let slice = reader(0, 262_144) {
+                streamOperationQueue.isSuspended = false
+                metadataStreamProcessor.delegate = self
+                pumpCachedChunk(at: 0, slice: slice, generation: generation)
+                return
+            }
             openFromStart(generation: generation)
         } else {
             if mp4Restructure.dataOptimized {
                 let adjustedOffset = mp4Restructure.seekAdjusted(offset: seekOffset)
-                doPerfomOpen(seek: adjustedOffset, generation: generation)
+                openFromCacheOrNetwork(seek: adjustedOffset, generation: generation)
             } else {
-                doPerfomOpen(seek: seekOffset, generation: generation)
+                openFromCacheOrNetwork(seek: seekOffset, generation: generation)
+            }
+        }
+    }
+
+    private func openFromCacheOrNetwork(seek seekOffset: Int, generation: Int) {
+        if let reader = networkingClient.cachedChunkReader,
+           let slice = reader(Int64(seekOffset), 262_144) {
+            streamOperationQueue.isSuspended = false
+            metadataStreamProcessor.delegate = self
+            pumpCachedChunk(at: Int64(seekOffset), slice: slice, generation: generation)
+            return
+        }
+        doPerfomOpen(seek: seekOffset, generation: generation)
+    }
+
+    private func pumpCachedChunk(at offset: Int64, slice: CachedAudioSlice, generation: Int) {
+        addStreamOperation(generation: generation) { [weak self] in
+            guard let self, self.isCurrent(generation) else { return }
+            let audioCount = self.processAudio(data: slice.data)
+            self.relativePosition += audioCount
+            let nextOffset = offset + Int64(slice.data.count)
+            if nextOffset >= slice.totalLength {
+                self.delegate?.endOfFileOccurred(source: self)
+                return
+            }
+            if let reader = self.networkingClient.cachedChunkReader,
+               let nextSlice = reader(nextOffset, 262_144) {
+                self.pumpCachedChunk(at: nextOffset, slice: nextSlice, generation: generation)
+            } else {
+                self.doPerfomOpen(seek: Int(nextOffset), generation: generation)
             }
         }
     }

@@ -10,6 +10,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var onSeekCompleted: (() -> Void)?
     var onEnded: (() -> Void)?
     var onFailure: ((Error) -> Void)?
+    /// Fired when a single-engine queued gapless entry starts playing seamlessly.
+    var onGaplessAdvanced: ((Int) -> Void)?
 
     private(set) var state: AudioPlaybackState = .idle
     private(set) var itemIdentifier: Int?
@@ -23,12 +25,18 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private var source: URL?
     private var finishedPosition: TimeInterval?
     private var currentEntryID: AudioEntryId?
+    private var queuedGapless: (url: URL, identifier: Int, entryID: AudioEntryId)?
+    private var suppressGaplessLoading = false
     private var initialSeek: TimeInterval?
     private var isSeeking = false
+    private var seekLoadingTask: Task<Void, Never>?
     private var wantsPlayback = false
     private var playbackRate: Float = 1
     private var outputVolume: Float = 1
+    private var spectrumTapEnabled = true
+    private var attachedVocalRingBuffer: OpaquePointer?
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
+    var cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)?
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
     /// The three-band EQ AutoMix moves during a hand-over; flat otherwise.
     private let autoMixEqualizer = AutoMixEqualizerProcessor()
@@ -36,6 +44,14 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var hasCurrentItem: Bool { itemID != nil }
     var sourceURL: URL? { source }
     var isReady: Bool { state == .playing || state == .paused }
+    var outputSampleRate: Double { player?.outputSampleRate ?? 44_100 }
+    var currentPlayedFrames: Int64 { player?.absoluteFramesPlayed ?? 0 }
+    var isVocalSeparationActivelyRendering: Bool { player?.isVocalSeparationActivelyRendering ?? false }
+
+    func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
+        attachedVocalRingBuffer = pointer
+        player?.attachVocalRingBuffer(pointer)
+    }
     var currentPlaybackTime: TimeInterval? {
         guard let player, !isSeeking, initialSeek == nil, loadContinuation == nil else { return nil }
         return finishedPosition ?? max(player.progress, 0)
@@ -70,7 +86,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         get { outputVolume }
         set {
             outputVolume = newValue
-            if isReady { player?.volume = newValue }
+            player?.volume = newValue
         }
     }
 
@@ -106,13 +122,15 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             configuration: AudioPlayerConfiguration(
                 bufferSizeInSeconds: max(bufferDuration, 8),
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
-            outputFormat: format, httpDataSink: httpDataSink)
+            outputFormat: format, httpDataSink: httpDataSink, cachedChunkReader: cachedChunkReader)
         self.player = player
         channelCount = format?.channelCount ?? 2
-        player.volume = 0
+        player.volume = outputVolume
+        player.setRenderGain(0, rampDuration: 0)
         player.delegate = self
+        player.attachVocalRingBuffer(attachedVocalRingBuffer)
         autoMixEqualizer.attach(to: player)
-        if let sampleSink {
+        if spectrumTapEnabled, let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
         }
         return await withCheckedContinuation { continuation in
@@ -142,6 +160,26 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
 
     func play(atRate rate: Float) { self.rate = rate }
 
+    /// Sample-accurate render-level fade-out (click-free compared to stepped mixer volume).
+    func fadeOut(duration: TimeInterval) {
+        player?.setRenderGain(0, rampDuration: duration)
+    }
+
+    /// Removes or re-installs the mainMixerNode audio tap so background playback
+    /// does not allocate and copy PCM buffers on every audio render slice.
+    func setSpectrumTapEnabled(_ enabled: Bool) {
+        guard spectrumTapEnabled != enabled else { return }
+        spectrumTapEnabled = enabled
+        guard let player else { return }
+        if enabled {
+            if let sampleSink, !player.frameFiltering.hasEntries {
+                player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
+            }
+        } else {
+            player.frameFiltering.remove(entry: "coda.spectrum")
+        }
+    }
+
     func setAutoMixEqualizer(lowGain: Float, midGain: Float, highGain: Float) {
         autoMixEqualizer.setGains(low: lowGain, mid: midGain, high: highGain)
     }
@@ -157,13 +195,35 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         }
     }
 
+    var hasQueuedGapless: Bool { queuedGapless != nil }
+    var hasActiveHTTPDataSink: Bool { httpDataSink != nil }
+
+    /// Enqueues the next track on the same `AudioPlayer` for sample-accurate 0ms gapless hand-over.
+    func queueGapless(_ url: URL, identifier: Int) -> Bool {
+        guard let player, !isSeeking, state == .playing else { return false }
+        cancelGaplessQueue()
+        let entryID = player.queue(url: url)
+        queuedGapless = (url: url, identifier: identifier, entryID: entryID)
+        return true
+    }
+
+    func cancelGaplessQueue() {
+        suppressGaplessLoading = false
+        guard queuedGapless != nil else { return }
+        queuedGapless = nil
+        player?.clearQueuedEntries()
+    }
+
     func seek(to seconds: TimeInterval) {
+        cancelGaplessQueue()
         guard let player else { initialSeek = max(seconds, 0); return }
+        seekLoadingTask?.cancel()
+        seekLoadingTask = nil
         isSeeking = true
         finishedPosition = nil
-        player.volume = 0
-        transition(to: .loading)
+        player.setRenderGain(0, rampDuration: 0.010)
         if player.state == .stopped, let source {
+            transition(to: .loading)
             initialSeek = max(seconds, 0)
             currentEntryID = nil
             player.play(url: source)
@@ -174,14 +234,22 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
 
     func clear() {
+        seekLoadingTask?.cancel()
+        seekLoadingTask = nil
         itemID = nil
         itemIdentifier = nil
         source = nil
         finishedPosition = nil
         currentEntryID = nil
-        player?.delegate = nil
-        player?.stop()
+        queuedGapless = nil
+        suppressGaplessLoading = false
+        let oldPlayer = player
         player = nil
+        oldPlayer?.delegate = nil
+        oldPlayer?.attachVocalRingBuffer(nil)
+        oldPlayer?.frameFiltering.remove(entry: "coda.spectrum")
+        oldPlayer?.fadeOutAndStop()
+        attachedVocalRingBuffer = nil
         initialSeek = nil
         isSeeking = false
         wantsPlayback = false
@@ -202,6 +270,17 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
 
     func audioPlayerDidStartPlaying(player: AudioPlayer, with entryId: AudioEntryId) {
         guard player === self.player else { return }
+        if let next = queuedGapless, next.entryID == entryId {
+            queuedGapless = nil
+            currentEntryID = entryId
+            itemIdentifier = next.identifier
+            source = next.url
+            finishedPosition = nil
+            wantsPlayback = true
+            if state != .playing { transition(to: .playing) }
+            onGaplessAdvanced?(next.identifier)
+            return
+        }
         currentEntryID = entryId
         guard let target = initialSeek else { return }
         initialSeek = nil
@@ -214,19 +293,40 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         switch newState {
         case .playing:
             guard initialSeek == nil, !player.isSeeking, player.state == .playing else { return }
+            seekLoadingTask?.cancel()
+            seekLoadingTask = nil
+            suppressGaplessLoading = false
             let completedSeek = isSeeking
             isSeeking = false
-            if !wantsPlayback { player.pause() }
             player.volume = outputVolume
+            if wantsPlayback {
+                player.setRenderGain(1, rampDuration: 0.025)
+            } else {
+                player.pause()
+            }
             transition(to: wantsPlayback ? .playing : .paused)
             startingID = nil
             loadContinuation?.resume(returning: true)
             loadContinuation = nil
             if completedSeek { onSeekCompleted?() }
         case .bufferring, .running:
-            transition(to: .loading)
+            if suppressGaplessLoading { break }
+            if isSeeking, initialSeek == nil {
+                seekLoadingTask?.cancel()
+                seekLoadingTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard let self, !Task.isCancelled, self.isSeeking, self.player === player else { return }
+                    self.transition(to: .loading)
+                }
+            } else {
+                transition(to: .loading)
+            }
         case .paused:
-            if !isSeeking { transition(to: .paused) }
+            if !isSeeking {
+                seekLoadingTask?.cancel()
+                seekLoadingTask = nil
+                transition(to: .paused)
+            }
         case .ready, .stopped, .error, .disposed:
             break
         }
@@ -238,6 +338,14 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         zzTrace("deck.didFinish reason=\(stopReason) progress=\(progress) duration=\(duration) same=\(player === self.player) entryMatch=\(currentEntryID == entryId)")
         #endif
         guard player === self.player, currentEntryID == entryId, stopReason == .eof else { return }
+        if queuedGapless != nil {
+            // The next track is already queued in the same AudioPlayer ring buffer
+            // and will fire `audioPlayerDidStartPlaying` immediately — stay playing.
+            suppressGaplessLoading = true
+            return
+        }
+        seekLoadingTask?.cancel()
+        seekLoadingTask = nil
         finishedPosition = progress
         isSeeking = false
         wantsPlayback = false
@@ -248,12 +356,16 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
     func audioPlayerUnexpectedError(player: AudioPlayer, error: AudioPlayerError) {
         guard player === self.player else { return }
+        seekLoadingTask?.cancel()
+        seekLoadingTask = nil
         failStart(error, stopsPlayer: false)
     }
 
     /// The item cannot play: a player error, or no audio before the start deadline.
     private func failStart(_ error: Error, stopsPlayer: Bool) {
         startingID = nil
+        queuedGapless = nil
+        suppressGaplessLoading = false
         if stopsPlayer {
             player?.delegate = nil
             player?.stop()
@@ -285,14 +397,21 @@ final class AutoMixEqualizerProcessor {
             band.frequency = Float(frequency)
             band.bandwidth = 1.4
             band.gain = 0
-            band.bypass = false
+            band.bypass = true
         }
+        equalizer.bypass = true
         self.equalizer = equalizer
         player.attach(nodes: [equalizer])
     }
 
     func setGains(low: Float, mid: Float, high: Float) {
         guard let equalizer else { return }
-        for (band, gain) in zip(equalizer.bands, [low, mid, high]) { band.gain = gain }
+        let gains = [low, mid, high]
+        let isFlat = gains.allSatisfy { abs($0) < 0.01 }
+        equalizer.bypass = isFlat
+        for (band, gain) in zip(equalizer.bands, gains) {
+            band.gain = gain
+            band.bypass = abs(gain) < 0.01
+        }
     }
 }

@@ -55,6 +55,9 @@ final class AudioPlayerRenderProcessor: NSObject {
         self.rendererContext = rendererContext
         self.outputAudioFormat = outputAudioFormat
         self.vocalRenderSlot = vocal_render_slot_create()
+        let preallocChannels = max(Int(outputAudioFormat.mChannelsPerFrame), 2)
+        self.seamLastSampleA = Array(repeating: 0, count: preallocChannels)
+        self.seamDeclickOffset = Array(repeating: 0, count: preallocChannels)
     }
 
     deinit {
@@ -231,7 +234,8 @@ final class AudioPlayerRenderProcessor: NSObject {
 
         var extraFramesPlayedNotAssigned = 0
         var framesPlayedForCurrent = Int(totalFramesCopied)
-        let seekBaseFrames = Int64((currentPlayingEntry.seekTime * outputAudioFormat.mSampleRate).rounded())
+        let safeSeekTime = (currentPlayingEntry.seekTime.isFinite && currentPlayingEntry.seekTime >= 0) ? currentPlayingEntry.seekTime : 0
+        let seekBaseFrames = Int64((safeSeekTime * outputAudioFormat.mSampleRate).rounded())
         let streamStartFrameForCurrent = seekBaseFrames + Int64(currentPlayingEntry.framesState.played)
 
         if currentPlayingEntry.framesState.lastFrameQueued >= 0 {
@@ -332,24 +336,23 @@ final class AudioPlayerRenderProcessor: NSObject {
               outputAudioFormat.mBitsPerChannel == 32,
               let rawData = buffer.mData else { return }
         let channels = max(Int(outputAudioFormat.mChannelsPerFrame), 1)
+        let activeChannels = min(channels, seamLastSampleA.count, seamDeclickOffset.count)
+        guard activeChannels > 0 else { return }
         let samples = rawData.assumingMemoryBound(to: Float.self)
         let rampFrames = max(32, Int((outputAudioFormat.mSampleRate * 0.0025).rounded()))
 
-        if seamLastSampleA.count != channels { seamLastSampleA = Array(repeating: 0, count: channels) }
-        if seamDeclickOffset.count != channels { seamDeclickOffset = Array(repeating: 0, count: channels) }
-
         if boundaryFrame > 0 && boundaryFrame <= totalFrames {
-            for ch in 0..<channels {
+            for ch in 0..<activeChannels {
                 seamLastSampleA[ch] = samples[(boundaryFrame - 1) * channels + ch]
             }
         } else {
-            for ch in 0..<channels { seamLastSampleA[ch] = 0 }
+            for ch in 0..<activeChannels { seamLastSampleA[ch] = 0 }
         }
 
         if boundaryFrame < totalFrames {
             // Next track's frame 0 is already inside this buffer at `boundaryFrame`.
             var maxDiff: Float = 0
-            for ch in 0..<channels {
+            for ch in 0..<activeChannels {
                 let diff = seamLastSampleA[ch] - samples[boundaryFrame * channels + ch]
                 seamDeclickOffset[ch] = diff
                 maxDiff = max(maxDiff, abs(diff))
@@ -374,14 +377,15 @@ final class AudioPlayerRenderProcessor: NSObject {
               outputAudioFormat.mBitsPerChannel == 32,
               let rawData = buffer.mData else { return }
         let channels = max(Int(outputAudioFormat.mChannelsPerFrame), 1)
+        let activeChannels = min(channels, seamLastSampleA.count, seamDeclickOffset.count)
+        guard activeChannels > 0 else { return }
         let samples = rawData.assumingMemoryBound(to: Float.self)
 
         if seamPendingCapture {
             seamPendingCapture = false
-            if seamDeclickOffset.count != channels { seamDeclickOffset = Array(repeating: 0, count: channels) }
             var maxDiff: Float = 0
-            for ch in 0..<channels {
-                let diff = (ch < seamLastSampleA.count ? seamLastSampleA[ch] : 0) - samples[ch]
+            for ch in 0..<activeChannels {
+                let diff = seamLastSampleA[ch] - samples[ch]
                 seamDeclickOffset[ch] = diff
                 maxDiff = max(maxDiff, abs(diff))
             }
@@ -398,6 +402,7 @@ final class AudioPlayerRenderProcessor: NSObject {
                                        startFrame: Int, endFrame: Int) {
         guard seamDeclickTotalFrames > 0, seamDeclickRemaining > 0 else { return }
         let count = min(seamDeclickRemaining, max(endFrame - startFrame, 0))
+        let activeChannels = min(channels, seamDeclickOffset.count)
         let total = Float(seamDeclickTotalFrames)
         for i in 0..<count {
             let progress = Float(seamDeclickTotalFrames - seamDeclickRemaining + 1) / total
@@ -405,17 +410,26 @@ final class AudioPlayerRenderProcessor: NSObject {
             // Smoothstep decay from 1.0 -> 0.0 over ~2.5ms
             let weight = t * t * (3.0 - 2.0 * t)
             let frameBase = (startFrame + i) * channels
-            for ch in 0..<channels {
+            for ch in 0..<activeChannels {
                 samples[frameBase + ch] += seamDeclickOffset[ch] * weight
             }
             seamDeclickRemaining -= 1
         }
     }
 
+    func clearFadeCompletion() {
+        gainLock.lock()
+        let old = fadeCompletion
+        fadeCompletion = nil
+        gainLock.unlock()
+        withExtendedLifetime(old) {}
+    }
+
     func setGain(_ gain: Float, rampDuration: TimeInterval = 0, completion: (() -> Void)? = nil) {
         let clamped = min(1.0, max(0.0, gain))
         var immediateCompletion: (() -> Void)?
         gainLock.lock()
+        let previousCompletion = fadeCompletion
         targetGain = clamped
         if rampDuration <= 0 || abs(clamped - currentGain) < 1e-5 {
             currentGain = clamped
@@ -429,6 +443,7 @@ final class AudioPlayerRenderProcessor: NSObject {
             fadeCompletion = completion
         }
         gainLock.unlock()
+        withExtendedLifetime(previousCompletion) {}
         immediateCompletion?()
     }
 
@@ -517,14 +532,10 @@ final class AudioPlayerRenderProcessor: NSObject {
                 return noErr
             case .insufficientDataFromInputNode:
                 return noErr
-            case .cannotDoInCurrentContext:
-                StreamingLogger.error("cannotDoInCurrentContext", category: .audioRendering)
-                return 0
-            case .error:
-                StreamingLogger.error("generic error", category: .audioRendering)
+            case .cannotDoInCurrentContext, .error:
+                // Avoid synchronous logging on the real-time audio render thread.
                 return 0
             @unknown default:
-                StreamingLogger.error("unknown error", category: .audioRendering)
                 return 0
             }
         }

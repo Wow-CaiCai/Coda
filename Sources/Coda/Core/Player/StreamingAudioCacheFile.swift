@@ -21,7 +21,7 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
     private var committedTotalLength: Int64?
     private let maximumBytes: Int64
     private let onProgress: (@Sendable (Double) -> Void)?
-    private let completion: @Sendable (Result<Completed, Error>) -> Void
+    private var completion: (@Sendable (Result<Completed, Error>) -> Void)?
     private var ranges = ByteRangePlanner()
     private var totalLength: Int64?
     private var validator: String?
@@ -149,6 +149,8 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         finished = true
         try? handle?.close()
         handle = nil
-        completion(result)
+        let completion = self.completion
+        self.completion = nil
+        completion?(result)
     }
 }

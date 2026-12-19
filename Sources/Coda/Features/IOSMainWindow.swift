@@ -267,7 +267,7 @@ private struct OverFullScreenCover<CoverContent: View>: UIViewControllerRepresen
         let binding = $isPresented
         coordinator.requestDismiss = { binding.wrappedValue = false }
         coordinator.makeContent = { AnyView(content()) }
-        if let hosting = coordinator.hosting { hosting.rootView = AnyView(content()) }
+        if isPresented, let hosting = coordinator.hosting { hosting.rootView = AnyView(content()) }
         coordinator.sync()
     }
 
@@ -1081,22 +1081,25 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var tabInterface: some View {
-        Group {
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) {
-                iOS26TabInterface
-            } else {
-                customTabInterface
-            }
-            #else
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            iOS26TabInterface
+        } else {
             customTabInterface
-            #endif
+                .modifier(MiniPlayerAccessoryModifier(
+                    transitionNamespace: nowPlayingTransition,
+                    isEnabled: !isPhoneLandscape,
+                    legacyColorScheme: activePageColorScheme
+                ))
         }
-        .modifier(MiniPlayerAccessoryModifier(
-            transitionNamespace: nowPlayingTransition,
-            isEnabled: !isPhoneLandscape,
-            legacyColorScheme: activePageColorScheme
-        ))
+        #else
+        customTabInterface
+            .modifier(MiniPlayerAccessoryModifier(
+                transitionNamespace: nowPlayingTransition,
+                isEnabled: !isPhoneLandscape,
+                legacyColorScheme: activePageColorScheme
+            ))
+        #endif
     }
 
     #if compiler(>=6.2)
@@ -1827,6 +1830,8 @@ private final class TabAccessoryGlassSync {
     private var registration: (any UITraitChangeRegistration)?
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
+    private var pendingSwitchTask: Task<Void, Never>?
+    private var pendingIsLight: Bool?
 
     func start(locating locate: @escaping () -> UITabBarController?) {
         self.locate = locate
@@ -1846,6 +1851,7 @@ private final class TabAccessoryGlassSync {
 
     deinit {
         timer?.invalidate()
+        pendingSwitchTask?.cancel()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -1855,11 +1861,11 @@ private final class TabAccessoryGlassSync {
         guard locate != nil else { return }
         refresh()
         guard timer == nil else { return }
-        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] timer in
             guard let self else { return timer.invalidate() }
             MainActor.assumeIsolated { self.refresh() }
         }
-        timer.tolerance = 0.1
+        timer.tolerance = 0.04
         // Common modes: the bar switches while the page is being scrolled.
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -1868,6 +1874,9 @@ private final class TabAccessoryGlassSync {
     func stop() {
         timer?.invalidate()
         timer = nil
+        pendingSwitchTask?.cancel()
+        pendingSwitchTask = nil
+        pendingIsLight = nil
     }
 
     private func refresh() {
@@ -1885,9 +1894,35 @@ private final class TabAccessoryGlassSync {
         guard let label, let white = Self.gray(of: label) else { return }
         let isLight = white > 0.5
         let ink = TabBarInk.shared
+        let style: UIUserInterfaceStyle = isLight ? .dark : .light
+        let needsChange = ink.isLight != isLight || (accessoryGlass?.overrideUserInterfaceStyle != style)
+        if !needsChange {
+            pendingSwitchTask?.cancel()
+            pendingSwitchTask = nil
+            pendingIsLight = nil
+            return
+        }
+        // Coalesce transient Liquid Glass trait bounces during navigation push / backdrop dissolve
+        // so the bottom accessory doesn't flash dark -> light -> dark.
+        if pendingIsLight == isLight, pendingSwitchTask != nil { return }
+        pendingSwitchTask?.cancel()
+        pendingIsLight = isLight
+        pendingSwitchTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.pendingSwitchTask = nil
+            self.pendingIsLight = nil
+            self.applyStyle(isLight: isLight)
+        }
+    }
+
+    private func applyStyle(isLight: Bool) {
+        guard let tabs = locate?(), !tabs.isTabBarHidden, tabs.tabBar.window != nil else { return }
+        self.tabs = tabs
+        let ink = TabBarInk.shared
         if ink.isLight != isLight {
             #if DEBUG
-            RunLog.info(.app, "[玻璃] 标签栏文字灰度 \(white)，样式 \(label.traitCollection.userInterfaceStyle.rawValue)，播放条文字改为\(isLight ? "白" : "黑")，播放条玻璃\(accessoryGlass.map { String(describing: type(of: $0)) } ?? "未找到")")
+            RunLog.info(.app, "[玻璃] 播放条文字改为\(isLight ? "白" : "黑")，播放条玻璃\(accessoryGlass.map { String(describing: type(of: $0)) } ?? "未找到")")
             #endif
             withAnimation(.easeInOut(duration: 0.25)) { ink.isLight = isLight }
         }

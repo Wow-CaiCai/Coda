@@ -76,6 +76,7 @@ actor DetailArtworkProvider {
     }()
 
     private var inflight: [URL: Task<DetailArtworkAssets?, Never>] = [:]
+    private var inflightBlur: [NSString: Task<CGImage?, Never>] = [:]
 
     nonisolated func cachedAssets(for url: URL) -> DetailArtworkAssets? {
         cache.object(forKey: url as NSURL)?.assets
@@ -103,6 +104,17 @@ actor DetailArtworkProvider {
     func blurredArtwork(for url: URL, pixelLimit: Int = 256, radius: Float = 16) async -> CGImage? {
         let key = Self.blurCacheKey(url: url, pixelLimit: pixelLimit, radius: radius)
         if let cached = blurCache.object(forKey: key) { return cached.image }
+        if let existing = inflightBlur[key] { return await existing.value }
+        let task = Task<CGImage?, Never> {
+            await computeBlurredArtwork(for: url, key: key, pixelLimit: pixelLimit, radius: radius)
+        }
+        inflightBlur[key] = task
+        let result = await task.value
+        inflightBlur[key] = nil
+        return result
+    }
+
+    private func computeBlurredArtwork(for url: URL, key: NSString, pixelLimit: Int, radius: Float) async -> CGImage? {
         do {
             guard var image = try await loadCIImage(for: url, pixelLimit: pixelLimit) else { return nil }
             try Task.checkCancellation()
@@ -274,20 +286,38 @@ struct DetailArtworkBackground: ViewModifier {
                 if let cached { loaded = cached }
                 else { loaded = await provider.assets(for: url) }
                 guard !Task.isCancelled, let loaded else { return }
-                // A cache hit on first presentation needs no delayed reveal.
+                let targetScheme: ColorScheme = loaded.isDark ? .dark : .light
+                if assets === loaded {
+                    if foregroundScheme != targetScheme {
+                        var transaction = Transaction(animation: nil)
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) { foregroundScheme = targetScheme }
+                    }
+                    return
+                }
+                // A cache hit on first presentation was already rendered synchronously
+                // via `palette` at the current `backgroundID`; mutating `backgroundID`
+                // here would tear down and re-insert the layer, flashing the light
+                // fallback base underneath Liquid Glass.
+                let alreadyShowingCached = assets == nil && cached != nil
                 let duration = assets == nil ? 0.4 : 0.55
-                let animation: Animation? = reduceMotion || (assets == nil && cached != nil)
+                let animation: Animation? = reduceMotion || alreadyShowingCached
                     // Gentle onset followed by a longer settling phase, without
                     // the pronounced middle acceleration of the standard easeInOut.
                     ? nil : .timingCurve(0.25, 0, 0.2, 1, duration: duration)
-                withAnimation(animation) {
-                    assets = loaded
-                    backgroundID += 1
-                }
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    foregroundScheme = loaded.isDark ? .dark : .light
+                if alreadyShowingCached {
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        assets = loaded
+                        foregroundScheme = targetScheme
+                    }
+                } else {
+                    withAnimation(animation) {
+                        assets = loaded
+                        backgroundID += 1
+                        foregroundScheme = targetScheme
+                    }
                 }
             }
     }

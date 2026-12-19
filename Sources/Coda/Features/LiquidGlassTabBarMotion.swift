@@ -1,6 +1,7 @@
 import MetalKit
 import QuartzCore
 import SwiftUI
+import os
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -796,11 +797,41 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         let scale: CGFloat
     }
 
+    private struct SharedMetal {
+        let device: MTLDevice
+        let pipeline: MTLRenderPipelineState?
+        let sampler: MTLSamplerState?
+    }
+
+    private static let sharedMetal: SharedMetal? = {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        let pipeline: MTLRenderPipelineState?
+        do {
+            let lib = try device.makeLibrary(source: liquidGlassTabBarShader, options: nil)
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = lib.makeFunction(name: "vmain")
+            desc.fragmentFunction = lib.makeFunction(name: "fmain")
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            pipeline = try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            pipeline = nil
+        }
+
+        let sd = MTLSamplerDescriptor()
+        sd.minFilter = .linear
+        sd.magFilter = .linear
+        sd.mipFilter = .linear
+        sd.sAddressMode = .clampToEdge
+        sd.tAddressMode = .clampToEdge
+        let sampler = device.makeSamplerState(descriptor: sd)
+        return SharedMetal(device: device, pipeline: pipeline, sampler: sampler)
+    }()
+
     let engine: LiquidGlassTabBarEngine
     let device: MTLDevice?
     private weak var view: MTKView?
     private static let maximumPendingFrames = 2
-    private var pendingFrames = 0
+    private let pendingFramesLock = OSAllocatedUnfairLock(initialState: 0)
     private var lastSubmitTime: CFTimeInterval = 0
     private var queue: MTLCommandQueue?
     private var pipeline: MTLRenderPipelineState?
@@ -823,9 +854,12 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
 
     init(engine: LiquidGlassTabBarEngine) {
         self.engine = engine
-        self.device = MTLCreateSystemDefaultDevice()
+        let metal = Self.sharedMetal
+        self.device = metal?.device
+        self.pipeline = metal?.pipeline
+        self.sampler = metal?.sampler
+        self.queue = metal?.device.makeCommandQueue()
         super.init()
-        setupMetal()
         engine.onWake = { [weak self] in
             self?.wake()
         }
@@ -834,6 +868,12 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
             self,
             selector: #selector(handleDidBecomeActive),
             name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.willResignActiveNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -885,6 +925,12 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     }
 
     private func wake() {
+        #if os(iOS)
+        guard UIApplication.shared.applicationState == .active else {
+            view?.isPaused = true
+            return
+        }
+        #endif
         guard let view else { return }
         if view.isPaused {
             let fps = max(60, view.preferredFramesPerSecond)
@@ -895,6 +941,7 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
 
     #if os(iOS)
     @objc private func handleDidBecomeActive() {
+        pendingFramesLock.withLock { $0 = 0 }
         engine.wake()
     }
 
@@ -902,29 +949,6 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         view?.isPaused = true
     }
     #endif
-
-    private func setupMetal() {
-        guard let dev = device else { return }
-        queue = dev.makeCommandQueue()
-        do {
-            let lib = try dev.makeLibrary(source: liquidGlassTabBarShader, options: nil)
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = lib.makeFunction(name: "vmain")
-            desc.fragmentFunction = lib.makeFunction(name: "fmain")
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pipeline = try dev.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            pipeline = nil
-        }
-
-        let sd = MTLSamplerDescriptor()
-        sd.minFilter = .linear
-        sd.magFilter = .linear
-        sd.mipFilter = .linear
-        sd.sAddressMode = .clampToEdge
-        sd.tAddressMode = .clampToEdge
-        sampler = dev.makeSamplerState(descriptor: sd)
-    }
 
     private func makeTexture(w: CGFloat, h: CGFloat, scale: CGFloat, draw: (CGContext) -> Void) -> MTLTexture? {
         guard let dev = device, w > 1, h > 1 else { return nil }
@@ -1060,22 +1084,30 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        #if os(iOS)
+        guard UIApplication.shared.applicationState == .active else {
+            view.isPaused = true
+            return
+        }
+        #endif
         let size = view.bounds.size
         guard size.width > 10, size.height > 10,
               barSize.width > 10, barSize.height > 10,
               let pipeline, let sampler, let queue else { return }
+        let now = CACurrentMediaTime()
         // `currentDrawable` blocks the main thread until the layer has a free
         // drawable, which stalls the page change running beside this animation.
-        // Skip the tick instead while earlier frames are still waiting to show.
-        // The timeout covers frames that are never reported as presented.
-        if pendingFrames >= Self.maximumPendingFrames,
-           CACurrentMediaTime() - lastSubmitTime < 0.25 { return }
+        // Skip the tick instead while earlier frames are still in flight.
+        // The timeout recovers pacing if completion is ever delayed.
+        if pendingFramesLock.withLock({ $0 }) >= Self.maximumPendingFrames {
+            if now - lastSubmitTime < 0.25 { return }
+            pendingFramesLock.withLock { $0 = 0 }
+        }
 
         let scale = max(1, view.drawableSize.width / size.width)
         rebuildTabTextureIfNeeded(scale: scale)
         guard let tabTex else { return }
 
-        let now = CACurrentMediaTime()
         engine.update(now)
         let dark = advanceDarkness(now)
 
@@ -1135,18 +1167,17 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         enc.setFragmentSamplerState(sampler, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
-        // The simulator SDK has no presented callback; leave pacing off there.
-        #if !targetEnvironment(simulator)
-        pendingFrames = min(pendingFrames, Self.maximumPendingFrames - 1) + 1
+        pendingFramesLock.withLock { count in
+            count = min(count, Self.maximumPendingFrames - 1) + 1
+        }
         lastSubmitTime = now
-        drawable.addPresentedHandler { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self, self.pendingFrames > 0 else { return }
-                self.pendingFrames -= 1
+        let pendingFramesLock = pendingFramesLock
+        cb.present(drawable)
+        cb.addCompletedHandler { _ in
+            pendingFramesLock.withLock { count in
+                if count > 0 { count -= 1 }
             }
         }
-        #endif
-        cb.present(drawable)
         cb.commit()
 
         engine.markDrawn()

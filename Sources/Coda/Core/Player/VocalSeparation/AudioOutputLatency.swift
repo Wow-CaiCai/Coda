@@ -16,29 +16,51 @@ enum AudioOutputLatency {
     private static let lock = NSLock()
     private static var cachedValue: TimeInterval = 0
     private static var hasInitialized = false
+    private static var isRefreshing = false
+    private static var needsAnotherRefresh = false
     private static let refreshQueue = DispatchQueue(label: "coda.audio.latency", qos: .utility)
 
     /// Lock-light O(1) read safe to call at 120 Hz on the main thread (zero IPC).
     static func currentSeconds() -> TimeInterval {
         lock.lock()
         let value = cachedValue
-        let initialized = hasInitialized
+        let shouldRefresh = !hasInitialized && !isRefreshing
         lock.unlock()
-        if !initialized {
-            refreshAsync()
+        if shouldRefresh {
+            refreshAsync(force: false)
         }
         return value
     }
 
     /// Refreshes the cached hardware output latency asynchronously off the main thread.
     /// Call on audio route changes, interruptions, engine config changes, and Sing activation.
-    static func refreshAsync() {
-        refreshQueue.async {
-            let measured = measureHardwareLatencySeconds()
-            lock.lock()
-            cachedValue = measured
-            hasInitialized = true
+    static func refreshAsync(force: Bool = true) {
+        lock.lock()
+        if isRefreshing {
+            if force {
+                needsAnotherRefresh = true
+            }
             lock.unlock()
+            return
+        }
+        isRefreshing = true
+        needsAnotherRefresh = false
+        lock.unlock()
+        refreshQueue.async {
+            while true {
+                let measured = measureHardwareLatencySeconds()
+                lock.lock()
+                cachedValue = measured
+                hasInitialized = true
+                if needsAnotherRefresh {
+                    needsAnotherRefresh = false
+                    lock.unlock()
+                    continue
+                }
+                isRefreshing = false
+                lock.unlock()
+                return
+            }
         }
     }
 

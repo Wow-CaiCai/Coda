@@ -48,7 +48,7 @@ struct DownloadedMusicView: View {
                 } else if isSelecting && phoneLayout.isEnabled {
                     EmptyView()
                 } else {
-                    MusicLibraryHeader(title: collection?.name ?? String(localized: "已下载"),
+                    MusicLibraryHeader(title: collection?.name ?? String(localized: "已下载 · 本地"),
                                        icon: "arrow.down.circle.fill", tracks: tracks,
                                        filter: $filter, sort: $sort, selectDownloads: {
                                            selectedIDs = []
@@ -105,13 +105,13 @@ struct DownloadedMusicView: View {
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled && !isSelecting ? .top : [])
         #endif
         .loadingCrossfade(!downloads.isReady && downloads.errorMessage == nil)
-        .phoneCoverFlow(title: collection?.name ?? String(localized: "已下载"), tracks: displayed, isLoading: !downloads.isReady && downloads.errorMessage == nil,
+        .phoneCoverFlow(title: collection?.name ?? String(localized: "已下载 · 本地"), tracks: displayed, isLoading: !downloads.isReady && downloads.errorMessage == nil,
                         cover: nil, source: .none, context: nil)
         // NavigationStack keeps its previous page behind this destination.
         // Give the music page a surface so transparent scroll content cannot
         // show the previous list through a saved-collection page.
         .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
-        .musicLibraryNavigationTitle(collection?.name ?? String(localized: "已下载"), enabled: trackLayout.usesPanel)
+        .musicLibraryNavigationTitle(collection?.name ?? String(localized: "已下载 · 本地"), enabled: trackLayout.usesPanel)
         #if os(iOS)
         .navigationBarTitleDisplayMode(trackLayout.usesPanel || collectionID != nil ? .inline : .large)
         .scrollDismissesKeyboard(.interactively)

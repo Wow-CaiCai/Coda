@@ -502,6 +502,11 @@ private final class DownloadSessionBridge: NSObject, URLSessionDownloadDelegate,
     func download(from url: URL) async throws -> URL {
         try await withCheckedThrowingContinuation { cont in
             lock.lock()
+            if isCancelled {
+                lock.unlock()
+                cont.resume(throwing: CancellationError())
+                return
+            }
             continuation = cont
             let config = URLSessionConfiguration.ephemeral
             config.waitsForConnectivity = true

@@ -100,9 +100,11 @@ struct ScenePreservingScrollView<Content: View>: View {
                 .padding(.vertical, verticalClearance)
                 .padding(.leading, leadingChromeOverflow)
         }
-        .padding(.vertical, -verticalClearance)
         #if os(iOS)
+        .modifier(FingerTouchClearancePadding(clearance: verticalClearance))
         .modifier(TopScrollEdgeGlass(enabled: isPrimaryContent && axes.contains(.vertical), scrollPosition: position))
+        #else
+        .padding(.vertical, -verticalClearance)
         #endif
         .padding(.leading, -leadingChromeOverflow)
         // Measured outside the negative padding: only attach when chrome overflow is active.

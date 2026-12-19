@@ -1,6 +1,7 @@
 import Accelerate
 import CryptoKit
 import Foundation
+import os
 
 /// Stores precomputed stereo 16-bit PCM instrumental audio (`Inst`) for the active track
 /// in a temporary cache file so the Neural Engine can sleep once the whole song is
@@ -29,23 +30,23 @@ final class VocalStemCache {
     let sampleRate: Double
     let totalFrames: Int64
 
+    private struct StatusSnapshot {
+        var writtenFrames: Int64 = 0
+        var isCompleted: Bool = false
+    }
+
     private let lock = NSLock()
+    private let statusLock = OSAllocatedUnfairLock<StatusSnapshot>(initialState: StatusSnapshot())
     private var fileHandle: FileHandle?
-    private var _writtenFrames: Int64 = 0
-    private var _isCompleted = false
     /// Merged non-overlapping `[start ..< end)` frame intervals known to be written in this session.
     private var writtenRanges: [Range<Int64>] = []
 
     var writtenFrames: Int64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return _writtenFrames
+        statusLock.withLock { $0.writtenFrames }
     }
 
     var isCompleted: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _isCompleted
+        statusLock.withLock { $0.isCompleted }
     }
 
     /// Deterministic cache key combining source file path, modification date, size, and model version.
@@ -56,6 +57,28 @@ final class VocalStemCache {
         let raw = "\(sourceURL.standardizedFileURL.path)|\(size)|\(Int64(mtime))|\(modelVersion)|\(Int(sampleRate))"
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Fast header-only check for whether a completed stem cache already exists on disk,
+    /// allowing `SingModeController` to skip loading the CoreML model entirely on cache hits.
+    static func hasCompletedCache(
+        for sourceURL: URL,
+        modelVersion: String,
+        sampleRate: Double,
+        directory: URL = CodaPaths.vocalStemCache
+    ) -> Bool {
+        let key = cacheKey(for: sourceURL, modelVersion: modelVersion, sampleRate: sampleRate)
+        let url = directory.appendingPathComponent("\(key).inst.i16")
+        guard FileManager.default.fileExists(atPath: url.path),
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+        guard let hdr = readHeader(from: handle) else { return false }
+        return hdr.magic == magic
+            && abs(hdr.sampleRate - sampleRate) < 1.0
+            && hdr.completed == 1
+            && hdr.writtenFrames > 0
     }
 
     /// Removes orphaned/oversized stem files at launch or on track change.
@@ -146,8 +169,10 @@ final class VocalStemCache {
            hdr.totalFrames == totalFrames,
            hdr.completed == 1 {
             self.fileHandle = existing
-            self._writtenFrames = hdr.writtenFrames
-            self._isCompleted = true
+            self.statusLock.withLock {
+                $0.writtenFrames = hdr.writtenFrames
+                $0.isCompleted = true
+            }
             if hdr.writtenFrames > 0 {
                 self.writtenRanges = [0..<hdr.writtenFrames]
             }
@@ -190,20 +215,21 @@ final class VocalStemCache {
     func containsRange(_ start: Int64, count: Int) -> Bool {
         guard count > 0, start >= 0 else { return false }
         let end = start + Int64(count)
+        let snapshot = statusLock.withLock { $0 }
+        if snapshot.isCompleted {
+            return start < snapshot.writtenFrames
+        }
         lock.lock()
         defer { lock.unlock() }
-        if _isCompleted {
-            return start < _writtenFrames
-        }
         return writtenRanges.contains { $0.lowerBound <= start && $0.upperBound >= end }
     }
 
     /// Returns the first uncomputed gap `[start ..< end)` inside `[0 ..< limit]`, or `nil` if fully covered.
     func firstMissingRange(upTo limit: Int64) -> Range<Int64>? {
         guard limit > 0 else { return nil }
+        if statusLock.withLock({ $0.isCompleted }) { return nil }
         lock.lock()
         defer { lock.unlock() }
-        if _isCompleted { return nil }
         var cursor: Int64 = 0
         for r in writtenRanges {
             if r.lowerBound > cursor {
@@ -261,12 +287,15 @@ final class VocalStemCache {
                 try handle.write(contentsOf: noCopy)
             }
             let newEnd = frameOffset + Int64(count)
-            if newEnd > _writtenFrames {
-                _writtenFrames = newEnd
+            let alreadyCompleted = statusLock.withLock { state -> Bool in
+                if newEnd > state.writtenFrames {
+                    state.writtenFrames = newEnd
+                }
+                return state.isCompleted
             }
             recordRangeLocked(frameOffset..<newEnd)
             // Auto-complete once the full track is covered contiguously from frame 0
-            if !_isCompleted,
+            if !alreadyCompleted,
                totalFrames > 0,
                let first = writtenRanges.first,
                first.lowerBound == 0,
@@ -293,9 +322,10 @@ final class VocalStemCache {
         defer { lock.unlock() }
         guard let handle = fileHandle else { return nil }
 
+        let snapshot = statusLock.withLock { $0 }
         let available: Int
-        if _isCompleted {
-            available = Int(min(Int64(frameCount), max(0, _writtenFrames - frameOffset)))
+        if snapshot.isCompleted {
+            available = Int(min(Int64(frameCount), max(0, snapshot.writtenFrames - frameOffset)))
         } else if let covering = writtenRanges.first(where: { $0.lowerBound <= frameOffset && $0.upperBound > frameOffset }) {
             available = Int(min(Int64(frameCount), covering.upperBound - frameOffset))
         } else {
@@ -357,20 +387,24 @@ final class VocalStemCache {
 
     private func markCompletedLocked(totalWrittenFrames: Int64) {
         guard let handle = fileHandle else { return }
-        _writtenFrames = max(_writtenFrames, totalWrittenFrames)
-        _isCompleted = true
-        if _writtenFrames > 0 {
-            writtenRanges = [0..<_writtenFrames]
+        let currentWritten = statusLock.withLock { $0.writtenFrames }
+        let finalWritten = max(currentWritten, totalWrittenFrames)
+        if finalWritten > 0 {
+            writtenRanges = [0..<finalWritten]
         }
         let hdr = Header(
             magic: Self.magic,
             sampleRate: sampleRate,
             totalFrames: totalFrames,
-            writtenFrames: _writtenFrames,
+            writtenFrames: finalWritten,
             completed: 1,
             reserved: 0
         )
         Self.writeHeader(hdr, to: handle)
+        statusLock.withLock { state in
+            state.writtenFrames = max(state.writtenFrames, finalWritten)
+            state.isCompleted = true
+        }
     }
 
     private static func readHeader(from handle: FileHandle) -> Header? {

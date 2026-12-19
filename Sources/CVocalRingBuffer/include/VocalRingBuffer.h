@@ -26,6 +26,10 @@ VocalRenderSlot * _Nullable vocal_render_slot_create(void);
 void vocal_render_slot_destroy(VocalRenderSlot * _Nullable slot);
 void vocal_render_slot_set_buffer(VocalRenderSlot * _Nonnull slot, VocalRingBuffer * _Nullable rb);
 bool vocal_render_slot_is_actively_rendering(const VocalRenderSlot * _Nonnull slot);
+/// Blocks the calling background reclamation thread until all in-flight audio render
+/// callbacks that could still observe a previously detached `VocalRingBuffer` have exited.
+/// Must NEVER be called from the real-time audio thread or the main thread.
+void vocal_render_wait_quiescent(void);
 bool vocal_render_slot_process_interleaved(
     VocalRenderSlot * _Nonnull slot,
     float * _Nonnull interleavedBypassPCM,

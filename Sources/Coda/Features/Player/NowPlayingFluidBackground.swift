@@ -549,25 +549,100 @@ final class ArtworkFlowFrameProducer: @unchecked Sendable {
         let previous: MTLTexture?
         let uniforms: ArtworkFlowRenderer.Uniforms
 
-        func draw() {
-            guard let drawable = surface.nextDrawable() else { return }
-            renderer.render(target: drawable.texture, current: current, previous: previous,
-                            uniforms: uniforms, drawable: drawable)
+        func draw() -> MTLCommandBuffer? {
+            guard let drawable = surface.nextDrawable() else { return nil }
+            return renderer.render(target: drawable.texture, current: current, previous: previous,
+                                   uniforms: uniforms, drawable: drawable)
         }
+    }
+
+    #if os(iOS)
+    private struct UncheckedCommandBuffer: @unchecked Sendable {
+        let buffer: MTLCommandBuffer
+    }
+    #endif
+
+    private struct State: Sendable {
+        var suspended = false
+        #if os(iOS)
+        var lastCommand: UncheckedCommandBuffer?
+        #endif
     }
 
     private let queue = DispatchQueue(label: "wow.caicai.coda.artwork-flow", qos: .userInitiated,
                                       autoreleaseFrequency: .workItem)
     private let available = DispatchSemaphore(value: 1)
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     @discardableResult
     func submit(_ frame: @escaping @Sendable () -> Void) -> Bool {
+        submit { () -> MTLCommandBuffer? in
+            frame()
+            return nil
+        }
+    }
+
+    @discardableResult
+    func submit(_ frame: @escaping @Sendable () -> MTLCommandBuffer?) -> Bool {
+        guard !state.withLock({ $0.suspended }) else { return false }
         guard available.wait(timeout: .now()) == .success else { return false }
         queue.async { [self] in
-            defer { available.signal() }
-            frame()
+            #if DEBUG
+            pthread_setname_np("coda.fluid.metal")
+            #endif
+            defer {
+                #if DEBUG
+                pthread_setname_np("")
+                #endif
+                available.signal()
+            }
+            guard !state.withLock({ $0.suspended }) else { return }
+            #if os(iOS)
+            if let command = frame() {
+                let box = UncheckedCommandBuffer(buffer: command)
+                state.withLock { $0.lastCommand = box }
+            }
+            #else
+            _ = frame()
+            #endif
         }
         return true
+    }
+
+    func suspend(waitForInFlight: Bool) {
+        state.withLock { $0.suspended = true }
+        guard waitForInFlight else { return }
+        // Bound the wait on the main thread so a slow compositor `nextDrawable()`
+        // during screen mirroring never triggers a main-thread hang.
+        let drained = DispatchSemaphore(value: 0)
+        queue.async { drained.signal() }
+        let drainedOK = drained.wait(timeout: .now() + .milliseconds(120)) == .success
+        #if os(iOS)
+        let commandBox = state.withLock { state -> UncheckedCommandBuffer? in
+            let cmd = state.lastCommand
+            state.lastCommand = nil
+            return cmd
+        }
+        // Wait for the last submitted GPU command to finish before entering
+        // background so iOS does not abort background Metal work, while keeping
+        // the main-thread wait bounded against AirPlay/mirroring stalls.
+        if drainedOK, let commandBox,
+           commandBox.buffer.status != .completed,
+           commandBox.buffer.status != .error {
+            let gpuDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                commandBox.buffer.waitUntilCompleted()
+                gpuDone.signal()
+            }
+            _ = gpuDone.wait(timeout: .now() + .milliseconds(150))
+        }
+        #else
+        _ = drainedOK
+        #endif
+    }
+
+    func resume() {
+        state.withLock { $0.suspended = false }
     }
 }
 
@@ -617,9 +692,9 @@ final class FluidBackgroundNativeView: PlatformView {
         backgroundColor = .black
         isUserInteractionEnabled = false
         layer.addSublayer(fallback)
-        NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
+        NotificationCenter.default.addObserver(self, selector: #selector(handleWillResignActive),
             name: UIApplication.willResignActiveNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
+        NotificationCenter.default.addObserver(self, selector: #selector(handleDidEnterBackground),
             name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(resumeRendering),
             name: UIApplication.didBecomeActiveNotification, object: nil)
@@ -663,14 +738,24 @@ final class FluidBackgroundNativeView: PlatformView {
     }
 
     #if os(iOS)
-    @objc private func suspendRendering() {
+    @objc private func handleWillResignActive() {
+        suspendRendering(waitForInFlight: false)
+    }
+
+    @objc private func handleDidEnterBackground() {
+        suspendRendering(waitForInFlight: true)
+    }
+
+    private func suspendRendering(waitForInFlight: Bool = false) {
         link?.invalidate()
         link = nil
         lastTime = nil
         AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
+        producer.suspend(waitForInFlight: waitForInFlight)
     }
 
     @objc private func resumeRendering() {
+        producer.resume()
         lastTime = nil
         updateLink()
         drawFrame()
@@ -813,7 +898,7 @@ final class FluidBackgroundNativeView: PlatformView {
 
     private func drawFrame() {
         #if os(iOS)
-        guard UIApplication.shared.applicationState != .background else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
         #endif
         guard window != nil, let renderer, let surface, let current,
               bounds.width > 0, bounds.height > 0 else { return }
@@ -834,7 +919,7 @@ final class FluidBackgroundNativeView: PlatformView {
         }
         let frame = ArtworkFlowFrameProducer.Frame(surface: surface, renderer: renderer,
             current: current, previous: previous, uniforms: uniforms)
-        needsFrame = !producer.submit { frame.draw() }
+        needsFrame = !producer.submit { () -> MTLCommandBuffer? in frame.draw() }
         // A paused/reduced-motion cover change still retries if the worker was
         // occupied. No old frame is queued, and a static update cannot be lost.
         if needsFrame { updateLink() }

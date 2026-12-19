@@ -1,6 +1,7 @@
 #if os(iOS)
 import AVFoundation
 import Foundation
+import ImageIO
 import os.log
 import SwiftUI
 import UIKit
@@ -22,7 +23,7 @@ final class LocalImportedMusic: ObservableObject {
         var id: Int { track.id }
     }
 
-    private struct CachedIndexEntry: Codable {
+    private struct CachedIndexEntry: Codable, Sendable {
         let relativePath: String
         let byteCount: Int64
         let modifiedAt: TimeInterval
@@ -40,6 +41,7 @@ final class LocalImportedMusic: ObservableObject {
     ]
     private nonisolated static let imageExtensions: [String] = ["jpg", "jpeg", "png", "webp"]
     private nonisolated static let folderCoverNames: [String] = ["cover", "folder", "front", "album"]
+    private nonisolated static let maxArtworkBytes = 12 * 1024 * 1024
 
     private(set) var entries: [Entry] = []
     @Published private(set) var busyTrackIDs: Set<Int> = []
@@ -49,6 +51,7 @@ final class LocalImportedMusic: ObservableObject {
     private var cacheLoaded = false
     private var scanToken = UUID()
     private var autoMatchTask: Task<Void, Never>?
+    private var diskTask: Task<Void, Never>?
 
     private nonisolated static var indexFile: URL {
         CodaPaths.applicationSupport.appendingPathComponent("local-imported-index.json")
@@ -78,17 +81,16 @@ final class LocalImportedMusic: ObservableObject {
     func restoreCachedIfPresent() {
         guard !CodaPaths.isOfflineUITest, !cacheLoaded else { return }
         cacheLoaded = true
-        guard FileManager.default.fileExists(atPath: Self.indexFile.path) else { return }
         let cached = Self.loadCache()
-        cacheByPath = cached
         guard !cached.isEmpty else { return }
+        cacheByPath = cached
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var restored: [Entry] = []
         restored.reserveCapacity(cached.count)
         for item in cached.values {
             let fileURL = documents.appendingPathComponent(item.relativePath)
             let modifiedAt = Date(timeIntervalSince1970: item.modifiedAt)
-            restored.append(Self.makeEntry(from: item, fileURL: fileURL, modifiedAt: modifiedAt))
+            restored.append(Self.makeEntry(from: item, fileURL: fileURL, modifiedAt: modifiedAt, probeSidecarCover: false))
         }
         Self.sortEntries(&restored)
         entries = restored
@@ -104,12 +106,24 @@ final class LocalImportedMusic: ObservableObject {
     @discardableResult
     func scan(excluding managedPaths: Set<String>) async -> ScanSummary {
         guard !CodaPaths.isOfflineUITest else { return ScanSummary(added: 0, total: 0) }
-        if !cacheLoaded {
-            cacheByPath = Self.loadCache()
-            cacheLoaded = true
-        }
         let token = UUID()
         scanToken = token
+        await diskTask?.value
+        guard scanToken == token, !Task.isCancelled else {
+            return ScanSummary(added: 0, total: entries.count)
+        }
+        if !cacheLoaded {
+            let loaded = await Task.detached(priority: .utility) {
+                Self.loadCache()
+            }.value
+            guard scanToken == token, !Task.isCancelled else {
+                return ScanSummary(added: 0, total: entries.count)
+            }
+            if !cacheLoaded {
+                cacheByPath = loaded
+                cacheLoaded = true
+            }
+        }
         let existingCache = cacheByPath
         let previousPaths = Set(existingCache.keys)
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -125,7 +139,7 @@ final class LocalImportedMusic: ObservableObject {
         entriesByID = Dictionary(result.entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if result.cacheChanged {
             cacheByPath = result.cache
-            Self.saveCache(result.cache)
+            saveCacheAsync(result.cache)
         }
         let added = Set(result.entries.map(\.relativePath)).subtracting(previousPaths).count
         return ScanSummary(added: added, total: entries.count)
@@ -135,17 +149,26 @@ final class LocalImportedMusic: ObservableObject {
     func remove(trackIDs: Set<Int>) {
         let targets = trackIDs.compactMap { entriesByID[$0] }
         guard !targets.isEmpty else { return }
-        let fm = FileManager.default
+        let fileURLsToDelete = targets.map(\.fileURL)
+        let coverFilesToDelete = targets.compactMap { entry -> String? in
+            cacheByPath[entry.relativePath]?.coverFileName
+        }
         for entry in targets {
-            try? fm.removeItem(at: entry.fileURL)
-            if let coverName = cacheByPath[entry.relativePath]?.coverFileName {
-                try? fm.removeItem(at: Self.coversDirectory.appendingPathComponent(coverName))
-            }
             cacheByPath.removeValue(forKey: entry.relativePath)
             entriesByID.removeValue(forKey: entry.id)
         }
         entries.removeAll { trackIDs.contains($0.id) }
-        Self.saveCache(cacheByPath)
+        let cacheSnapshot = cacheByPath
+        enqueueDiskWork {
+            let fm = FileManager.default
+            for url in fileURLsToDelete {
+                try? fm.removeItem(at: url)
+            }
+            for coverName in coverFilesToDelete {
+                try? fm.removeItem(at: Self.coversDirectory.appendingPathComponent(coverName))
+            }
+            Self.saveCache(cacheSnapshot)
+        }
     }
 
     // MARK: - Metadata Match, Strip & Rename
@@ -199,33 +222,61 @@ final class LocalImportedMusic: ObservableObject {
         failedMatchTrackIDs.remove(trackID)
         ToastCenter.shared.show(String(localized: "正在后台匹配媒体信息…"))
         Task {
-            _ = await performMatchMetadata(for: trackID, notifySuccess: true, notifyFailure: true)
+            _ = await performMatchMetadata(for: trackID, notifySuccess: true, notifyFailure: true, preferFilename: true)
         }
     }
 
-    private func performMatchMetadata(for trackID: Int, notifySuccess: Bool, notifyFailure: Bool) async -> Bool {
+    private func performMatchMetadata(
+        for trackID: Int,
+        notifySuccess: Bool,
+        notifyFailure: Bool,
+        preferFilename: Bool = false
+    ) async -> Bool {
         guard !busyTrackIDs.contains(trackID), let entry = entriesByID[trackID] else { return false }
         busyTrackIDs.insert(trackID)
         defer { busyTrackIDs.remove(trackID) }
 
         let parsed = Self.parseFilename(entry.fileURL.deletingPathExtension().lastPathComponent)
-        let rawTitle = entry.track.name.isEmpty ? parsed.title : entry.track.name
-        let rawArtist = entry.track.artistNames.isEmpty ? parsed.artist : entry.track.artistNames
-        let query = rawArtist.isEmpty ? rawTitle : "\(rawTitle) \(rawArtist)"
+        let tagAttempt = (title: entry.track.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                          artist: entry.track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines))
+        let fileAttempt = (title: parsed.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                           artist: parsed.artist.trimmingCharacters(in: .whitespacesAndNewlines))
+        let swappedAttempt = (title: fileAttempt.artist, artist: fileAttempt.title)
 
-        var candidates: [Track] = (try? await MusicLibrary.search(query, type: .songs, limit: 10).songs) ?? []
-        if candidates.isEmpty, !rawArtist.isEmpty, !rawTitle.isEmpty {
-            candidates = (try? await MusicLibrary.search(rawTitle, type: .songs, limit: 10).songs) ?? []
+        let orderedAttempts: [(title: String, artist: String)] = preferFilename
+            ? [fileAttempt, swappedAttempt, tagAttempt]
+            : [tagAttempt, fileAttempt, swappedAttempt]
+
+        var attempts: [(title: String, artist: String)] = []
+        var seen = Set<String>()
+        for candidate in orderedAttempts where !candidate.title.isEmpty {
+            let key = "\(candidate.title.lowercased())|\(candidate.artist.lowercased())"
+            if seen.insert(key).inserted {
+                attempts.append(candidate)
+            }
+        }
+
+        let currentProvider = MusicProviderContext.shared.current
+        let fallbackProviders = AggregateMode.shared.searchProviders.filter { $0 != currentProvider }
+
+        var matched: Track?
+        for attempt in attempts {
+            guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return false }
+            if let hit = await Self.searchBestMatch(
+                title: attempt.title,
+                artist: attempt.artist,
+                durationMS: entry.track.durationMS,
+                currentProvider: currentProvider,
+                fallbackProviders: fallbackProviders
+            ) {
+                matched = hit
+                break
+            }
         }
 
         guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return false }
 
-        guard let matched = Self.bestMatch(
-            title: rawTitle,
-            artist: rawArtist,
-            durationMS: entry.track.durationMS,
-            candidates: candidates
-        ) else {
+        guard let matched else {
             if notifyFailure {
                 ToastCenter.shared.show(String(localized: "未匹配到歌曲信息，可重命名文件后重试匹配"))
             }
@@ -234,19 +285,57 @@ final class LocalImportedMusic: ObservableObject {
 
         var artworkData: Data?
         if let coverURL = matched.album.picUrl?.resizedImageURL(800) {
-            artworkData = try? await URLSession.shared.data(from: coverURL).0
+            var request = URLRequest(url: coverURL)
+            request.timeoutInterval = 10
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               response.expectedContentLength <= Int64(Self.maxArtworkBytes),
+               !data.isEmpty,
+               data.count <= Self.maxArtworkBytes,
+               CGImageSourceCreateWithData(data as CFData, nil) != nil {
+                artworkData = data
+            }
         }
 
         guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return false }
 
         let tagMeta = AudioTagMetadata(track: matched, artworkData: artworkData)
-        _ = await AudioFileTagger.embedIfSupported(at: entry.fileURL, metadata: tagMeta)
+        let supportsEmbed = AudioFileTagger.supportsEmbeddedMetadata(for: entry.fileURL)
+        let taggedByteCount: Int64?
+        if supportsEmbed {
+            guard let rewrittenBytes = await AudioFileTagger.embedIfSupported(at: entry.fileURL, metadata: tagMeta) else {
+                if notifyFailure {
+                    ToastCenter.shared.show(String(localized: "写入歌曲信息失败"))
+                }
+                return false
+            }
+            taggedByteCount = rewrittenBytes
+        } else {
+            taggedByteCount = nil
+        }
 
         guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return false }
 
         let oldCover = cacheByPath[entry.relativePath]?.coverFileName
-        let coverFileName = Self.saveCover(artworkData, for: entry.id, replacing: oldCover)
-        let (newSize, newModDate) = Self.fileStats(at: entry.fileURL, fallbackSize: entry.byteCount, fallbackDate: entry.modifiedAt)
+        let fileURL = entry.fileURL
+        let fallbackSize = taggedByteCount ?? entry.byteCount
+        let fallbackDate = entry.modifiedAt
+        let entryID = entry.id
+        let (coverFileName, stats) = await Task.detached(priority: .utility) {
+            let savedCover = Self.saveCover(artworkData, for: entryID, replacing: oldCover)
+            let updatedStats = Self.fileStats(at: fileURL, fallbackSize: fallbackSize, fallbackDate: fallbackDate)
+            return (savedCover, updatedStats)
+        }.value
+        guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else {
+            if let coverFileName, coverFileName != oldCover {
+                enqueueDiskWork {
+                    try? FileManager.default.removeItem(at: Self.coversDirectory.appendingPathComponent(coverFileName))
+                }
+            }
+            return false
+        }
+        let (newSize, newModDate) = stats
         let updatedCached = CachedIndexEntry(
             relativePath: entry.relativePath,
             byteCount: newSize,
@@ -258,8 +347,22 @@ final class LocalImportedMusic: ObservableObject {
             durationMS: entry.track.durationMS > 0 ? entry.track.durationMS : matched.durationMS,
             coverFileName: coverFileName ?? oldCover
         )
+        let applied = await applyUpdatedEntry(
+            updatedCached,
+            fileURL: entry.fileURL,
+            modifiedAt: newModDate,
+            expectedTrackID: trackID,
+            expectedFileURL: entry.fileURL
+        )
+        guard applied else {
+            if let coverFileName, coverFileName != oldCover {
+                enqueueDiskWork {
+                    try? FileManager.default.removeItem(at: Self.coversDirectory.appendingPathComponent(coverFileName))
+                }
+            }
+            return false
+        }
         failedMatchTrackIDs.remove(trackID)
-        applyUpdatedEntry(updatedCached, fileURL: entry.fileURL, modifiedAt: newModDate)
         if notifySuccess {
             let summary = matched.artistNames.isEmpty ? matched.name : "\(matched.name) - \(matched.artistNames)"
             ToastCenter.shared.show(String(localized: "已匹配：\(summary)"))
@@ -274,13 +377,30 @@ final class LocalImportedMusic: ObservableObject {
 
         Task {
             defer { busyTrackIDs.remove(trackID) }
-            _ = await AudioFileTagger.stripMetadataIfSupported(at: entry.fileURL)
-            guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return }
-            if let oldCover = cacheByPath[entry.relativePath]?.coverFileName {
-                try? FileManager.default.removeItem(at: Self.coversDirectory.appendingPathComponent(oldCover))
+            let supportsEmbed = AudioFileTagger.supportsEmbeddedMetadata(for: entry.fileURL)
+            let strippedByteCount: Int64?
+            if supportsEmbed {
+                guard let rewrittenBytes = await AudioFileTagger.stripMetadataIfSupported(at: entry.fileURL) else {
+                    ToastCenter.shared.show(String(localized: "移除媒体信息失败"))
+                    return
+                }
+                strippedByteCount = rewrittenBytes
+            } else {
+                strippedByteCount = nil
             }
+            guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return }
+            let oldCover = cacheByPath[entry.relativePath]?.coverFileName
+            let fileURL = entry.fileURL
+            let fallbackSize = strippedByteCount ?? entry.byteCount
+            let fallbackDate = entry.modifiedAt
+            let (newSize, newModDate) = await Task.detached(priority: .utility) {
+                if let oldCover {
+                    try? FileManager.default.removeItem(at: Self.coversDirectory.appendingPathComponent(oldCover))
+                }
+                return Self.fileStats(at: fileURL, fallbackSize: fallbackSize, fallbackDate: fallbackDate)
+            }.value
+            guard !Task.isCancelled, entriesByID[trackID]?.fileURL == entry.fileURL else { return }
             let parsed = Self.parseFilename(entry.fileURL.deletingPathExtension().lastPathComponent)
-            let (newSize, newModDate) = Self.fileStats(at: entry.fileURL, fallbackSize: entry.byteCount, fallbackDate: entry.modifiedAt)
             let updatedCached = CachedIndexEntry(
                 relativePath: entry.relativePath,
                 byteCount: newSize,
@@ -292,99 +412,170 @@ final class LocalImportedMusic: ObservableObject {
                 durationMS: entry.track.durationMS,
                 coverFileName: nil
             )
-            applyUpdatedEntry(updatedCached, fileURL: entry.fileURL, modifiedAt: newModDate)
+            let applied = await applyUpdatedEntry(
+                updatedCached,
+                fileURL: entry.fileURL,
+                modifiedAt: newModDate,
+                expectedTrackID: trackID,
+                expectedFileURL: entry.fileURL
+            )
+            guard applied else { return }
             ToastCenter.shared.show(String(localized: "已移除媒体信息"))
         }
     }
 
     /// Renames the local audio file (and matching sidecar `.lrc` / cover if present).
-    @discardableResult
-    func rename(trackID: Int, to rawName: String) -> Bool {
-        guard !busyTrackIDs.contains(trackID), let entry = entriesByID[trackID] else { return false }
+    func rename(trackID: Int, to rawName: String) {
+        guard !busyTrackIDs.contains(trackID), let entry = entriesByID[trackID] else { return }
         let ext = entry.fileURL.pathExtension
-        var cleaned = rawName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        if !ext.isEmpty, cleaned.lowercased().hasSuffix(".\(ext.lowercased())") {
-            cleaned = String(cleaned.dropLast(ext.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        var rawTrimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ext.isEmpty, rawTrimmed.lowercased().hasSuffix(".\(ext.lowercased())") {
+            rawTrimmed = String(rawTrimmed.dropLast(ext.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        guard !cleaned.isEmpty else {
-            ToastCenter.shared.show(String(localized: "文件名不能为空"))
-            return false
+        let disallowedControls = CharacterSet.controlCharacters.union(.newlines)
+        guard !rawTrimmed.isEmpty,
+              rawTrimmed != ".",
+              rawTrimmed != "..",
+              !rawTrimmed.hasPrefix("."),
+              rawTrimmed.unicodeScalars.allSatisfy({ !disallowedControls.contains($0) }) else {
+            ToastCenter.shared.show(String(localized: "文件名无效"))
+            return
+        }
+        let cleaned = Self.sanitizeRenameBase(rawTrimmed, fileExtension: ext)
+        guard !cleaned.isEmpty, cleaned != ".", cleaned != "..", !cleaned.hasPrefix(".") else {
+            ToastCenter.shared.show(String(localized: "文件名无效"))
+            return
         }
 
         let directory = entry.fileURL.deletingLastPathComponent()
         let newURL = ext.isEmpty
             ? directory.appendingPathComponent(cleaned)
             : directory.appendingPathComponent(cleaned).appendingPathExtension(ext)
-        if newURL.standardizedFileURL == entry.fileURL.standardizedFileURL { return true }
+        if newURL.standardizedFileURL == entry.fileURL.standardizedFileURL { return }
 
-        let fm = FileManager.default
-        guard !fm.fileExists(atPath: newURL.path) else {
-            ToastCenter.shared.show(String(localized: "同名文件已存在"))
-            return false
-        }
+        let oldCached = cacheByPath[entry.relativePath]
+        let oldURL = entry.fileURL
+        let oldRelativePath = entry.relativePath
+        let oldID = entry.id
+        let entryTitle = entry.track.name
+        let entryArtist = entry.track.artistNames
+        let entryAlbum = entry.track.album.name
+        let entryByteCount = entry.byteCount
+        let entryModifiedAt = entry.modifiedAt
+        let entryDurationMS = entry.track.durationMS
 
-        do {
-            try fm.moveItem(at: entry.fileURL, to: newURL)
-        } catch {
-            ToastCenter.shared.show(String(localized: "重命名失败：\(error.localizedDescription)"))
-            return false
-        }
+        busyTrackIDs.insert(trackID)
+        Task { @MainActor [weak self] in
+            defer { self?.busyTrackIDs.remove(trackID) }
 
-        // Keep sidecar `.lrc` and same-basename cover images aligned with the renamed audio file.
-        let oldBase = entry.fileURL.deletingPathExtension()
-        let newBase = newURL.deletingPathExtension()
-        for sideExt in ["lrc"] + Self.imageExtensions {
-            let oldSide = oldBase.appendingPathExtension(sideExt)
-            let newSide = newBase.appendingPathExtension(sideExt)
-            if fm.fileExists(atPath: oldSide.path), !fm.fileExists(atPath: newSide.path) {
-                try? fm.moveItem(at: oldSide, to: newSide)
+            enum RenameResult: Sendable {
+                case alreadyExists
+                case failed(String)
+                case success(CachedIndexEntry, URL)
             }
-        }
 
-        let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let newRelativePath = Self.relativePath(of: newURL, under: documents.standardizedFileURL.path)
-        let newID = Self.stableLocalID(for: newRelativePath)
+            let result = await Task.detached(priority: .userInitiated) { () -> RenameResult in
+                let fm = FileManager.default
+                guard !fm.fileExists(atPath: newURL.path) else {
+                    return .alreadyExists
+                }
+                do {
+                    try fm.moveItem(at: oldURL, to: newURL)
+                } catch {
+                    return .failed(error.localizedDescription)
+                }
 
-        let oldCached = cacheByPath.removeValue(forKey: entry.relativePath)
-        var newCoverFileName = oldCached?.coverFileName
-        if let oldCover = oldCached?.coverFileName {
-            let targetCover = "local-\(abs(newID)).jpg"
-            let oldCoverURL = Self.coversDirectory.appendingPathComponent(oldCover)
-            let newCoverURL = Self.coversDirectory.appendingPathComponent(targetCover)
-            if oldCover != targetCover, fm.fileExists(atPath: oldCoverURL.path) {
-                try? fm.removeItem(at: newCoverURL)
-                if (try? fm.moveItem(at: oldCoverURL, to: newCoverURL)) != nil {
-                    newCoverFileName = targetCover
+                // Keep sidecar `.lrc` and same-basename cover images aligned with the renamed audio file.
+                let oldBase = oldURL.deletingPathExtension()
+                let newBase = newURL.deletingPathExtension()
+                for sideExt in ["lrc"] + Self.imageExtensions {
+                    let oldSide = oldBase.appendingPathExtension(sideExt)
+                    let newSide = newBase.appendingPathExtension(sideExt)
+                    if fm.fileExists(atPath: oldSide.path), !fm.fileExists(atPath: newSide.path) {
+                        try? fm.moveItem(at: oldSide, to: newSide)
+                    }
+                }
+
+                let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                let newRelativePath = Self.relativePath(of: newURL, under: documents.standardizedFileURL.path)
+                let newID = Self.stableLocalID(for: newRelativePath)
+
+                var newCoverFileName = oldCached?.coverFileName
+                if let oldCover = oldCached?.coverFileName {
+                    let targetCover = "local-\(abs(newID)).jpg"
+                    let oldCoverURL = Self.coversDirectory.appendingPathComponent(oldCover)
+                    let newCoverURL = Self.coversDirectory.appendingPathComponent(targetCover)
+                    if oldCover != targetCover, fm.fileExists(atPath: oldCoverURL.path) {
+                        try? fm.removeItem(at: newCoverURL)
+                        if (try? fm.moveItem(at: oldCoverURL, to: newCoverURL)) != nil {
+                            newCoverFileName = targetCover
+                        }
+                    }
+                }
+
+                let oldParsed = Self.parseFilename(oldBase.lastPathComponent)
+                let newParsed = Self.parseFilename(cleaned)
+                let usedFilenameAsTitle = (oldCached?.title ?? entryTitle) == oldParsed.title && (oldCached?.album ?? "").isEmpty
+                let updatedTitle = usedFilenameAsTitle ? newParsed.title : (oldCached?.title ?? entryTitle)
+                let updatedArtist = usedFilenameAsTitle && (oldCached?.artist ?? "").isEmpty ? newParsed.artist : (oldCached?.artist ?? entryArtist)
+
+                let updatedCached = CachedIndexEntry(
+                    relativePath: newRelativePath,
+                    byteCount: entryByteCount,
+                    modifiedAt: floor(entryModifiedAt.timeIntervalSince1970),
+                    id: newID,
+                    title: updatedTitle,
+                    artist: updatedArtist,
+                    album: oldCached?.album ?? entryAlbum,
+                    durationMS: entryDurationMS,
+                    coverFileName: newCoverFileName
+                )
+                return .success(updatedCached, newURL)
+            }.value
+
+            guard let self, !Task.isCancelled, self.entriesByID[oldID]?.fileURL == oldURL else { return }
+            switch result {
+            case .alreadyExists:
+                ToastCenter.shared.show(String(localized: "同名文件已存在"))
+            case .failed(let description):
+                ToastCenter.shared.show(String(localized: "重命名失败：\(description)"))
+            case .success(let updatedCached, let movedURL):
+                let applied = await self.applyUpdatedEntry(
+                    updatedCached,
+                    fileURL: movedURL,
+                    modifiedAt: entryModifiedAt,
+                    previousID: oldID,
+                    previousRelativePath: oldRelativePath,
+                    expectedTrackID: oldID,
+                    expectedFileURL: oldURL
+                )
+                guard applied else { return }
+                ToastCenter.shared.show(String(localized: "已重命名文件"))
+                let renamedID = updatedCached.id
+                if let renamedEntry = self.entriesByID[renamedID], self.needsMetadataMatch(renamedEntry) {
+                    self.failedMatchTrackIDs.remove(renamedID)
+                    Task { @MainActor [weak self] in
+                        _ = await self?.performMatchMetadata(
+                            for: renamedID,
+                            notifySuccess: true,
+                            notifyFailure: false,
+                            preferFilename: true
+                        )
+                    }
                 }
             }
         }
+    }
 
-        let oldParsed = Self.parseFilename(oldBase.lastPathComponent)
-        let newParsed = Self.parseFilename(cleaned)
-        let usedFilenameAsTitle = (oldCached?.title ?? entry.track.name) == oldParsed.title && (oldCached?.album ?? "").isEmpty
-        let updatedTitle = usedFilenameAsTitle ? newParsed.title : (oldCached?.title ?? entry.track.name)
-        let updatedArtist = usedFilenameAsTitle && (oldCached?.artist ?? "").isEmpty ? newParsed.artist : (oldCached?.artist ?? entry.track.artistNames)
-
-        let updatedCached = CachedIndexEntry(
-            relativePath: newRelativePath,
-            byteCount: entry.byteCount,
-            modifiedAt: floor(entry.modifiedAt.timeIntervalSince1970),
-            id: newID,
-            title: updatedTitle,
-            artist: updatedArtist,
-            album: oldCached?.album ?? entry.track.album.name,
-            durationMS: entry.track.durationMS,
-            coverFileName: newCoverFileName
-        )
-        failedMatchTrackIDs.remove(entry.id)
-        entriesByID.removeValue(forKey: entry.id)
-        entries.removeAll { $0.id == entry.id }
-        applyUpdatedEntry(updatedCached, fileURL: newURL, modifiedAt: entry.modifiedAt, previousID: entry.id)
-        ToastCenter.shared.show(String(localized: "已重命名文件"))
-        return true
+    private nonisolated static func sanitizeRenameBase(_ raw: String, fileExtension: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters).union(.newlines)
+        var cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.map { forbidden.contains($0) ? "_" : $0 }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix(".") { cleaned.removeFirst() }
+        let extBytes = fileExtension.isEmpty ? 0 : fileExtension.utf8.count + 1
+        let maxBaseBytes = max(1, 200 - extBytes)
+        while cleaned.utf8.count > maxBaseBytes { cleaned.removeLast() }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Presents a native iOS alert with a text field so renaming works reliably from any
@@ -423,18 +614,41 @@ final class LocalImportedMusic: ObservableObject {
         return top
     }
 
-    private func applyUpdatedEntry(_ cached: CachedIndexEntry, fileURL: URL, modifiedAt: Date, previousID: Int? = nil) {
+    @discardableResult
+    private func applyUpdatedEntry(
+        _ cached: CachedIndexEntry,
+        fileURL: URL,
+        modifiedAt: Date,
+        previousID: Int? = nil,
+        previousRelativePath: String? = nil,
+        expectedTrackID: Int,
+        expectedFileURL: URL
+    ) async -> Bool {
+        let updated = await Task.detached(priority: .utility) {
+            Self.makeEntry(from: cached, fileURL: fileURL, modifiedAt: modifiedAt)
+        }.value
+        guard !Task.isCancelled, entriesByID[expectedTrackID]?.fileURL == expectedFileURL else {
+            return false
+        }
+        if let previousRelativePath, previousRelativePath != cached.relativePath {
+            cacheByPath.removeValue(forKey: previousRelativePath)
+        }
+        if let previousID, previousID != updated.id {
+            failedMatchTrackIDs.remove(previousID)
+            entriesByID.removeValue(forKey: previousID)
+            entries.removeAll { $0.id == previousID }
+        }
         cacheByPath[cached.relativePath] = cached
-        let updated = Self.makeEntry(from: cached, fileURL: fileURL, modifiedAt: modifiedAt)
         entriesByID[updated.id] = updated
         if let idx = entries.firstIndex(where: { $0.id == updated.id }) {
             entries[idx] = updated
         } else {
             entries.insert(updated, at: 0)
         }
-        Self.saveCache(cacheByPath)
+        saveCacheAsync(cacheByPath)
         DownloadManager.shared.notifyLocalImportedMusicChanged()
         PlayerService.shared.refreshLocalImportedTrack(updated.track, previousID: previousID)
+        return true
     }
 
     private nonisolated static func relativePath(of url: URL, under rootPath: String) -> String {
@@ -474,6 +688,36 @@ final class LocalImportedMusic: ObservableObject {
             log.error("Failed to save matched local cover: \(error.localizedDescription, privacy: .public)")
             return nil
         }
+    }
+
+    private static func searchBestMatch(
+        title: String,
+        artist: String,
+        durationMS: Int,
+        currentProvider: MusicProvider,
+        fallbackProviders: [MusicProvider]
+    ) async -> Track? {
+        let primaryQuery = artist.isEmpty ? title : "\(title) \(artist)"
+        var candidates: [Track] = (try? await MusicLibrary.search(primaryQuery, type: .songs, limit: 10).songs) ?? []
+        if candidates.isEmpty, !artist.isEmpty {
+            candidates = (try? await MusicLibrary.search(title, type: .songs, limit: 10).songs) ?? []
+        }
+        if let hit = bestMatch(title: title, artist: artist, durationMS: durationMS, candidates: candidates) {
+            return hit
+        }
+
+        for provider in fallbackProviders.prefix(3) where provider != currentProvider {
+            guard !Task.isCancelled else { return nil }
+            guard let searcher = PlatformRegistry.platform(for: provider) as? any PlatformSearching else { continue }
+            var providerCandidates = (try? await searcher.search(primaryQuery, kind: .songs, limit: 10, offset: 0).songs) ?? []
+            if providerCandidates.isEmpty, !artist.isEmpty {
+                providerCandidates = (try? await searcher.search(title, kind: .songs, limit: 10, offset: 0).songs) ?? []
+            }
+            if let hit = bestMatch(title: title, artist: artist, durationMS: durationMS, candidates: providerCandidates) {
+                return hit
+            }
+        }
+        return nil
     }
 
     private nonisolated static func bestMatch(
@@ -615,14 +859,20 @@ final class LocalImportedMusic: ObservableObject {
         return ScanResult(entries: entries, cache: nextCache, cacheChanged: cacheChanged)
     }
 
-    private nonisolated static func makeEntry(from cached: CachedIndexEntry, fileURL: URL, modifiedAt: Date) -> Entry {
+    private nonisolated static func makeEntry(
+        from cached: CachedIndexEntry,
+        fileURL: URL,
+        modifiedAt: Date,
+        probeSidecarCover: Bool = true
+    ) -> Entry {
         let coverURL: String? = {
             if let coverFileName = cached.coverFileName {
                 let url = coversDirectory.appendingPathComponent(coverFileName)
-                if FileManager.default.fileExists(atPath: url.path) {
+                if !probeSidecarCover || FileManager.default.fileExists(atPath: url.path) {
                     return url.absoluteString
                 }
             }
+            guard probeSidecarCover else { return nil }
             return sidecarCoverURL(for: fileURL)?.absoluteString
         }()
         let artists: [ArtistRef] = cached.artist.isEmpty
@@ -713,19 +963,34 @@ final class LocalImportedMusic: ObservableObject {
         )
     }
 
-    /// Parses common local naming conventions like `01. Artist - Title` or `Artist - Title`.
+    /// Parses common local naming conventions like `01. Artist - Title`, `Artist - Title`,
+    /// `Artist-Title`, `Artist–Title`, `Artist—Title`, or `Artist_Title`.
     private nonisolated static func parseFilename(_ raw: String) -> (title: String, artist: String) {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Strip leading track numbers such as "01. ", "01 - ", "01 "
+        // Strip leading track numbers such as "01. ", "01 - ", "01_", "01 "
         if let range = cleaned.range(of: #"^\d{1,3}\s*[\.\-_]\s*"#, options: .regularExpression) {
             cleaned.removeSubrange(range)
         }
-        let parts = cleaned.components(separatedBy: " - ")
-        if parts.count >= 2 {
-            let lhs = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            let rhs = parts.dropFirst().joined(separator: " - ").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !lhs.isEmpty && !rhs.isEmpty {
-                return (title: rhs, artist: lhs)
+        // Prefer spaced dash separators first so hyphenated titles stay intact.
+        for separator in [" - ", " – ", " — "] {
+            let parts = cleaned.components(separatedBy: separator)
+            if parts.count >= 2 {
+                let lhs = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let rhs = parts.dropFirst().joined(separator: separator).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !lhs.isEmpty && !rhs.isEmpty {
+                    return (title: rhs, artist: lhs)
+                }
+            }
+        }
+        // Fallback to unspaced separators (e.g. "周杰伦-晴天", "周杰伦_晴天").
+        for separator in ["-", "–", "—", "_"] {
+            let parts = cleaned.components(separatedBy: separator)
+            if parts.count >= 2 {
+                let lhs = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let rhs = parts.dropFirst().joined(separator: separator).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !lhs.isEmpty && !rhs.isEmpty {
+                    return (title: rhs, artist: lhs)
+                }
             }
         }
         return (title: cleaned.isEmpty ? raw : cleaned, artist: "")
@@ -784,6 +1049,26 @@ final class LocalImportedMusic: ObservableObject {
             return [:]
         }
         return Dictionary(list.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    @discardableResult
+    private func enqueueDiskWork(
+        priority: TaskPriority = .utility,
+        _ operation: @escaping @Sendable () -> Void
+    ) -> Task<Void, Never> {
+        let previous = diskTask
+        let task = Task.detached(priority: priority) {
+            await previous?.value
+            operation()
+        }
+        diskTask = task
+        return task
+    }
+
+    private func saveCacheAsync(_ cache: [String: CachedIndexEntry]) {
+        enqueueDiskWork {
+            Self.saveCache(cache)
+        }
     }
 
     private nonisolated static func saveCache(_ cache: [String: CachedIndexEntry]) {

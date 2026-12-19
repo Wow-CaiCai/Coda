@@ -1128,7 +1128,6 @@ private struct AppleMusicLyricRow: View, Equatable {
             .frame(maxWidth: .infinity, alignment: frameAlignment)
             .opacity(opacity)
             .scaleEffect(isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: scaleAnchor)
-            // A transparent shadow still costs an offscreen pass per visible row.
             // Karaoke glyphs carry their own glow; blurring the whole row again
             // on every wipe frame drops frames.
             .shadow(color: .white.opacity(glows ? 0.26 : 0), radius: glows ? 16 : 0)

@@ -10,6 +10,10 @@ import zlib
 enum VocalModelArchiveExtractor {
     /// Maximum unpacked payload size (512 MB, ample for FP16 UVR-MDX-NET models).
     static let maxExtractedBytes: Int64 = 512 * 1024 * 1024
+    /// Maximum ZIP central directory size (16 MB).
+    private static let maxCentralDirectorySize = 16 * 1024 * 1024
+    /// Maximum number of entries allowed in a ZIP archive.
+    private static let maxZipEntryCount = 10_000
 
     enum ExtractionError: LocalizedError, Equatable {
         case unsupportedFormat(String)
@@ -39,33 +43,51 @@ enum VocalModelArchiveExtractor {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while autoreleasepool(invoking: {
-            let chunk = try? handle.read(upToCount: 1024 * 1024)
-            guard let chunk, !chunk.isEmpty else { return false }
+        while true {
+            let chunk: Data? = try autoreleasepool {
+                try handle.read(upToCount: 1024 * 1024)
+            }
+            guard let chunk, !chunk.isEmpty else { break }
             hasher.update(data: chunk)
-            return true
-        }) {}
+        }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Extracts a `.aar` or `.zip` archive into `destinationDirectory`.
     static func extractArchive(at sourceURL: URL, to destinationDirectory: URL) throws {
         let ext = sourceURL.pathExtension.lowercased()
-        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-        switch ext {
-        case "aar":
-            try extractAppleArchive(at: sourceURL, to: destinationDirectory)
-        case "zip":
-            try extractZipStreaming(at: sourceURL, to: destinationDirectory)
-        default:
-            // Sniff magic bytes if extension is missing/custom (e.g. URL download temp file)
-            if isZipFile(at: sourceURL) {
-                try extractZipStreaming(at: sourceURL, to: destinationDirectory)
-            } else if isAppleArchiveFile(at: sourceURL) {
+        let fm = FileManager.default
+        let dirExisted = fm.fileExists(atPath: destinationDirectory.path)
+        try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        let preExistingPaths = Set(
+            ((try? fm.contentsOfDirectory(at: destinationDirectory, includingPropertiesForKeys: nil)) ?? [])
+                .map { $0.standardizedFileURL.path }
+        )
+        do {
+            switch ext {
+            case "aar":
                 try extractAppleArchive(at: sourceURL, to: destinationDirectory)
-            } else {
-                throw ExtractionError.unsupportedFormat(ext.isEmpty ? "unknown" : ext)
+            case "zip":
+                try extractZipStreaming(at: sourceURL, to: destinationDirectory)
+            default:
+                // Sniff magic bytes if extension is missing/custom (e.g. URL download temp file)
+                if isZipFile(at: sourceURL) {
+                    try extractZipStreaming(at: sourceURL, to: destinationDirectory)
+                } else if isAppleArchiveFile(at: sourceURL) {
+                    try extractAppleArchive(at: sourceURL, to: destinationDirectory)
+                } else {
+                    throw ExtractionError.unsupportedFormat(ext.isEmpty ? "unknown" : ext)
+                }
             }
+        } catch {
+            if !dirExisted {
+                try? fm.removeItem(at: destinationDirectory)
+            } else if let currentItems = try? fm.contentsOfDirectory(at: destinationDirectory, includingPropertiesForKeys: nil) {
+                for item in currentItems where !preExistingPaths.contains(item.standardizedFileURL.path) {
+                    try? fm.removeItem(at: item)
+                }
+            }
+            throw error
         }
     }
 
@@ -125,27 +147,76 @@ enum VocalModelArchiveExtractor {
     }
 
     private static func extractDecodedAppleArchive(_ decodeStream: ArchiveStream, to destinationDirectory: URL) throws {
+        var streamedBytes: Int64 = 0
+        var cancelError: ExtractionError?
+        // SDK `ArchiveStream.extractStream` supports `selectUsing:` (receiving `.extractBegin`
+        // with `.header(header)` in archive order) and `threadCount: 1` (single-threaded callback
+        // execution so `streamedBytes` / `cancelError` have no data races).
         guard let extractStream = ArchiveStream.extractStream(
             extractingTo: FilePath(destinationDirectory.path),
-            flags: [.ignoreOperationNotPermitted]
+            selectUsing: { message, path, data in
+                guard cancelError == nil else { return .cancel }
+                guard message == .extractBegin else { return .ok }
+                let raw = path.string
+                if raw.hasPrefix("/") || raw.contains("\\") || raw.split(separator: "/").contains("..") {
+                    cancelError = .unsafePath(raw)
+                    return .cancel
+                }
+                if case .header(let header)? = data {
+                    guard let entryType = header.entryType,
+                          entryType == .regularFile || entryType == .directory || entryType == .metadata else {
+                        cancelError = .unsafePath(raw)
+                        return .cancel
+                    }
+                    if case .blob(_, let size, _)? = header.field(forKey: ArchiveHeader.FieldKey("DAT")) {
+                        let entryBytes = Int64(clamping: size)
+                        if entryBytes > maxExtractedBytes - streamedBytes {
+                            cancelError = .archiveTooLarge
+                            return .cancel
+                        }
+                        streamedBytes += entryBytes
+                    }
+                }
+                return .ok
+            },
+            flags: [.ignoreOperationNotPermitted],
+            threadCount: 1
         ) else {
             throw ExtractionError.corruptArchive("无法创建解压输出流")
         }
-        defer { try? extractStream.close() }
-
-        var totalBytes: Int64 = 0
-        _ = try ArchiveStream.process(readingFrom: decodeStream, writingTo: extractStream) { message, path, _ in
-            if message == .extractBegin {
-                let raw = path.string
-                if raw.hasPrefix("/") || raw.contains("\\") || raw.split(separator: "/").contains("..") {
-                    return .cancel
-                }
+        var extractStreamClosed = false
+        defer {
+            if !extractStreamClosed {
+                try? extractStream.close()
             }
-            return .ok
+        }
+
+        do {
+            _ = try ArchiveStream.process(
+                readingFrom: decodeStream,
+                writingTo: extractStream,
+                threadCount: 1
+            )
+            // Flush delayed entry creations/attribute updates before post-extraction verification.
+            extractStreamClosed = true
+            try extractStream.close()
+        } catch {
+            if !extractStreamClosed {
+                extractStreamClosed = true
+                try? extractStream.close()
+            }
+            if let cancelError {
+                throw cancelError
+            }
+            throw error
+        }
+        if let cancelError {
+            throw cancelError
         }
 
         // Verify extracted size & path safety post-extraction.
-        let base = destinationDirectory.standardizedFileURL.path
+        var totalBytes: Int64 = 0
+        let base = destinationDirectory.resolvingSymlinksInPath().standardizedFileURL.path
         if let enumerator = FileManager.default.enumerator(
             at: destinationDirectory,
             includingPropertiesForKeys: [.fileSizeKey, .isSymbolicLinkKey]
@@ -155,13 +226,15 @@ enum VocalModelArchiveExtractor {
                 if values?.isSymbolicLink == true {
                     throw ExtractionError.unsafePath(url.lastPathComponent)
                 }
-                if !url.standardizedFileURL.path.hasPrefix(base) {
+                let resolvedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+                if resolvedPath != base && !resolvedPath.hasPrefix(base + "/") {
                     throw ExtractionError.unsafePath(url.path)
                 }
-                totalBytes += Int64(values?.fileSize ?? 0)
-                if totalBytes > maxExtractedBytes {
+                let entrySize = Int64(values?.fileSize ?? 0)
+                if entrySize > maxExtractedBytes - totalBytes {
                     throw ExtractionError.archiveTooLarge
                 }
+                totalBytes += entrySize
             }
         }
     }
@@ -200,21 +273,30 @@ enum VocalModelArchiveExtractor {
                 continue
             }
             let parts = name.split(separator: "/")
-            guard !name.hasPrefix("/"), !name.contains("\\"), !parts.isEmpty, !parts.contains("..") else {
+            guard !name.hasPrefix("/"), !name.contains("\\"), !parts.isEmpty,
+                  !parts.contains(".."), parts.last != "." else {
                 throw ExtractionError.unsafePath(name)
             }
 
-            let nextTotal = totalExtracted + Int64(min(entry.uncompressedSize, UInt64(Int64.max)))
-            guard nextTotal <= maxExtractedBytes else {
+            let declaredBytes = Int64(clamping: entry.uncompressedSize)
+            let maxRemainingBytes = maxExtractedBytes - totalExtracted
+            guard declaredBytes <= maxRemainingBytes else {
                 throw ExtractionError.archiveTooLarge
             }
 
             let targetURL = destinationDirectory.appendingPathComponent(name)
             try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-            let written = try extractZipEntry(entry, from: handle, to: targetURL)
+            let written = try extractZipEntry(
+                entry,
+                from: handle,
+                fileSize: fileSize,
+                to: targetURL,
+                maxRemainingBytes: maxRemainingBytes
+            )
             totalExtracted += written
             guard totalExtracted <= maxExtractedBytes else {
+                try? FileManager.default.removeItem(at: targetURL)
                 throw ExtractionError.archiveTooLarge
             }
         }
@@ -245,8 +327,11 @@ enum VocalModelArchiveExtractor {
         let entryCount = Int(readU16(bytes, eocdIndex + 10))
         let cdSize = Int(readU32(bytes, eocdIndex + 12))
         let cdOffset = UInt64(readU32(bytes, eocdIndex + 16))
-        guard entryCount != 0xFFFF, cdOffset != 0xFFFF_FFFF, cdOffset + UInt64(cdSize) <= fileSize else {
-            throw ExtractionError.corruptArchive("ZIP 目录偏移异常或使用了 Zip64")
+        guard entryCount != 0xFFFF, entryCount <= maxZipEntryCount,
+              cdSize >= 0, cdSize <= maxCentralDirectorySize,
+              cdOffset != 0xFFFF_FFFF,
+              cdOffset <= fileSize, UInt64(cdSize) <= fileSize - cdOffset else {
+            throw ExtractionError.corruptArchive("ZIP 目录偏移或大小异常，或使用了 Zip64")
         }
 
         try handle.seek(toOffset: cdOffset)
@@ -272,8 +357,8 @@ enum VocalModelArchiveExtractor {
             let extraLen = Int(readU16(cd, cursor + 30))
             let commentLen = Int(readU16(cd, cursor + 32))
             let localOffset = UInt64(readU32(cd, cursor + 42))
-            guard cursor + 46 + nameLen <= cd.count else {
-                throw ExtractionError.corruptArchive("文件名越界")
+            guard cursor + 46 + nameLen + extraLen + commentLen <= cd.count else {
+                throw ExtractionError.corruptArchive("中央目录条目越界")
             }
             let name = String(decoding: cd[(cursor + 46)..<(cursor + 46 + nameLen)], as: UTF8.self)
             entries.append(ZipEntry(
@@ -289,7 +374,17 @@ enum VocalModelArchiveExtractor {
         return entries
     }
 
-    private static func extractZipEntry(_ entry: ZipEntry, from handle: FileHandle, to targetURL: URL) throws -> Int64 {
+    private static func extractZipEntry(
+        _ entry: ZipEntry,
+        from handle: FileHandle,
+        fileSize: UInt64,
+        to targetURL: URL,
+        maxRemainingBytes: Int64
+    ) throws -> Int64 {
+        let (localHeaderEnd, ov0) = entry.localHeaderOffset.addingReportingOverflow(30)
+        guard !ov0, localHeaderEnd <= fileSize else {
+            throw ExtractionError.corruptArchive("本地文件头偏移越界: \(entry.name)")
+        }
         try handle.seek(toOffset: entry.localHeaderOffset)
         guard let localHeader = try handle.read(upToCount: 30), localHeader.count == 30 else {
             throw ExtractionError.corruptArchive(entry.name)
@@ -300,12 +395,23 @@ enum VocalModelArchiveExtractor {
         }
         let nameLen = UInt64(readU16(headerBytes, 26))
         let extraLen = UInt64(readU16(headerBytes, 28))
-        let dataOffset = entry.localHeaderOffset + 30 + nameLen + extraLen
+        let (afterName, ov1) = localHeaderEnd.addingReportingOverflow(nameLen)
+        let (dataOffset, ov2) = afterName.addingReportingOverflow(extraLen)
+        let (dataEnd, ov3) = dataOffset.addingReportingOverflow(entry.compressedSize)
+        guard !ov1, !ov2, !ov3, dataEnd <= fileSize else {
+            throw ExtractionError.corruptArchive("ZIP 条目数据偏移越界: \(entry.name)")
+        }
         try handle.seek(toOffset: dataOffset)
 
         FileManager.default.createFile(atPath: targetURL.path, contents: nil)
         let outHandle = try FileHandle(forWritingTo: targetURL)
-        defer { try? outHandle.close() }
+        var succeeded = false
+        defer {
+            try? outHandle.close()
+            if !succeeded {
+                try? FileManager.default.removeItem(at: targetURL)
+            }
+        }
 
         var runningCRC: uLong = zlib.crc32(0, nil, 0)
         var totalWritten: Int64 = 0
@@ -319,6 +425,10 @@ enum VocalModelArchiveExtractor {
                 guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
                     throw ExtractionError.corruptArchive("提前 EOF: \(entry.name)")
                 }
+                let chunkBytes = Int64(chunk.count)
+                if chunkBytes > maxRemainingBytes - totalWritten {
+                    throw ExtractionError.archiveTooLarge
+                }
                 chunk.withUnsafeBytes { raw in
                     if let base = raw.bindMemory(to: Bytef.self).baseAddress {
                         runningCRC = zlib.crc32(runningCRC, base, uInt(chunk.count))
@@ -326,7 +436,7 @@ enum VocalModelArchiveExtractor {
                 }
                 try outHandle.write(contentsOf: chunk)
                 remaining -= UInt64(chunk.count)
-                totalWritten += Int64(chunk.count)
+                totalWritten += chunkBytes
             }
 
         case 8: // Deflate (raw RFC 1951)
@@ -340,8 +450,9 @@ enum VocalModelArchiveExtractor {
             var outBuffer = [UInt8](repeating: 0, count: chunkSize)
             var remaining = entry.compressedSize
             var finished = false
+            var flushed = false
 
-            while remaining > 0 || !finished {
+            while !finished {
                 let inData: Data
                 if remaining > 0 {
                     let toRead = Int(min(remaining, UInt64(chunkSize)))
@@ -351,8 +462,11 @@ enum VocalModelArchiveExtractor {
                     remaining -= UInt64(chunk.count)
                     inData = chunk
                 } else {
+                    if flushed { break }
+                    flushed = true
                     inData = Data()
                 }
+                let flushMode: Int32 = remaining == 0 ? Z_FINISH : Z_NO_FLUSH
 
                 try inData.withUnsafeBytes { inRaw in
                     stream.next_in = UnsafeMutablePointer(mutating: inRaw.bindMemory(to: Bytef.self).baseAddress)
@@ -362,20 +476,21 @@ enum VocalModelArchiveExtractor {
                         let status: Int32 = outBuffer.withUnsafeMutableBytes { outRaw in
                             stream.next_out = outRaw.bindMemory(to: Bytef.self).baseAddress
                             stream.avail_out = uInt(chunkSize)
-                            return inflate(&stream, Z_NO_FLUSH)
+                            return inflate(&stream, flushMode)
                         }
                         let produced = chunkSize - Int(stream.avail_out)
                         if produced > 0 {
+                            let producedBytes = Int64(produced)
+                            if producedBytes > maxRemainingBytes - totalWritten {
+                                throw ExtractionError.archiveTooLarge
+                            }
                             outBuffer.withUnsafeBytes { outRaw in
                                 if let base = outRaw.bindMemory(to: Bytef.self).baseAddress {
                                     runningCRC = zlib.crc32(runningCRC, base, uInt(produced))
                                 }
                             }
                             try outHandle.write(contentsOf: outBuffer[0..<produced])
-                            totalWritten += Int64(produced)
-                            if totalWritten > maxExtractedBytes {
-                                throw ExtractionError.archiveTooLarge
-                            }
+                            totalWritten += producedBytes
                         }
                         if status == Z_STREAM_END {
                             finished = true
@@ -386,10 +501,9 @@ enum VocalModelArchiveExtractor {
                         }
                     } while stream.avail_out == 0
                 }
-                if remaining == 0 && !finished {
-                    // One more flush pass if stream didn't report Z_STREAM_END yet
-                    break
-                }
+            }
+            guard finished else {
+                throw ExtractionError.corruptArchive("Deflate 流未正常结束: \(entry.name)")
             }
 
         default:
@@ -400,6 +514,7 @@ enum VocalModelArchiveExtractor {
             throw ExtractionError.corruptArchive("CRC 校验失败: \(entry.name)")
         }
 
+        succeeded = true
         return totalWritten
     }
 

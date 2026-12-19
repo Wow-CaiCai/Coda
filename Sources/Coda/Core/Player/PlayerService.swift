@@ -471,23 +471,26 @@ final class PlayerService: ObservableObject {
             }
 
         // Resume after interruptions (phone calls, WeChat voice messages, …).
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
         ) { [weak self] note in
             MainActor.assumeIsolated {
                 self?.handleAudioInterruption(note)
             }
-        }
-        // Pause when the output route disappears (headphones unplugged).
-        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+        })
+        // Flush playback reporters before termination.
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let position = self.engine.currentPlaybackTime ?? self.progress
                 for reporter in self.platformReporters { reporter.flush(position: position) }
             }
-        }
-        NotificationCenter.default.addObserver(
+        })
+        // Pause when the output route disappears (headphones unplugged).
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
         ) { [weak self] note in
@@ -495,38 +498,41 @@ final class PlayerService: ObservableObject {
                 guard let self,
                       let reasonValue = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
-                let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
-                PlaybackDiagnostics.note("route change reason=\(reasonValue) outputs=\(outputs) playing=\(self.isPlaying)")
+                let playingNow = self.isPlaying
+                DispatchQueue.global(qos: .utility).async {
+                    let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
+                    PlaybackDiagnostics.note("route change reason=\(reasonValue) outputs=\(outputs) playing=\(playingNow)")
+                }
                 AudioOutputLatency.refreshAsync()
-                guard reason == .oldDeviceUnavailable, self.isPlaying else { return }
+                guard reason == .oldDeviceUnavailable, playingNow else { return }
                 self.pause()
             }
-        }
+        })
         // The media server restarted: every audio object is gone, ours too.
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: AVAudioSession.mediaServicesWereResetNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleMediaServicesReset() }
-        }
+        })
         for (name, label) in [(UIApplication.didEnterBackgroundNotification, "background"),
                               (UIApplication.willEnterForegroundNotification, "foreground")] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            notificationObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     PlaybackDiagnostics.note("app \(label) playing=\(self.isPlaying) engine=\(self.engine.state) "
                         + "resolving=\(self.trackResolution != nil) at=\(Int(self.progress))")
                 }
-            }
+            })
         }
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.resumeAfterInterruptionOnForegroundIfNeeded()
             }
-        }
+        })
         #endif
 
         startClockSampling()
@@ -564,6 +570,14 @@ final class PlayerService: ObservableObject {
         Task { await loadCurrentLyricsIfNeeded() }
     }
 
+    #if os(iOS)
+    deinit {
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+    #endif
+
     /// Set while the user drags the seek bar so the time observer doesn't fight the thumb.
     var isScrubbing = false
 
@@ -585,6 +599,7 @@ final class PlayerService: ObservableObject {
     private var resumeOnForegroundAfterInterruption = false
     private var sessionMixesWithOthers = SettingsManager.shared.mixWithOtherApps
     private var mixSettingObservation: AnyCancellable?
+    private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
 
     /// The long-form policy and `mixWithOthers` cannot be combined.
     private func setSessionCategory(mixing: Bool) throws {
@@ -3564,13 +3579,6 @@ final class PlayerService: ObservableObject {
         lyricsSourceLoading = false
         persistState()
         NowPlayingManager.shared.clear()
-    }
-
-    private func persistPositionCheckpoint(at seconds: TimeInterval) {
-        guard let track = currentTrack else { return }
-        lastPlaybackCheckpoint = .now
-        let checkpoint = PlaybackPositionCheckpoint(trackID: track.id, currentIndex: currentIndex, progress: seconds)
-        PlaybackStateStorage.save(checkpoint, to: Self.positionFileURL)
     }
 
     private func persistState() {

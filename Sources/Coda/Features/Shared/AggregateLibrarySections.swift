@@ -967,9 +967,17 @@ struct AggregateLibrarySections: View {
 
     /// One shelf per signed-in platform, keeping the user's order within each.
     private func platformShelves(_ entries: [LibraryPlaylistEntry]) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+        #if os(iOS)
+        let collapsed = collapsedProviders
+        #endif
+        return VStack(alignment: .leading, spacing: Theme.Spacing.section) {
             ForEach(orderedProviders) { provider in
-                platformShelf(provider, entries: entries.filter { $0.provider == provider })
+                #if os(iOS)
+                platformShelf(provider, entries: entries.filter { $0.provider == provider },
+                              isCollapsed: collapsed.contains(provider.rawValue))
+                #else
+                platformShelf(provider, entries: entries.filter { $0.provider == provider }, isCollapsed: false)
+                #endif
             }
         }
         #if os(iOS)
@@ -980,10 +988,6 @@ struct AggregateLibrarySections: View {
     #if os(iOS)
     private var collapsedProviders: Set<String> {
         Set(collapsedProvidersRaw.split(separator: "\n").map(String.init))
-    }
-
-    private func isProviderCollapsed(_ provider: MusicProvider) -> Bool {
-        collapsedProviders.contains(provider.rawValue)
     }
 
     private func toggleProviderCollapsed(_ provider: MusicProvider) {
@@ -997,13 +1001,8 @@ struct AggregateLibrarySections: View {
     }
     #endif
 
-    private func platformShelf(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
+    private func platformShelf(_ provider: MusicProvider, entries: [LibraryPlaylistEntry], isCollapsed: Bool) -> some View {
         let error = mode.libraries[provider]?.error
-        #if os(iOS)
-        let isCollapsed = isProviderCollapsed(provider)
-        #else
-        let isCollapsed = false
-        #endif
         return VStack(alignment: .leading, spacing: sectionSpacing) {
             #if os(iOS)
             PlatformSectionHeader(
@@ -1078,16 +1077,23 @@ struct AggregateLibrarySections: View {
 
     /// Every platform's 「我喜欢」, then the lists the user made, then the saved ones.
     private var defaultEntries: [LibraryPlaylistEntry] {
-        let all = mode.providers.flatMap { provider in
-            mode.orderedPlaylists(of: provider, likedID: likedID(of: provider))
-                .map { LibraryPlaylistEntry(playlist: $0, provider: provider) }
+        var liked: [LibraryPlaylistEntry] = []
+        var created: [LibraryPlaylistEntry] = []
+        var saved: [LibraryPlaylistEntry] = []
+        for provider in mode.providers {
+            let providerLikedID = likedID(of: provider)
+            for playlist in mode.orderedPlaylists(of: provider, likedID: providerLikedID) {
+                let entry = LibraryPlaylistEntry(playlist: playlist, provider: provider)
+                if playlist.isLikedSongsList || playlist.id == providerLikedID {
+                    liked.append(entry)
+                } else if mode.isCreated(playlist, on: provider) {
+                    created.append(entry)
+                } else {
+                    saved.append(entry)
+                }
+            }
         }
-        func rank(_ entry: LibraryPlaylistEntry) -> Int {
-            if entry.playlist.isLikedSongsList || entry.playlist.id == likedID(of: entry.provider) { return 0 }
-            return mode.isCreated(entry.playlist, on: entry.provider) ? 1 : 2
-        }
-        let ranked = all.map { (entry: $0, rank: rank($0)) }
-        return (0...2).flatMap { value in ranked.filter { $0.rank == value }.map(\.entry) }
+        return liked + created + saved
     }
 
     private func likedID(of provider: MusicProvider) -> Int? {
@@ -1387,7 +1393,6 @@ private struct PlatformSectionHeader: View {
                 collapseLabel: isCollapsed
                     ? String(localized: "展开\(provider.name)歌单")
                     : String(localized: "收起\(provider.name)歌单"),
-                onOpenAll: action,
                 onToggleCollapse: onToggleCollapse
             )
             #else
@@ -1449,7 +1454,6 @@ private struct LibraryCollapsibleSectionHeader: View {
                 previewItems: previewItems,
                 isCollapsed: isCollapsed,
                 collapseLabel: collapseLabel,
-                onOpenAll: action,
                 onToggleCollapse: onToggleCollapse
             )
         }
@@ -1464,7 +1468,6 @@ private struct LibrarySectionTrailingControls: View {
     let previewItems: [LibraryPreviewThumb]
     let isCollapsed: Bool
     let collapseLabel: String
-    let onOpenAll: () -> Void
     let onToggleCollapse: (() -> Void)?
 
     var body: some View {

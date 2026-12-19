@@ -20,6 +20,11 @@ struct AboutSections: View {
             }
             .textSelection(.enabled)
 
+            if let upstreamURL = info.upstreamURL {
+                AboutLinkRow(title: "原作者", systemImage: "person.2",
+                             detail: AppAboutInfo.upstreamRepository, url: upstreamURL)
+            }
+
             AboutUpdateRows()
 
             if let url = info.websiteURL {
@@ -55,7 +60,7 @@ struct AboutSections: View {
         } header: {
             SettingsPageHeader("关于")
         } footer: {
-            Text("Coda 是开源的第三方音乐播放器，以 GNU AGPL v3.0 发布，使用并参考了多个开源项目。内容版权归原权利人所有。")
+            Text("Coda 是开源的第三方音乐播放器，以 GNU AGPL v3.0 发布，使用并参考了多个开源项目。内容版权归原权利人所有。当前版本为基于 \(AppAboutInfo.upstreamRepository) 的独立修改版，问题请在本仓库反馈。")
         }
     }
 }
@@ -98,7 +103,7 @@ private struct AboutHeader: View {
                 .accessibilityHidden(true)
             Text(info.name)
                 .font(.title2.bold())
-            Text("多平台音乐客户端")
+            Text("多平台音乐客户端 · 社区修改版")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }

@@ -98,10 +98,10 @@ struct AppTabRootTitleHeader: View {
             Text(title)
                 .font(Theme.Typography.pageTitle)
                 .lineLimit(1)
-                .minimumScaleFactor(0.6)
+                .truncationMode(.tail)
                 .accessibilityAddTraits(.isHeader)
-                .anchorPreference(key: AppTabRootTitleBoundsKey.self, value: .bounds) { $0 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .anchorPreference(key: AppTabRootTitleBoundsKey.self, value: .bounds) { $0 }
                 .padding(.horizontal, phoneLayout.contentInset)
                 .padding(.bottom, Self.gapBelow - pageGapBelow)
                 .allowsHitTesting(false)
@@ -177,6 +177,8 @@ private struct AppRootNavigationTitle: ViewModifier {
                     ToolbarItem(placement: .principal) {
                         Text(title)
                             .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .opacity(mainTitleHidden ? 1 : 0)
                             .animation(.easeInOut(duration: 0.2), value: mainTitleHidden)
                             .accessibilityHidden(!mainTitleHidden)

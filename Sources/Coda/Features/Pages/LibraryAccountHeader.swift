@@ -137,7 +137,7 @@ struct LibraryAccountHeader: View {
             items.append(LibraryShortcut(title: String(localized: "喜欢"), icon: "heart", isDisabled: !hasLiked, action: onLiked))
         }
         items.append(LibraryShortcut(title: String(localized: "历史"), icon: "clock", action: onRecents))
-        items.append(LibraryShortcut(title: String(localized: "下载"), icon: "arrow.down", action: onDownloads))
+        items.append(LibraryShortcut(title: String(localized: "本地"), icon: "arrow.down", action: onDownloads))
         items.append(LibraryShortcut(title: String(localized: "收藏"), icon: "star", isDisabled: !hasCollections, action: onCollections))
         items.append(contentsOf: extras)
         return items
@@ -425,7 +425,7 @@ struct LibraryAccountHeader: View {
             }
             #else
             LibraryShortcutCapsuleLabel(title: String(localized: "历史"), icon: "clock")
-            LibraryShortcutCapsuleLabel(title: String(localized: "下载"), icon: "arrow.down")
+            LibraryShortcutCapsuleLabel(title: String(localized: "本地"), icon: "arrow.down")
             LibraryShortcutCapsuleLabel(title: String(localized: "收藏"), icon: "star")
             if includingExtras {
                 ForEach(extras) { LibraryShortcutCapsuleLabel(title: $0.title, icon: $0.icon) }
@@ -474,7 +474,7 @@ struct LibraryAccountHeader: View {
             #else
             Button(action: onRecents) { LibraryShortcutCapsule(title: String(localized: "历史"), icon: "clock") }
                 .buttonStyle(.pressable)
-            Button(action: onDownloads) { LibraryShortcutCapsule(title: String(localized: "下载"), icon: "arrow.down") }
+            Button(action: onDownloads) { LibraryShortcutCapsule(title: String(localized: "本地"), icon: "arrow.down") }
                 .buttonStyle(.pressable)
             collectionsButton { LibraryShortcutCapsule(title: String(localized: "收藏"), icon: "star") }
             if includingExtras {
@@ -519,7 +519,7 @@ struct LibraryAccountHeader: View {
             Spacer(minLength: 8)
             Button(action: onDownloads) { LibraryShortcutCircle(icon: "arrow.down") }
                 .buttonStyle(.pressable)
-                .accessibilityLabel("下载")
+                .accessibilityLabel("本地")
             Spacer(minLength: 8)
             collectionsButton { LibraryShortcutCircle(icon: "star") }
             if !extras.isEmpty {

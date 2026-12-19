@@ -2,6 +2,10 @@ import Foundation
 
 @MainActor
 final class StreamingAudioCacheWriter {
+    private final class WeakWriterBox: @unchecked Sendable {
+        weak var writer: StreamingAudioCacheWriter?
+    }
+
     private nonisolated let file: StreamingAudioCacheFile
     private var retainedLeaseID: UUID?
     private var cancelled = false
@@ -24,7 +28,7 @@ final class StreamingAudioCacheWriter {
             let session = try await cache.beginWrite(trackID: track.id, requestedQuality: requestedQuality,
                 servedQuality: servedQuality, source: source, servedBitrate: servedBitrate,
                 origin: origin, fileExtension: ext, maximumSizeMB: limit)
-            var box: StreamingAudioCacheWriter?
+            let box = WeakWriterBox()
             do {
                 let file = try StreamingAudioCacheFile(
                     fileURL: session.partialFileURL,
@@ -47,7 +51,7 @@ final class StreamingAudioCacheWriter {
                             switch try await cache.commitAndRetain(session, byteCount: completed.byteCount,
                                 contentType: completed.contentType, fileExtension: ext) {
                             case .retained(let entry, let lease):
-                                if let writer = box, !writer.cancelled {
+                                if let writer = box.writer, !writer.cancelled {
                                     writer.retainedLeaseID = lease
                                     writer.completedFileURL = entry.fileURL
                                     writer.file.attachCommittedFile(url: entry.fileURL, totalLength: completed.byteCount)
@@ -66,7 +70,7 @@ final class StreamingAudioCacheWriter {
                     }
                 }
                 let writer = StreamingAudioCacheWriter(file: file)
-                box = writer
+                box.writer = writer
                 return writer
             } catch {
                 try? await cache.discard(session)

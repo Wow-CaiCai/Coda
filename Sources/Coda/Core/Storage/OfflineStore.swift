@@ -1,9 +1,11 @@
 import Foundation
+import os.log
 
 /// Downloaded audio on disk plus the SQLite index that describes it. Every
 /// file arrives whole from a finished transfer, is verified in a staging
 /// directory and only then becomes playable.
 actor OfflineStore {
+    private static let log = Logger(subsystem: "wow.caicai.coda", category: "offline-store")
     static let shared = OfflineStore(directory: CodaPaths.applicationSupport.appendingPathComponent("Offline", isDirectory: true),
                                      publicDirectory: CodaPaths.publicDownloads)
 
@@ -121,16 +123,29 @@ actor OfflineStore {
             if existing.state == .complete {
                 if !existing.isTagged, let tagMetadata, tagMetadata.hasAnyMetadata {
                     let target = audioURL(existing)
-                    if let taggedByteCount = await AudioFileTagger.embedIfSupported(
+                    let taggedByteCount = await AudioFileTagger.embedIfSupported(
                         at: target,
                         descriptor: existing.descriptor,
                         metadata: tagMetadata
-                    ) {
-                        var updated = existing
+                    )
+                    guard var updated = try db.record(id: id), updated.state == .complete else {
+                        if let pending = try db.record(id: id), pending.state == .deleting,
+                           !leases.values.contains(id), !validating.contains(id) {
+                            try? removeFiles(pending)
+                            try? db.remove(id: id)
+                        }
+                        throw CancellationError()
+                    }
+                    if let taggedByteCount {
                         updated.storedByteCount = taggedByteCount
                         updated.isTagged = true
-                        updated.verifiedModificationDate = try? target.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                        try? db.save(updated)
+                        updated.verifiedModificationDate = try? audioURL(updated).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                        do {
+                            try db.save(updated)
+                        } catch {
+                            Self.log.error("Failed to save tagged metadata state for \(id, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                            throw error
+                        }
                     }
                 }
                 return
@@ -582,7 +597,14 @@ actor OfflineStore {
         let ext = descriptor.identity.format.rawValue
         let rawBase = Self.sanitizeFileName(preferredBaseName ?? "")
         let base = rawBase.isEmpty ? "track-\(descriptor.identity.trackID)" : rawBase
-        let claimed = Set(((try? db.allRecords()) ?? [])
+        let allRecords: [OfflineAudioRecord]
+        do {
+            allRecords = try db.allRecords()
+        } catch {
+            Self.log.error("Failed to read offline records while generating unique file name: \(error.localizedDescription, privacy: .public)")
+            allRecords = []
+        }
+        let claimed = Set(allRecords
             .filter { $0.id != excludingID }
             .compactMap { $0.fileName?.lowercased() })
         var suffix = 1

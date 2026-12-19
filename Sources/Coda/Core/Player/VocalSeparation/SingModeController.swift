@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreML
+import CVocalRingBuffer
 import Foundation
 #if os(iOS)
 import UIKit
@@ -86,6 +87,7 @@ final class SingModeController: ObservableObject {
     private var cachedModel: MLModel?
     #if os(iOS)
     private var memoryWarningObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
     #endif
 
     private init() {
@@ -96,8 +98,22 @@ final class SingModeController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isSingModeEnabled else { return }
-                self.evictCachedModel()
+                guard let self else { return }
+                if !self.isSingModeEnabled || self.pipeline?.isUsingCompletedCache == true {
+                    self.evictCachedModel()
+                }
+            }
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.isSingModeEnabled || self.pipeline?.isUsingCompletedCache == true {
+                    self.evictCachedModel()
+                }
             }
         }
         #endif
@@ -258,8 +274,16 @@ final class SingModeController: ObservableObject {
 
         activationTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let modelToUse: MLModel
-                if let reusableModel {
+                let hasCompletedCache = VocalStemCache.hasCompletedCache(
+                    for: fileURL,
+                    modelVersion: spec.version,
+                    sampleRate: spec.sampleRate
+                )
+                let modelToUse: MLModel?
+                if hasCompletedCache {
+                    // Whole-track stem cache already exists on disk: skip loading CoreML weights.
+                    modelToUse = nil
+                } else if let reusableModel {
                     modelToUse = reusableModel
                 } else {
                     // Strictly CPU + Neural Engine: NEVER GPU (prevents iOS background crash
@@ -271,14 +295,39 @@ final class SingModeController: ObservableObject {
 
                 try Task.checkCancellation()
 
-                let newPipeline = try VocalSeparationPipeline(
-                    sourceURL: fileURL,
-                    model: modelToUse,
-                    spec: spec,
-                    outputSampleRate: outputRate,
-                    initialVocalGain: initialGain
-                )
+                var resolvedModel = modelToUse
+                let newPipeline: VocalSeparationPipeline
+                do {
+                    newPipeline = try VocalSeparationPipeline(
+                        sourceURL: fileURL,
+                        model: resolvedModel,
+                        spec: spec,
+                        outputSampleRate: outputRate,
+                        initialVocalGain: initialGain
+                    )
+                } catch VocalSeparationPipeline.PipelineError.failedToLoadModel(_) where hasCompletedCache && resolvedModel == nil {
+                    try Task.checkCancellation()
+                    // Rare fallback if header check passed but totalFrames changed on disk.
+                    let fallbackModel: MLModel
+                    if let reusableModel {
+                        fallbackModel = reusableModel
+                    } else {
+                        let config = MLModelConfiguration()
+                        config.computeUnits = .cpuAndNeuralEngine
+                        fallbackModel = try MLModel(contentsOf: compiledURL, configuration: config)
+                    }
+                    try Task.checkCancellation()
+                    resolvedModel = fallbackModel
+                    newPipeline = try VocalSeparationPipeline(
+                        sourceURL: fileURL,
+                        model: fallbackModel,
+                        spec: spec,
+                        outputSampleRate: outputRate,
+                        initialVocalGain: initialGain
+                    )
+                }
 
+                let modelToCache = resolvedModel
                 await MainActor.run { [weak self] in
                     guard let self,
                           self.activationToken == token,
@@ -289,8 +338,10 @@ final class SingModeController: ObservableObject {
                         return
                     }
 
-                    self.cachedModelURL = compiledURL
-                    self.cachedModel = modelToUse
+                    if let modelToCache {
+                        self.cachedModelURL = compiledURL
+                        self.cachedModel = modelToCache
+                    }
                     self.activationTask = nil
 
                     newPipeline.onStatusChange = { [weak self] isActive, errorMessage in
@@ -331,10 +382,13 @@ final class SingModeController: ObservableObject {
         if let dyingPipeline = pipeline {
             dyingPipeline.stop()
             pipeline = nil
-            // Keep the C ring buffer alive past any in-flight ~10-23ms audio render slice
-            // before `deinit` calls `vocal_ring_buffer_destroy`.
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(150)) {
-                _ = dyingPipeline
+            // Wait off the main thread for a 2-epoch RCU quiescent point so no in-flight
+            // render callback can still observe the detached C ring buffer before ARC
+            // releases `dyingPipeline` (whose `deinit` destroys it).
+            DispatchQueue.global(qos: .utility).async {
+                withExtendedLifetime(dyingPipeline) {
+                    vocal_render_wait_quiescent()
+                }
             }
         }
         activeSourceURL = nil

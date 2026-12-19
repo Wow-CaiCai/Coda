@@ -801,19 +801,23 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 maskLayer.frame = bounds
+                if maskLayer.locations == nil {
+                    let trailingStop = Double(max(0.08, 1 - min(0.14, 14 / max(clipW, 1))))
+                    maskLayer.locations = [0, 0, NSNumber(value: trailingStop), 1]
+                }
                 CATransaction.commit()
                 if layer.mask !== maskLayer { layer.mask = maskLayer }
             } else {
                 strip.frame = CGRect(x: 0, y: 0, width: clipW, height: h)
-                strip.layer.removeAnimation(forKey: "marquee.scroll")
-                maskLayer.removeAnimation(forKey: "marquee.mask")
+                strip.layer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.scrollKey)
+                maskLayer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.maskKey)
                 if layer.mask != nil { layer.mask = nil }
             }
         }
 
         func stopAnimation() {
-            strip.layer.removeAnimation(forKey: "marquee.scroll")
-            maskLayer.removeAnimation(forKey: "marquee.mask")
+            strip.layer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.scrollKey)
+            maskLayer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.maskKey)
             if overflows {
                 let trailingStop = Double(max(0.08, 1 - min(0.14, 14 / max(bounds.width, 1))))
                 CATransaction.begin()
@@ -824,81 +828,39 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         }
 
         func startAnimation(pauseDuration: Double, totalDuration: Double) {
-            strip.layer.removeAnimation(forKey: "marquee.scroll")
-            maskLayer.removeAnimation(forKey: "marquee.mask")
+            strip.layer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.scrollKey)
+            maskLayer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.maskKey)
             guard overflows, totalDuration > 0 else { return }
 
             let rowScrollDuration = scrollDuration
             guard rowScrollDuration > 0 else { return }
-            let distance = measuredWidth + gap
-            let pauseEnd = min(0.99, max(0.0, pauseDuration / totalDuration))
-            let scrollEnd = min(1.0, max(pauseEnd + 0.001, (pauseDuration + rowScrollDuration) / totalDuration))
-            let waitsAtEnd = scrollEnd < 0.999
-
-            let scroll = CAKeyframeAnimation(keyPath: "transform.translation.x")
-            if waitsAtEnd {
-                scroll.values = [0, 0, -distance, -distance]
-                scroll.keyTimes = [0, NSNumber(value: pauseEnd), NSNumber(value: scrollEnd), 1]
-                scroll.timingFunctions = [
-                    CAMediaTimingFunction(name: .linear),
-                    CAMediaTimingFunction(name: .linear),
-                    CAMediaTimingFunction(name: .linear),
-                ]
-            } else {
-                scroll.values = [0, 0, -distance]
-                scroll.keyTimes = [0, NSNumber(value: pauseEnd), 1]
-                scroll.timingFunctions = [
-                    CAMediaTimingFunction(name: .linear),
-                    CAMediaTimingFunction(name: .linear),
-                ]
-            }
-            scroll.duration = totalDuration
-            scroll.repeatCount = .infinity
-            scroll.isRemovedOnCompletion = false
-            strip.layer.add(scroll, forKey: "marquee.scroll")
-
-            let leadingFade = Double(min(0.10, 10 / max(bounds.width, 1)))
-            let trailingStop = Double(max(0.08, 1 - min(0.14, 14 / max(bounds.width, 1))))
-            let ramp = min(0.18 / totalDuration, (scrollEnd - pauseEnd) * 0.2)
-            let restLocations: [NSNumber] = [0, 0, NSNumber(value: trailingStop), 1]
-            let activeLocations: [NSNumber] = [0, NSNumber(value: leadingFade), NSNumber(value: trailingStop), 1]
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             maskLayer.frame = bounds
-            maskLayer.locations = restLocations
             CATransaction.commit()
             if layer.mask !== maskLayer { layer.mask = maskLayer }
 
-            let maskAnim = CAKeyframeAnimation(keyPath: "locations")
-            if waitsAtEnd {
-                maskAnim.values = [
-                    restLocations, restLocations, activeLocations, activeLocations, restLocations, restLocations,
-                ]
-                maskAnim.keyTimes = [
-                    0,
-                    NSNumber(value: pauseEnd),
-                    NSNumber(value: min(scrollEnd, pauseEnd + ramp)),
-                    NSNumber(value: max(pauseEnd, scrollEnd - ramp)),
-                    NSNumber(value: scrollEnd),
-                    1,
-                ]
-            } else {
-                maskAnim.values = [
-                    restLocations, restLocations, activeLocations, activeLocations, restLocations,
-                ]
-                maskAnim.keyTimes = [
-                    0,
-                    NSNumber(value: pauseEnd),
-                    NSNumber(value: min(1.0, pauseEnd + ramp)),
-                    NSNumber(value: max(pauseEnd, 1.0 - ramp)),
-                    1,
-                ]
-            }
-            maskAnim.duration = totalDuration
-            maskAnim.repeatCount = .infinity
-            maskAnim.isRemovedOnCompletion = false
-            maskLayer.add(maskAnim, forKey: "marquee.mask")
+            let spec = MarqueeAnimationSpec(
+                resetKey: text,
+                containerWidth: bounds.width,
+                rowHeight: max(bounds.height, 16),
+                contentWidth: measuredWidth,
+                gap: gap,
+                pauseDuration: pauseDuration,
+                rowScrollDuration: rowScrollDuration,
+                totalDuration: totalDuration,
+                cycleStartTime: CACurrentMediaTime()
+            )
+            MarqueeCoreAnimationBuilder.apply(
+                spec: spec,
+                to: strip.layer,
+                maskLayer: maskLayer,
+                maxLeadingFade: 0.10,
+                leadingFadeWidth: 10,
+                maxTrailingFade: 0.14,
+                trailingFadeWidth: 14
+            )
         }
     }
 
@@ -942,6 +904,11 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError() }
 
+        deinit {
+            imageTask?.cancel()
+            marqueeWorkItem?.cancel()
+        }
+
         override func layoutSubviews() {
             super.layoutSubviews()
             let size = currentArtworkSize
@@ -970,12 +937,15 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         }
 
         func configure(track: MiniPlayerTrackSnapshot, artworkSize: CGFloat) {
+            let textChanged = titleLine.text != track.name || artistLine.text != track.artistNames
+            let sizeChanged = currentArtworkSize != artworkSize
             currentArtworkSize = artworkSize
             titleLine.text = track.name
             artistLine.text = track.artistNames
-            setNeedsLayout()
-            layoutIfNeeded()
-            scheduleMarqueeIfNeeded()
+            if textChanged || sizeChanged {
+                setNeedsLayout()
+                scheduleMarqueeIfNeeded()
+            }
 
             let url = track.picUrl?.resizedImageURL(128)
             if url != loadedURL {
@@ -1001,7 +971,6 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             artistLine.text = track.artistNames
             isMarqueePaused = false
             setNeedsLayout()
-            layoutIfNeeded()
             scheduleMarqueeIfNeeded()
         }
 
@@ -1026,6 +995,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.isMarqueePaused else { return }
+                self.layoutIfNeeded()
                 self.titleLine.layoutIfNeeded()
                 self.artistLine.layoutIfNeeded()
                 let titleDuration = self.titleLine.scrollDuration
@@ -1208,6 +1178,7 @@ struct LandscapeChromeBar: View {
     /// page in a still transaction once its picture is held, which left the right
     /// capsule's pill jumping late while the left one slid.
     @State private var chosen: LandscapeShortcut?
+    @State private var chosenGeneration = 0
     @StateObject private var leadingEngine = LiquidGlassTabBarEngine()
     @StateObject private var trailingEngine = LiquidGlassTabBarEngine()
     /// The scheme each capsule's glass currently gives its content.
@@ -1283,11 +1254,13 @@ struct LandscapeChromeBar: View {
 
     private func choose(_ item: LandscapeShortcut) {
         chosen = item
+        chosenGeneration &+= 1
+        let generation = chosenGeneration
         // A turn later, so the pill's first frames are committed before the page work.
         DispatchQueue.main.async { onSelect(item) }
         // A choice that opens nothing (云盘 asking for a login first) hands back to the page.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            if chosen == item { chosen = nil }
+            if chosenGeneration == generation, chosen == item { chosen = nil }
         }
     }
 

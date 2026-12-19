@@ -1,13 +1,20 @@
 #include "VocalRingBuffer.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define VOCAL_RB_SNAPSHOT_CAP 4096u
-#define VOCAL_RB_SEEK_FADE_IN_FRAMES 1024u
-#define VOCAL_RB_GAIN_SMOOTH_ALPHA 0.005f
+
+// Global 2-epoch lock-free RCU quiescent-state tracking for VocalRenderSlot.
+// Audio render threads and the main thread NEVER acquire `g_reclaim_mutex`.
+static _Atomic uint64_t g_render_epoch = 0;
+static _Atomic uint32_t g_epoch_users[2] = {0, 0};
+static pthread_mutex_t g_reclaim_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 struct VocalRingBuffer {
     uint32_t capacity;
@@ -26,9 +33,11 @@ struct VocalRingBuffer {
     _Atomic uint64_t resetReadFloor;
 
     // Stream frame coordinate corresponding to logical index 0 after the latest reset.
-    // Set by the producer when writing the first block of a generation (anchorValid == 1).
+    // Set by the producer when writing the first block of a generation (anchorValid == 1
+    // and anchorGeneration == generationID).
     _Atomic int64_t anchorStreamFrame;
     _Atomic uint64_t anchorLogicalPos;
+    _Atomic uint64_t anchorGeneration;
     _Atomic bool anchorValid;
 
     // Reset handshake: producer/control requests reset by bumping resetRequested;
@@ -41,8 +50,8 @@ struct VocalRingBuffer {
     // Control atomics
     _Atomic float targetVocalGain;
     _Atomic bool mixEnabled;
-    _Atomic bool seekMute;
-    _Atomic uint32_t seekMuteBudget;
+    // Packed 64-bit control word: high 32 bits = monotonic version, low 32 bits = budget frames (0 = off).
+    _Atomic uint64_t seekMuteControl;
     _Atomic int64_t armStartFrame;
     _Atomic uint32_t underrunRecoveryFrames;
     _Atomic int32_t state;
@@ -51,6 +60,7 @@ struct VocalRingBuffer {
 
     // Render-thread-only DSP smoothing state
     float currentVocalGain;
+    float gainSmoothAlpha;
     float wetMix; // 0.0 = pure bypass, 1.0 = pure separated mix
     float lastSepL;
     float lastSepR;
@@ -58,6 +68,9 @@ struct VocalRingBuffer {
     float lastOutR;
     float seekMuteGain;
     float seekMuteFadeStep;
+    uint32_t appliedSeekMuteVersion;
+    bool localSeekMuted;
+    uint32_t localSeekMuteBudget;
     float crossfadeInStep;
     float crossfadeOutStep;
     float underrunFadeStep;
@@ -65,11 +78,12 @@ struct VocalRingBuffer {
     uint32_t seekFadeTotal;
 
     // Lock-free one-shot bypass snapshot for encoder-delay cross-correlation
-    // 0 = idle, 1 = requested, 2 = writing, 3 = ready
+    // 0 = idle, 1 = requested, 2 = writing, 3 = ready, 4 = configuring, 5 = reading
     _Atomic int32_t snapshotState;
     _Atomic uint32_t snapshotTargetFrames;
     _Atomic uint32_t snapshotCapturedFrames;
     _Atomic int64_t snapshotStartFrame;
+    _Atomic uint64_t snapshotGen;
     float snapshotMono[VOCAL_RB_SNAPSHOT_CAP];
 };
 
@@ -80,8 +94,9 @@ static inline float clampf_unit(float x) {
 }
 
 static inline float cosine_blend(float t) {
-    float c = clampf_unit(t);
-    return 0.5f * (1.0f - cosf(c * (float)M_PI));
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    return 0.5f * (1.0f - cosf(t * (float)M_PI));
 }
 
 VocalRingBuffer *vocal_ring_buffer_create(uint32_t capacityFrames, double sampleRate) {
@@ -110,6 +125,7 @@ VocalRingBuffer *vocal_ring_buffer_create(uint32_t capacityFrames, double sample
     atomic_init(&rb->resetReadFloor, 0);
     atomic_init(&rb->anchorStreamFrame, 0);
     atomic_init(&rb->anchorLogicalPos, 0);
+    atomic_init(&rb->anchorGeneration, 0);
     atomic_init(&rb->anchorValid, false);
 
     atomic_init(&rb->generationID, 1);
@@ -121,8 +137,7 @@ VocalRingBuffer *vocal_ring_buffer_create(uint32_t capacityFrames, double sample
     float defaultGain = powf(10.0f, (-26.0f + 26.0f * 0.25f) / 20.0f);
     atomic_init(&rb->targetVocalGain, defaultGain);
     atomic_init(&rb->mixEnabled, false);
-    atomic_init(&rb->seekMute, false);
-    atomic_init(&rb->seekMuteBudget, 0);
+    atomic_init(&rb->seekMuteControl, 0);
     atomic_init(&rb->armStartFrame, -1);
     atomic_init(&rb->underrunRecoveryFrames, (uint32_t)(sampleRate * 2.0));
     atomic_init(&rb->state, VOCAL_MIXER_BYPASS);
@@ -130,10 +145,14 @@ VocalRingBuffer *vocal_ring_buffer_create(uint32_t capacityFrames, double sample
     atomic_init(&rb->consumedFrame, 0);
 
     rb->currentVocalGain = defaultGain;
+    rb->gainSmoothAlpha = 1.0f - expf(-1.0f / fmaxf(1.0f, (float)(sampleRate * 0.005)));
     rb->wetMix = 0.0f;
     rb->lastOutL = 0.0f;
     rb->lastOutR = 0.0f;
     rb->seekMuteGain = 1.0f;
+    rb->appliedSeekMuteVersion = 0;
+    rb->localSeekMuted = false;
+    rb->localSeekMuteBudget = 0;
     // 15ms click-free fade-out into seek mute, 120ms musical cosine fade-in on seek resume,
     // 50ms cold-start crossfade in, 35ms fade out, 20ms underrun fallback
     rb->seekMuteFadeStep = 1.0f / fmaxf(1.0f, (float)(sampleRate * 0.015));
@@ -147,6 +166,7 @@ VocalRingBuffer *vocal_ring_buffer_create(uint32_t capacityFrames, double sample
     atomic_init(&rb->snapshotTargetFrames, 0);
     atomic_init(&rb->snapshotCapturedFrames, 0);
     atomic_init(&rb->snapshotStartFrame, 0);
+    atomic_init(&rb->snapshotGen, 0);
 
     return rb;
 }
@@ -174,10 +194,33 @@ uint64_t vocal_ring_buffer_reset(VocalRingBuffer *rb, bool applyFadeIn) {
     uint64_t w = atomic_load_explicit(&rb->writePos, memory_order_acquire);
     atomic_store_explicit(&rb->resetReadFloor, w, memory_order_release);
     atomic_store_explicit(&rb->anchorValid, false, memory_order_release);
+    atomic_store_explicit(&rb->anchorGeneration, 0, memory_order_release);
     atomic_store_explicit(&rb->underrunFlag, false, memory_order_release);
     atomic_store_explicit(&rb->pendingSeekFadeIn, applyFadeIn, memory_order_release);
     atomic_fetch_add_explicit(&rb->resetVersion, 1, memory_order_acq_rel);
+
+    // Discard any stale ready bypass snapshot from the previous generation.
+    int32_t ready = 3;
+    atomic_compare_exchange_strong_explicit(
+        &rb->snapshotState, &ready, 0, memory_order_acq_rel, memory_order_relaxed
+    );
     return nextGen;
+}
+
+static inline void vocal_ring_buffer_publish_seek_mute(VocalRingBuffer *rb, uint32_t budget) {
+    uint64_t old = atomic_load_explicit(&rb->seekMuteControl, memory_order_relaxed);
+    for (;;) {
+        uint32_t nextVer = ((uint32_t)(old >> 32)) + 1u;
+        uint64_t desired = (((uint64_t)nextVer) << 32) | (uint64_t)budget;
+        if (atomic_compare_exchange_weak_explicit(
+                &rb->seekMuteControl,
+                &old,
+                desired,
+                memory_order_acq_rel,
+                memory_order_relaxed)) {
+            return;
+        }
+    }
 }
 
 uint64_t vocal_ring_buffer_generation(const VocalRingBuffer *rb) {
@@ -196,19 +239,17 @@ void vocal_ring_buffer_set_enabled(VocalRingBuffer *rb, bool enabled) {
     atomic_store_explicit(&rb->mixEnabled, enabled, memory_order_release);
     if (!enabled) {
         atomic_store_explicit(&rb->armStartFrame, -1, memory_order_release);
-        atomic_store_explicit(&rb->seekMute, false, memory_order_release);
-        atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
+        vocal_ring_buffer_publish_seek_mute(rb, 0);
     }
 }
 
 void vocal_ring_buffer_set_seek_mute(VocalRingBuffer *rb, bool muted) {
     if (muted) {
         uint32_t budget = (uint32_t)(rb->sampleRate * 1.5);
-        atomic_store_explicit(&rb->seekMuteBudget, budget, memory_order_relaxed);
-        atomic_store_explicit(&rb->seekMute, true, memory_order_release);
+        if (budget == 0) budget = 1;
+        vocal_ring_buffer_publish_seek_mute(rb, budget);
     } else {
-        atomic_store_explicit(&rb->seekMute, false, memory_order_release);
-        atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
+        vocal_ring_buffer_publish_seek_mute(rb, 0);
     }
 }
 
@@ -236,12 +277,21 @@ uint32_t vocal_ring_buffer_available_write(const VocalRingBuffer *rb) {
 }
 
 int64_t vocal_ring_buffer_read_frame_index(const VocalRingBuffer *rb) {
+    uint64_t currentGen = atomic_load_explicit(&rb->generationID, memory_order_acquire);
     if (!atomic_load_explicit(&rb->anchorValid, memory_order_acquire)) {
+        return -1;
+    }
+    if (atomic_load_explicit(&rb->anchorGeneration, memory_order_acquire) != currentGen) {
         return -1;
     }
     uint64_t r = effective_read_pos(rb);
     uint64_t anchorPos = atomic_load_explicit(&rb->anchorLogicalPos, memory_order_acquire);
     int64_t anchorFrame = atomic_load_explicit(&rb->anchorStreamFrame, memory_order_acquire);
+    if (!atomic_load_explicit(&rb->anchorValid, memory_order_acquire)
+        || atomic_load_explicit(&rb->anchorGeneration, memory_order_acquire) != currentGen
+        || atomic_load_explicit(&rb->generationID, memory_order_acquire) != currentGen) {
+        return -1;
+    }
     return anchorFrame + (int64_t)(r - anchorPos);
 }
 
@@ -282,9 +332,14 @@ uint32_t vocal_ring_buffer_write(
     uint32_t toWrite = frameCount < freeFrames ? frameCount : freeFrames;
 
     // Establish stream-frame anchor on first write after a reset.
-    if (!atomic_load_explicit(&rb->anchorValid, memory_order_acquire)) {
+    if (!atomic_load_explicit(&rb->anchorValid, memory_order_acquire)
+        || atomic_load_explicit(&rb->anchorGeneration, memory_order_acquire) != expectedGeneration) {
         atomic_store_explicit(&rb->anchorStreamFrame, startFrame, memory_order_relaxed);
         atomic_store_explicit(&rb->anchorLogicalPos, w, memory_order_relaxed);
+        atomic_store_explicit(&rb->anchorGeneration, expectedGeneration, memory_order_release);
+        if (atomic_load_explicit(&rb->generationID, memory_order_acquire) != expectedGeneration) {
+            return 0;
+        }
         atomic_store_explicit(&rb->anchorValid, true, memory_order_release);
     }
 
@@ -317,6 +372,20 @@ uint32_t vocal_ring_buffer_write(
 void vocal_ring_buffer_request_bypass_snapshot(VocalRingBuffer *rb, uint32_t maxFrames) {
     uint32_t capped = maxFrames > VOCAL_RB_SNAPSHOT_CAP ? VOCAL_RB_SNAPSHOT_CAP : maxFrames;
     if (capped == 0) return;
+
+    // Only transition from idle (0) or ready (3) through configuring (4) so we never
+    // overwrite snapshot metadata while the render thread is writing (2) or pending (1).
+    int32_t expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &rb->snapshotState, &expected, 4, memory_order_acq_rel, memory_order_relaxed)) {
+        if (expected != 3) {
+            return;
+        }
+        if (!atomic_compare_exchange_strong_explicit(
+                &rb->snapshotState, &expected, 4, memory_order_acq_rel, memory_order_relaxed)) {
+            return;
+        }
+    }
     atomic_store_explicit(&rb->snapshotTargetFrames, capped, memory_order_relaxed);
     atomic_store_explicit(&rb->snapshotCapturedFrames, 0, memory_order_relaxed);
     atomic_store_explicit(&rb->snapshotState, 1, memory_order_release);
@@ -328,10 +397,24 @@ uint32_t vocal_ring_buffer_read_bypass_snapshot(
     uint32_t outCapacity,
     int64_t *outStartFrame
 ) {
-    if (atomic_load_explicit(&rb->snapshotState, memory_order_acquire) != 3) {
+    if (!rb || !outMono || !outStartFrame) {
+        return 0;
+    }
+    int32_t expected = 3;
+    if (!atomic_compare_exchange_strong_explicit(
+            &rb->snapshotState, &expected, 5, memory_order_acq_rel, memory_order_relaxed)) {
+        return 0;
+    }
+    uint64_t currentGen = atomic_load_explicit(&rb->generationID, memory_order_acquire);
+    uint64_t snapGen = atomic_load_explicit(&rb->snapshotGen, memory_order_acquire);
+    if (snapGen != currentGen) {
+        atomic_store_explicit(&rb->snapshotState, 0, memory_order_release);
         return 0;
     }
     uint32_t captured = atomic_load_explicit(&rb->snapshotCapturedFrames, memory_order_acquire);
+    if (captured > VOCAL_RB_SNAPSHOT_CAP) {
+        captured = VOCAL_RB_SNAPSHOT_CAP;
+    }
     uint32_t toCopy = captured < outCapacity ? captured : outCapacity;
     if (toCopy > 0) {
         memcpy(outMono, rb->snapshotMono, toCopy * sizeof(float));
@@ -346,17 +429,24 @@ static inline void capture_bypass_snapshot_if_requested(
     const float *interleavedBypassPCM,
     uint32_t frameCount,
     uint32_t channelCount,
-    int64_t streamStartFrame
+    int64_t streamStartFrame,
+    uint64_t reqReset
 ) {
     int32_t st = atomic_load_explicit(&rb->snapshotState, memory_order_acquire);
     if (st != 1 && st != 2) return;
 
+    uint64_t currentGen = atomic_load_explicit(&rb->generationID, memory_order_acquire);
     uint32_t target = atomic_load_explicit(&rb->snapshotTargetFrames, memory_order_relaxed);
     uint32_t captured = atomic_load_explicit(&rb->snapshotCapturedFrames, memory_order_relaxed);
     if (st == 1) {
+        atomic_store_explicit(&rb->snapshotGen, currentGen, memory_order_relaxed);
         atomic_store_explicit(&rb->snapshotStartFrame, streamStartFrame, memory_order_relaxed);
         atomic_store_explicit(&rb->snapshotState, 2, memory_order_relaxed);
         captured = 0;
+    } else if (atomic_load_explicit(&rb->snapshotGen, memory_order_relaxed) != currentGen) {
+        atomic_store_explicit(&rb->snapshotCapturedFrames, 0, memory_order_relaxed);
+        atomic_store_explicit(&rb->snapshotState, 0, memory_order_release);
+        return;
     }
 
     uint32_t remaining = target > captured ? (target - captured) : 0;
@@ -373,6 +463,13 @@ static inline void capture_bypass_snapshot_if_requested(
     }
 
     captured += toTake;
+    if (atomic_load_explicit(&rb->resetVersion, memory_order_acquire) != reqReset
+        || atomic_load_explicit(&rb->generationID, memory_order_acquire) != currentGen) {
+        atomic_store_explicit(&rb->snapshotCapturedFrames, 0, memory_order_relaxed);
+        atomic_store_explicit(&rb->snapshotState, 0, memory_order_release);
+        return;
+    }
+
     atomic_store_explicit(&rb->snapshotCapturedFrames, captured, memory_order_relaxed);
     if (captured >= target) {
         atomic_store_explicit(&rb->snapshotState, 3, memory_order_release);
@@ -391,10 +488,11 @@ bool vocal_ring_buffer_process_interleaved(
     }
 
     atomic_store_explicit(&rb->consumedFrame, streamStartFrame + (int64_t)frameCount, memory_order_release);
-    capture_bypass_snapshot_if_requested(rb, interleavedBypassPCM, frameCount, channelCount, streamStartFrame);
 
     // Acknowledge pending reset cleanly on the render thread (single writer of readPos).
     uint64_t reqReset = atomic_load_explicit(&rb->resetVersion, memory_order_acquire);
+    capture_bypass_snapshot_if_requested(rb, interleavedBypassPCM, frameCount, channelCount, streamStartFrame, reqReset);
+
     uint64_t ackReset = atomic_load_explicit(&rb->appliedResetVersion, memory_order_relaxed);
     uint64_t r = atomic_load_explicit(&rb->readPos, memory_order_relaxed);
     uint64_t resetFloor = atomic_load_explicit(&rb->resetReadFloor, memory_order_acquire);
@@ -411,6 +509,15 @@ bool vocal_ring_buffer_process_interleaved(
         atomic_store_explicit(&rb->state, VOCAL_MIXER_BYPASS, memory_order_release);
     }
 
+    // Pull latest packed seek-mute control word once per render callback (never written back by render thread).
+    uint64_t seekMuteCtrl = atomic_load_explicit(&rb->seekMuteControl, memory_order_acquire);
+    uint32_t reqSeekMuteVer = (uint32_t)(seekMuteCtrl >> 32);
+    if (reqSeekMuteVer != rb->appliedSeekMuteVersion) {
+        rb->appliedSeekMuteVersion = reqSeekMuteVer;
+        rb->localSeekMuteBudget = (uint32_t)(seekMuteCtrl & 0xFFFFFFFFu);
+        rb->localSeekMuted = (rb->localSeekMuteBudget > 0);
+    }
+
     bool enabled = atomic_load_explicit(&rb->mixEnabled, memory_order_acquire);
     float targetGain = atomic_load_explicit(&rb->targetVocalGain, memory_order_acquire);
 
@@ -420,13 +527,14 @@ bool vocal_ring_buffer_process_interleaved(
     if (!wantsSeparated && rb->wetMix <= 0.0001f) {
         rb->wetMix = 0.0f;
         rb->currentVocalGain = targetGain;
+        rb->seekMuteGain = 1.0f;
         atomic_store_explicit(&rb->state, VOCAL_MIXER_BYPASS, memory_order_release);
         // Apply any requested post-seek fade-in immediately rather than leaving it pending.
         if (rb->seekFadeRemaining > 0) {
             uint32_t fadeCount = rb->seekFadeRemaining < frameCount ? rb->seekFadeRemaining : frameCount;
             for (uint32_t i = 0; i < fadeCount; ++i) {
                 uint32_t done = rb->seekFadeTotal - rb->seekFadeRemaining;
-                float fade = (float)done / (float)rb->seekFadeTotal;
+                float fade = cosine_blend((float)done / (float)rb->seekFadeTotal);
                 for (uint32_t ch = 0; ch < channelCount; ++ch) {
                     interleavedBypassPCM[i * channelCount + ch] *= fade;
                 }
@@ -437,15 +545,36 @@ bool vocal_ring_buffer_process_interleaved(
     }
 
     // Check buffered separated frames and align readPos to streamStartFrame.
+    uint64_t currentGen = atomic_load_explicit(&rb->generationID, memory_order_acquire);
     bool anchorValid = atomic_load_explicit(&rb->anchorValid, memory_order_acquire);
+    uint64_t anchorGen = atomic_load_explicit(&rb->anchorGeneration, memory_order_acquire);
     uint64_t w = atomic_load_explicit(&rb->writePos, memory_order_acquire);
     uint64_t available = (w > r) ? (w - r) : 0;
 
     int64_t bufferHeadFrame = -1;
-    if (anchorValid) {
-        int64_t anchorFrame = atomic_load_explicit(&rb->anchorStreamFrame, memory_order_relaxed);
-        uint64_t anchorPos = atomic_load_explicit(&rb->anchorLogicalPos, memory_order_relaxed);
-        bufferHeadFrame = anchorFrame + (int64_t)(r - anchorPos);
+    if (anchorValid && anchorGen == currentGen) {
+        int64_t anchorFrame = atomic_load_explicit(&rb->anchorStreamFrame, memory_order_acquire);
+        uint64_t anchorPos = atomic_load_explicit(&rb->anchorLogicalPos, memory_order_acquire);
+        if (atomic_load_explicit(&rb->anchorValid, memory_order_acquire)
+            && atomic_load_explicit(&rb->anchorGeneration, memory_order_acquire) == currentGen
+            && atomic_load_explicit(&rb->generationID, memory_order_acquire) == currentGen) {
+            if (r < anchorPos) {
+                r = (anchorPos < w) ? anchorPos : w;
+                available = (w > r) ? (w - r) : 0;
+                if (atomic_load_explicit(&rb->resetVersion, memory_order_acquire) == reqReset) {
+                    atomic_store_explicit(&rb->readPos, r, memory_order_release);
+                }
+            }
+            if (r >= anchorPos) {
+                bufferHeadFrame = anchorFrame + (int64_t)(r - anchorPos);
+            } else {
+                anchorValid = false;
+            }
+        } else {
+            anchorValid = false;
+        }
+    } else {
+        anchorValid = false;
     }
 
     // If buffer head is behind streamStartFrame by a reasonable drift (not a wild seek jump),
@@ -457,7 +586,9 @@ bool vocal_ring_buffer_process_interleaved(
             r += skip;
             available -= skip;
             bufferHeadFrame += (int64_t)skip;
-            atomic_store_explicit(&rb->readPos, r, memory_order_release);
+            if (atomic_load_explicit(&rb->resetVersion, memory_order_acquire) == reqReset) {
+                atomic_store_explicit(&rb->readPos, r, memory_order_release);
+            }
         }
     }
 
@@ -479,14 +610,12 @@ bool vocal_ring_buffer_process_interleaved(
     }
 
     bool anyWetRendered = false;
-    bool seekMuted = wantsSeparated && atomic_load_explicit(&rb->seekMute, memory_order_acquire);
-    uint32_t seekMuteBudget = seekMuted ? atomic_load_explicit(&rb->seekMuteBudget, memory_order_relaxed) : 0;
 
     for (uint32_t i = 0; i < frameCount; ++i) {
         int64_t currentFrame = streamStartFrame + (int64_t)i;
 
         // One-pole low-pass gain smoothing
-        rb->currentVocalGain += (targetGain - rb->currentVocalGain) * VOCAL_RB_GAIN_SMOOTH_ALPHA;
+        rb->currentVocalGain += (targetGain - rb->currentVocalGain) * rb->gainSmoothAlpha;
 
         bool frameHasSeparated = false;
         float sepL = 0.0f;
@@ -504,22 +633,20 @@ bool vocal_ring_buffer_process_interleaved(
             frameHasSeparated = true;
         }
 
-        // During a Sing-mode seek, smoothly fade out previous output to silence over 10ms
+        // During a Sing-mode seek, smoothly fade out previous output to silence over 15ms
         // instead of hard-cutting (which causes a pop) or leaking original vocals, then snap
         // directly into wet mix with a click-free cosine fade-in once separated frames arrive.
-        if (seekMuted) {
+        if (wantsSeparated && rb->localSeekMuted) {
             bool pastArmFrame = (armFrame < 0) || (currentFrame >= armFrame);
             if (frameHasSeparated && pastArmFrame) {
-                seekMuted = false;
-                seekMuteBudget = 0;
-                atomic_store_explicit(&rb->seekMute, false, memory_order_release);
-                atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
+                rb->localSeekMuted = false;
+                rb->localSeekMuteBudget = 0;
                 rb->seekMuteGain = 1.0f;
                 rb->wetMix = 1.0f;
                 rb->seekFadeRemaining = rb->seekFadeTotal;
                 curState = VOCAL_MIXER_ACTIVE;
-            } else if (seekMuteBudget > 0) {
-                seekMuteBudget -= 1;
+            } else if (rb->localSeekMuteBudget > 0) {
+                rb->localSeekMuteBudget -= 1;
                 if (rb->seekMuteGain > 0.0f) {
                     rb->seekMuteGain -= rb->seekMuteFadeStep;
                     if (rb->seekMuteGain < 0.0f) rb->seekMuteGain = 0.0f;
@@ -543,9 +670,8 @@ bool vocal_ring_buffer_process_interleaved(
                 continue;
             } else {
                 // Safety valve expired: release mute cleanly back to bypass
-                seekMuted = false;
-                atomic_store_explicit(&rb->seekMute, false, memory_order_release);
-                atomic_store_explicit(&rb->seekMuteBudget, 0, memory_order_relaxed);
+                rb->localSeekMuted = false;
+                rb->localSeekMuteBudget = 0;
                 rb->seekMuteGain = 1.0f;
                 rb->seekFadeRemaining = rb->seekFadeTotal;
             }
@@ -639,9 +765,6 @@ bool vocal_ring_buffer_process_interleaved(
         rb->lastOutR = (channelCount >= 2) ? interleavedBypassPCM[i * channelCount + 1] : rb->lastOutL;
     }
 
-    if (seekMuted) {
-        atomic_store_explicit(&rb->seekMuteBudget, seekMuteBudget, memory_order_relaxed);
-    }
     if (atomic_load_explicit(&rb->resetVersion, memory_order_acquire) == reqReset) {
         atomic_store_explicit(&rb->readPos, r, memory_order_release);
     }
@@ -654,14 +777,14 @@ bool vocal_ring_buffer_process_interleaved(
 
 struct VocalRenderSlot {
     _Atomic(VocalRingBuffer *) buffer;
-    _Atomic bool activelyRendering;
+    _Atomic(VocalRingBuffer *) activelyRenderingBuffer;
 };
 
 VocalRenderSlot *vocal_render_slot_create(void) {
     VocalRenderSlot *slot = (VocalRenderSlot *)calloc(1, sizeof(VocalRenderSlot));
     if (!slot) return NULL;
     atomic_init(&slot->buffer, NULL);
-    atomic_init(&slot->activelyRendering, false);
+    atomic_init(&slot->activelyRenderingBuffer, NULL);
     return slot;
 }
 
@@ -672,15 +795,44 @@ void vocal_render_slot_destroy(VocalRenderSlot *slot) {
 
 void vocal_render_slot_set_buffer(VocalRenderSlot *slot, VocalRingBuffer *rb) {
     if (!slot) return;
-    atomic_store_explicit(&slot->buffer, rb, memory_order_release);
-    if (!rb) {
-        atomic_store_explicit(&slot->activelyRendering, false, memory_order_release);
+    VocalRingBuffer *oldRb = atomic_exchange_explicit(&slot->buffer, rb, memory_order_seq_cst);
+    if (oldRb != rb) {
+        atomic_store_explicit(&slot->activelyRenderingBuffer, NULL, memory_order_seq_cst);
     }
 }
 
 bool vocal_render_slot_is_actively_rendering(const VocalRenderSlot *slot) {
     if (!slot) return false;
-    return atomic_load_explicit(&slot->activelyRendering, memory_order_acquire);
+    VocalRingBuffer *cur = atomic_load_explicit(&slot->buffer, memory_order_acquire);
+    if (!cur) return false;
+    return atomic_load_explicit(&slot->activelyRenderingBuffer, memory_order_acquire) == cur;
+}
+
+void vocal_render_wait_quiescent(void) {
+    pthread_mutex_lock(&g_reclaim_mutex);
+    for (int pass = 0; pass < 2; ++pass) {
+        uint64_t prev = atomic_fetch_add_explicit(&g_render_epoch, 1, memory_order_seq_cst);
+        uint64_t oldParity = prev & 1u;
+        uint32_t spins = 0;
+        long sleepNs = 1000000L; // 1ms
+        const long maxSleepNs = 10000000L; // 10ms
+        while (atomic_load_explicit(&g_epoch_users[oldParity], memory_order_seq_cst) > 0) {
+            if (spins < 16) {
+                spins += 1;
+                sched_yield();
+                continue;
+            }
+            struct timespec sleepSpec = { .tv_sec = 0, .tv_nsec = sleepNs };
+            nanosleep(&sleepSpec, NULL);
+            if (sleepNs < maxSleepNs) {
+                sleepNs *= 2;
+                if (sleepNs > maxSleepNs) {
+                    sleepNs = maxSleepNs;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_reclaim_mutex);
 }
 
 bool vocal_render_slot_process_interleaved(
@@ -691,13 +843,18 @@ bool vocal_render_slot_process_interleaved(
     int64_t streamStartFrame
 ) {
     if (!slot) return false;
-    VocalRingBuffer *rb = atomic_load_explicit(&slot->buffer, memory_order_acquire);
+    uint64_t ep = atomic_load_explicit(&g_render_epoch, memory_order_acquire) & 1u;
+    atomic_fetch_add_explicit(&g_epoch_users[ep], 1, memory_order_seq_cst);
+
+    VocalRingBuffer *rb = atomic_load_explicit(&slot->buffer, memory_order_seq_cst);
     if (!rb) {
-        if (atomic_load_explicit(&slot->activelyRendering, memory_order_relaxed)) {
-            atomic_store_explicit(&slot->activelyRendering, false, memory_order_release);
+        if (atomic_load_explicit(&slot->activelyRenderingBuffer, memory_order_relaxed) != NULL) {
+            atomic_store_explicit(&slot->activelyRenderingBuffer, NULL, memory_order_release);
         }
+        atomic_fetch_sub_explicit(&g_epoch_users[ep], 1, memory_order_release);
         return false;
     }
+
     bool active = vocal_ring_buffer_process_interleaved(
         rb,
         interleavedBypassPCM,
@@ -705,8 +862,14 @@ bool vocal_render_slot_process_interleaved(
         channelCount,
         streamStartFrame
     );
-    if (atomic_load_explicit(&slot->activelyRendering, memory_order_relaxed) != active) {
-        atomic_store_explicit(&slot->activelyRendering, active, memory_order_release);
+
+    VocalRingBuffer *activeTarget = (active && atomic_load_explicit(&slot->buffer, memory_order_acquire) == rb)
+        ? rb
+        : NULL;
+    if (atomic_load_explicit(&slot->activelyRenderingBuffer, memory_order_relaxed) != activeTarget) {
+        atomic_store_explicit(&slot->activelyRenderingBuffer, activeTarget, memory_order_release);
     }
+
+    atomic_fetch_sub_explicit(&g_epoch_users[ep], 1, memory_order_release);
     return active;
 }

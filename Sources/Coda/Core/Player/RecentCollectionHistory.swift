@@ -212,11 +212,21 @@ final class RecentCollectionHistory: ObservableObject {
 
     private nonisolated static func read(_ file: URL) -> [RecentCollectionItem] {
         guard let data = try? Data(contentsOf: file) else { return [] }
-        guard let decoded = try? JSONDecoder().decode([RecentCollectionItem].self, from: data) else {
-            log.error("The saved recent collections file is damaged; starting over")
+        do {
+            let decoded = try JSONDecoder().decode([RecentCollectionItem].self, from: data)
+            return Array(decoded.prefix(limit))
+        } catch {
+            log.error("The saved recent collections file is damaged (\(error.localizedDescription, privacy: .public)); backing up to .corrupt and starting over")
+            let backupURL = file.appendingPathExtension("corrupt")
+            let fm = FileManager.default
+            try? fm.removeItem(at: backupURL)
+            do {
+                try fm.moveItem(at: file, to: backupURL)
+            } catch {
+                log.error("Failed to back up damaged recent collections file: \(error.localizedDescription, privacy: .public)")
+            }
             return []
         }
-        return Array(decoded.prefix(limit))
     }
 
     private func save() {

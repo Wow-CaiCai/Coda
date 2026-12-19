@@ -7,7 +7,6 @@ import SwiftUI
 struct KaraokeGlyphRenderer {
     struct Tile {
         let image: CGImage
-        var glowImage: CGImage?
         let rect: CGRect
         let timings: [LyricTimingTextAttribute]
         /// Outside this span the glyph is wholly unsung or wholly settled.
@@ -19,7 +18,6 @@ struct KaraokeGlyphRenderer {
 
         init(image: CGImage, rect: CGRect, timings: [LyricTimingTextAttribute]) {
             self.image = image
-            self.glowImage = nil
             self.rect = rect
             self.timings = timings
             begin = timings.map { min($0.startTime, $0.syllableStartTime, $0.wordStartTime) }.min() ?? 0
@@ -68,23 +66,26 @@ struct KaraokeGlyphRenderer {
         func glow(for tile: Tile, blur: CGFloat, scale: CGFloat) -> Glow? {
             if built { return value }
             built = true
-            let pad = ceil(blur * 1.6 * scale)
-            let width = Int(ceil(tile.rect.width * scale) + pad * 2)
-            let height = Int(ceil(tile.rect.height * scale) + pad * 2)
+            // Soft bloom doesn't benefit from 3x retina sampling; capping at 1.5x cuts
+            // per-glyph CPU Gaussian blur cost and backing memory by ~4x on 3x phones.
+            let glowScale = min(scale, 1.5)
+            let pad = ceil(blur * 1.6 * glowScale)
+            let width = Int(ceil(tile.rect.width * glowScale) + pad * 2)
+            let height = Int(ceil(tile.rect.height * glowScale) + pad * 2)
             guard width > 0, height > 0, width < 8192, height < 8192,
                   let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                     bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-            let drawRect = CGRect(x: pad, y: pad, width: CGFloat(tile.image.width),
-                                  height: CGFloat(tile.image.height))
+            let drawRect = CGRect(x: pad, y: pad, width: tile.rect.width * glowScale,
+                                  height: tile.rect.height * glowScale)
             // Two-pass pre-baked bloom (wide outer aura + tight luminous core)
             // rendered once per tile: zero extra per-frame CPU blur cost.
-            bitmap.setShadow(offset: .zero, blur: blur * scale, color: CGColor(gray: 1, alpha: 0.85))
+            bitmap.setShadow(offset: .zero, blur: blur * glowScale, color: CGColor(gray: 1, alpha: 0.85))
             bitmap.draw(tile.image, in: drawRect)
-            bitmap.setShadow(offset: .zero, blur: blur * 0.42 * scale, color: CGColor(gray: 1, alpha: 0.90))
+            bitmap.setShadow(offset: .zero, blur: blur * 0.42 * glowScale, color: CGColor(gray: 1, alpha: 0.90))
             bitmap.draw(tile.image, in: drawRect)
             guard let image = bitmap.makeImage() else { return nil }
-            let inset = pad / scale
+            let inset = pad / glowScale
             value = Glow(image: image, rect: tile.rect.insetBy(dx: -inset, dy: -inset))
             return value
         }
@@ -189,37 +190,6 @@ struct KaraokeGlyphRenderer {
                           dy: -(size * 0.56 + tile.rect.height * 0.06 + 4))
     }
 
-    private static func glowPadding(for size: CGFloat) -> CGFloat {
-        floor(size * 0.28 + 2)
-    }
-
-    /// Pre-bakes the soft white Gaussian glow halo once at 1x point resolution so
-    /// 60 fps display-link redraws only alpha-blend a tiny cached bitmap instead
-    /// of running a 26 px software `CGContext.setShadow` convolution every frame.
-    private static func makeGlowImage(for tile: Tile, size: CGFloat) -> CGImage? {
-        let pad = glowPadding(for: size)
-        let width = Int(ceil(tile.rect.width + pad * 2))
-        let height = Int(ceil(tile.rect.height + pad * 2))
-        guard width > 0, height > 0, width < 2048, height < 2048,
-              let glowContext = CGContext(
-                  data: nil, width: width, height: height,
-                  bitsPerComponent: 8, bytesPerRow: 0,
-                  space: CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else { return nil }
-        let shift = CGFloat(width) + size + 16
-        glowContext.setShadow(
-            offset: CGSize(width: -shift, height: 0),
-            blur: size * 0.24,
-            color: CGColor(red: 1, green: 1, blue: 1, alpha: 1)
-        )
-        glowContext.draw(
-            tile.image,
-            in: CGRect(x: pad + shift, y: pad, width: tile.rect.width, height: tile.rect.height)
-        )
-        return glowContext.makeImage()
-    }
-
     mutating func draw(in bounds: CGRect, context: CGContext, at time: TimeInterval, scale tileScale: CGFloat = 2) {
         guard let attributed, bounds.width > 0, bounds.height > 0 else { return }
         if cachedBounds != bounds || cachedScale != tileScale {
@@ -236,7 +206,6 @@ struct KaraokeGlyphRenderer {
         let reduced = Platform.isReduceMotionEnabled
         evaluateStates(at: time, reduced: reduced)
         let clip = context.boundingBoxOfClipPath
-        let pad = Self.glowPadding(for: size)
         for index in tiles.indices where paintedRect(tiles[index]).intersects(clip) {
             let state = cachedStates[index]
             let tileRect = tiles[index].rect

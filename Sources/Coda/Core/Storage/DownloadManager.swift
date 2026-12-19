@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import ImageIO
 import Network
+import UniformTypeIdentifiers
 #if os(iOS)
 import UIKit
 #else
@@ -633,19 +634,26 @@ final class DownloadManager: ObservableObject {
     @discardableResult
     func deleteLocalAudio(assetID: String, trackID: Int) async -> Bool {
         let matchingJobIDs = Set(catalog.jobs.filter { $0.assetID == assetID || ($0.track.id == trackID && $0.descriptor?.identity.id == assetID) }.map(\.id))
+        var tokensToRelease: [String] = []
         for jobID in matchingJobIDs {
             cancelNetworkRetry(jobID)
             workers.removeValue(forKey: jobID)?.task.cancel()
             displayWorkers.removeValue(forKey: jobID)?.task.cancel()
-            if let i = index(jobID) {
-                if let token = catalog.jobs[i].token {
-                    await store.releaseDownloadReservation(token: token)
-                    transport.cancel(token: token)
-                }
-                try? await persistence.saveResumeData(nil, jobID: jobID)
-                progress.values[jobID] = nil
-                catalog.jobs.remove(at: i)
+            progress.values[jobID] = nil
+        }
+        for job in catalog.jobs where matchingJobIDs.contains(job.id) {
+            if let token = job.token {
+                transport.cancel(token: token)
+                tokensToRelease.append(token)
             }
+        }
+        catalog.jobs.removeAll { matchingJobIDs.contains($0.id) }
+        publish()
+        for token in tokensToRelease {
+            await store.releaseDownloadReservation(token: token)
+        }
+        for jobID in matchingJobIDs {
+            try? await persistence.saveResumeData(nil, jobID: jobID)
         }
         var succeeded = true
         do {
@@ -985,13 +993,13 @@ final class DownloadManager: ObservableObject {
         } catch { await fail(job: job, error: error) }
     }
 
-    private func fail(job: DownloadJob, error: Error) async {
+    private func fail(job: DownloadJob, error: Error, allowNetworkRetry: Bool = true) async {
         guard current(job) else { return }
         if let token = job.token { await store.releaseDownloadReservation(token: token) }
         guard current(job), let i = index(job.id) else { return }
         let delays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]
         let retries = networkRetries[job.id, default: 0]
-        let waitsForNetwork = ConnectivityFailure.matches(error)
+        let waitsForNetwork = allowNetworkRetry && ConnectivityFailure.matches(error)
             && (!network.permits(catalog.jobs[i]) || retries < delays.count)
         catalog.jobs[i].status = waitsForNetwork ? .waitingNetwork : ((error as? OfflineAudioError) == .unavailable ? .unavailable : .failed)
         catalog.jobs[i].errorMessage = waitsForNetwork ? nil : Self.message(for: error)
@@ -1568,17 +1576,32 @@ final class DownloadManager: ObservableObject {
         let quality = cached.quality.rawValue
         let owner = "single:\(track.id):\(quality)"
         let createdFreshJob: Bool
-        let jobIndex: Int
+        let job: DownloadJob
         if let existing = catalog.jobs.firstIndex(where: { $0.track.id == track.id && $0.quality == quality }) {
-            createdFreshJob = false
+            let existingID = catalog.jobs[existing].id
+            let oldToken = catalog.jobs[existing].token
+            cancelNetworkRetry(existingID)
+            workers.removeValue(forKey: existingID)?.task.cancel()
+            // Take ownership synchronously before suspending so old workers, transport events
+            // (`token` is computed from `attempt`), or `schedule()` cannot re-enter during the await.
+            let attempt = UUID()
             catalog.jobs[existing].owners.insert(owner)
             catalog.jobs[existing].allowsMetered = true
             catalog.jobs[existing].status = .verifying
-            catalog.jobs[existing].attempt = UUID()
+            catalog.jobs[existing].attempt = attempt
             catalog.jobs[existing].receivedBytes = cached.byteCount
             catalog.jobs[existing].expectedBytes = cached.byteCount
             catalog.jobs[existing].errorMessage = nil
-            jobIndex = existing
+            if let oldToken {
+                transport.cancel(token: oldToken)
+                await store.releaseDownloadReservation(token: oldToken)
+            }
+            guard let refreshed = index(existingID),
+                  catalog.jobs[refreshed].attempt == attempt else {
+                return false
+            }
+            createdFreshJob = false
+            job = catalog.jobs[refreshed]
         } else {
             createdFreshJob = true
             var newJob = DownloadJob(track: track, quality: quality, owner: owner, allowsMetered: true)
@@ -1587,32 +1610,39 @@ final class DownloadManager: ObservableObject {
             newJob.receivedBytes = cached.byteCount
             newJob.expectedBytes = cached.byteCount
             catalog.jobs.append(newJob)
-            jobIndex = catalog.jobs.endIndex - 1
+            job = newJob
         }
-        let job = catalog.jobs[jobIndex]
         publish()
         try? await persist()
 
         do {
             let tagMetadata = await prepareTagMetadata(for: track, jobID: job.id)
+            guard current(job) else { return false }
             try await store.importDownload(
                 at: tempURL,
                 descriptor: descriptor,
                 name: Self.fileName(for: track),
                 tagMetadata: tagMetadata
             )
+            guard current(job) else {
+                try? await store.remove(id: descriptor.identity.id)
+                return false
+            }
             await complete(job: job, descriptor: descriptor, notifyToast: false)
             ToastCenter.shared.show(String(localized: "《\(track.name)》已保存到本地下载"))
             return true
         } catch {
+            let stillCurrent = current(job)
             if createdFreshJob {
                 catalog.jobs.removeAll { $0.id == job.id }
                 publish()
                 try? await persist()
-            } else {
-                await fail(job: job, error: error)
+            } else if stillCurrent {
+                await fail(job: job, error: error, allowNetworkRetry: false)
             }
-            ToastCenter.shared.show(Self.message(for: error))
+            if stillCurrent && !(error is CancellationError) {
+                ToastCenter.shared.show(Self.message(for: error))
+            }
             return false
         }
     }
@@ -1645,14 +1675,18 @@ final class DownloadManager: ObservableObject {
                     originalURL
                 ].compactMap { $0 }
                 for url in candidates {
-                    if let cachedImage = ImageCache.shared.cachedImage(for: url),
-                       let encoded = Self.encodeArtworkJPEG(cachedImage) {
+                    guard let cachedImage = ImageCache.shared.cachedImage(for: url),
+                          let cgImage = cachedImage.cgImageRef else { continue }
+                    if let encoded = await Task.detached(priority: .utility, operation: {
+                        Self.encodeArtworkJPEG(cgImage)
+                    }).value {
                         artworkData = encoded
                         break
                     }
                 }
             }
             if artworkData == nil, (!network.isKnown || network.connected) {
+                let maxArtworkBytes = 12 * 1024 * 1024
                 let httpsOriginal: URL? = {
                     guard var comps = URLComponents(url: originalURL, resolvingAgainstBaseURL: false) else { return originalURL }
                     if comps.scheme == "http" { comps.scheme = "https" }
@@ -1672,7 +1706,9 @@ final class DownloadManager: ObservableObject {
                     if let (data, response) = try? await URLSession.shared.data(for: request),
                        let http = response as? HTTPURLResponse,
                        (200..<300).contains(http.statusCode),
+                       response.expectedContentLength <= Int64(maxArtworkBytes),
                        !data.isEmpty,
+                       data.count <= maxArtworkBytes,
                        CGImageSourceCreateWithData(data as CFData, nil) != nil {
                         try? await metadata.saveArtwork(data, url: originalURL, scope: scope)
                         artworkData = data
@@ -1684,14 +1720,17 @@ final class DownloadManager: ObservableObject {
         return AudioTagMetadata(track: effectiveTrack, artworkData: artworkData)
     }
 
-    private static func encodeArtworkJPEG(_ image: PlatformImage) -> Data? {
-        #if os(iOS)
-        return image.jpegData(compressionQuality: 0.9)
-        #else
-        guard let cgImage = image.cgImageRef else { return nil }
-        let rep = NSBitmapImageRep(cgImage: cgImage)
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
-        #endif
+    private nonisolated static func encodeArtworkJPEG(_ cgImage: CGImage) -> Data? {
+        let encoded = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            encoded,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        guard CGImageDestinationFinalize(dest), encoded.length > 0 else { return nil }
+        return encoded as Data
     }
 
     private func observeForeground() {

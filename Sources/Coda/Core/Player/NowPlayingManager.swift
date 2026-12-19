@@ -167,13 +167,15 @@ final class NowPlayingManager {
         baseAlbum = track.album.name
         appliedLyricLine = nil
         #endif
+        let isPlaying = player?.isPlaying ?? false
+        let rate = isPlaying ? 1.0 : 0.0
         info = [
             MPMediaItemPropertyTitle: track.name,
             MPMediaItemPropertyArtist: track.artistNames,
             MPMediaItemPropertyAlbumTitle: track.album.name,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
-            MPNowPlayingInfoPropertyPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyPlaybackRate: rate,
             // Declare the session as audio so system surfaces treat it as a
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
@@ -189,8 +191,8 @@ final class NowPlayingManager {
         }
         #endif
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = .playing
-        elapsedAnchor = (0.0, 1.0, ProcessInfo.processInfo.systemUptime)
+        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+        elapsedAnchor = (0.0, rate, ProcessInfo.processInfo.systemUptime)
         refreshLikeState()
 
         artworkTask?.cancel()

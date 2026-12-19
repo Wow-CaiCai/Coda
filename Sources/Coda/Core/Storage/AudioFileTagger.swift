@@ -34,10 +34,12 @@ struct AudioTagMetadata: Sendable {
 /// Embeds standard track tags and front-cover artwork directly into downloaded
 /// `.mp3` (ID3v2.3 UTF-16 + APIC), `.flac` (Vorbis Comment + PICTURE), and
 /// `.m4a` (iTunes ilst passthrough) files. Always writes to a temporary file
-/// and verifies full PCM decode before replacing the staging file; any
-/// unrecognized container quirk leaves the verified untagged audio intact.
+/// and verifies before replacing the staging file (full validation for MP3/M4A
+/// with a descriptor; lightweight container and first-frame decode check for
+/// FLAC); any unrecognized container quirk leaves the original audio intact.
 enum AudioFileTagger {
     private static let log = Logger(subsystem: "wow.caicai.coda", category: "audio-tagger")
+    private static let maxArtworkDimension = 2048
 
     private struct NormalizedArtwork {
         let data: Data
@@ -59,6 +61,10 @@ enum AudioFileTagger {
             case .m4a: return "m4a"
             }
         }
+    }
+
+    static func supportsEmbeddedMetadata(for url: URL) -> Bool {
+        ["mp3", "flac", "m4a"].contains(url.pathExtension.lowercased())
     }
 
     /// Returns the new file byte count when tagging succeeds, or `nil` if the
@@ -237,8 +243,9 @@ enum AudioFileTagger {
         return skippedAny ? offset : nil
     }
 
-    /// Preserves original JPEG/PNG bytes without lossy re-encoding, and converts
-    /// WebP/HEIC responses to universally compatible JPEG.
+    /// Preserves original JPEG/PNG bytes without lossy re-encoding when within
+    /// `maxArtworkDimension`, and downsamples or converts oversized / WebP / HEIC
+    /// responses to universally compatible JPEG capped at `maxArtworkDimension`.
     private static func normalizeArtwork(_ raw: Data) -> NormalizedArtwork? {
         guard !raw.isEmpty, raw.count <= 12 * 1024 * 1024,
               let source = CGImageSourceCreateWithData(raw as CFData, nil),
@@ -248,9 +255,10 @@ enum AudioFileTagger {
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let propWidth = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
         let propHeight = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let withinDimensionLimit = propWidth > 0 && propHeight > 0 && max(propWidth, propHeight) <= maxArtworkDimension
 
         let prefix = [UInt8](raw.prefix(8))
-        if prefix.count >= 3, prefix[0] == 0xFF, prefix[1] == 0xD8, prefix[2] == 0xFF {
+        if withinDimensionLimit, prefix.count >= 3, prefix[0] == 0xFF, prefix[1] == 0xD8, prefix[2] == 0xFF {
             return NormalizedArtwork(
                 data: raw,
                 mimeType: "image/jpeg",
@@ -259,7 +267,8 @@ enum AudioFileTagger {
                 height: max(0, propHeight)
             )
         }
-        if prefix.count >= 8,
+        if withinDimensionLimit,
+           prefix.count >= 8,
            prefix[0] == 0x89, prefix[1] == 0x50, prefix[2] == 0x4E, prefix[3] == 0x47,
            prefix[4] == 0x0D, prefix[5] == 0x0A, prefix[6] == 0x1A, prefix[7] == 0x0A {
             return NormalizedArtwork(
@@ -271,7 +280,15 @@ enum AudioFileTagger {
             )
         }
 
-        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxArtworkDimension,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return nil
+        }
         let encoded = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
             encoded,
@@ -471,6 +488,8 @@ enum AudioFileTagger {
         try writer.synchronize()
     }
 
+    /// Lightweight sanity check after rewriting FLAC metadata blocks: verifies
+    /// only that the first audio buffer/sample frame decodes (not a full PCM decode).
     private static func verifyTaggedFLAC(at url: URL) throws {
         if let audio = try? AVAudioFile(forReading: url),
            audio.processingFormat.sampleRate > 0,

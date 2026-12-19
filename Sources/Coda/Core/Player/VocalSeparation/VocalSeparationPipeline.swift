@@ -36,24 +36,49 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         stemCache?.fileURL
     }
 
+    /// True once the entire track's instrumental stem is cached on disk and CoreML is no longer needed.
+    var isUsingCompletedCache: Bool {
+        stemCache?.isCompleted == true
+    }
+
     let outputSampleRate: Double
     let spec: VocalModelSpec
     let sourceURL: URL
 
+    /// Serializes `MLModel.prediction(from:)` across real-time inference, background precompute,
+    /// and overlapping track-change teardown so CoreML never allocates duplicate ANE/Espresso workspaces.
+    /// Uses an explicit realtime-waiter count so `.background` precompute yields immediately when
+    /// `.userInitiated` real-time inference needs the ANE, mitigating cross-QoS priority inversion.
+    private static let predictionCondition = NSCondition()
+    private static var predictionInFlight = false
+    private static var waitingRealtimePredictions = 0
+
     private let ringBuffer: OpaquePointer
-    private let model: MLModel
+    private var model: MLModel?
     private let stft: VocalSTFTProcessor
     private let stemCache: VocalStemCache?
 
-    private let inferenceQueue = DispatchQueue(label: "coda.vocal.inference", qos: .userInitiated)
-    private let precomputeQueue = DispatchQueue(label: "coda.vocal.precompute", qos: .background)
+    private let inferenceQueue = DispatchQueue(
+        label: "coda.vocal.inference",
+        qos: .userInitiated,
+        autoreleaseFrequency: .workItem
+    )
+    private let precomputeQueue = DispatchQueue(
+        label: "coda.vocal.precompute",
+        qos: .background,
+        autoreleaseFrequency: .workItem
+    )
 
-    private let stateLock = NSLock()
+    private struct CalibrationState {
+        var delayOffsetFrames: Int64 = 0
+        var hasCalibratedDelay = false
+        var calibrationSearchLag: Int = 8192
+    }
+
+    private let stateLock = NSCondition()
     private var isStopped = false
     private var currentTaskToken: UInt64 = 0
-    private var delayOffsetFrames: Int64 = 0
-    private var hasCalibratedDelay = false
-    private var calibrationSearchLag: Int = 8192
+    private var calibration = CalibrationState()
     private var precomputeScheduled = false
     private var realtimeReachedEOF = false
 
@@ -62,53 +87,71 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
     init(
         sourceURL: URL,
-        model: MLModel,
+        model: MLModel?,
         spec: VocalModelSpec,
         outputSampleRate: Double,
         initialVocalGain: Float
     ) throws {
-        self.sourceURL = sourceURL
-        self.model = model
-        self.spec = spec
-        self.outputSampleRate = outputSampleRate > 0 ? outputSampleRate : spec.sampleRate
-
-        let capacityFrames = UInt32(max(self.outputSampleRate * 8.0, 44_100 * 8))
-        guard let rb = vocal_ring_buffer_create(capacityFrames, self.outputSampleRate) else {
-            throw PipelineError.failedToCreateRingBuffer
-        }
-        self.ringBuffer = rb
-        vocal_ring_buffer_set_target_vocal_gain(rb, initialVocalGain)
-        vocal_ring_buffer_set_underrun_recovery_frames(rb, UInt32(self.outputSampleRate * 2.0))
-
-        do {
-            self.stft = try VocalSTFTProcessor(
-                nFFT: spec.nFFT,
-                hopLength: spec.hopLength,
-                dimF: spec.dimF,
-                dimT: spec.dimT
-            )
-        } catch {
-            vocal_ring_buffer_destroy(rb)
-            throw error
-        }
-
-        // Open optional whole-track stem cache at model sample rate (44.1kHz)
+        // Inspect duration once to initialize the optional whole-track stem cache at model sample rate (44.1kHz)
+        // before allocating ring buffer or STFT resources. Separate `AVAudioFile` handles are opened later by
+        // the streaming and precompute loops because they read independently on different queues.
         let approxFrames44k: Int64 = {
             guard let file = try? AVAudioFile(forReading: sourceURL),
                   file.processingFormat.sampleRate > 0 else { return 0 }
             let duration = Double(file.length) / file.processingFormat.sampleRate
             return Int64((duration * spec.sampleRate).rounded())
         }()
-        if approxFrames44k > 0 {
-            self.stemCache = VocalStemCache(
+        let localCache: VocalStemCache? = approxFrames44k > 0
+            ? VocalStemCache(
                 sourceURL: sourceURL,
                 modelVersion: spec.version,
                 sampleRate: spec.sampleRate,
                 totalFrames: approxFrames44k
             )
+            : nil
+
+        let resolvedModel: MLModel?
+        if localCache?.isCompleted == true {
+            // Whole-track cache hit: no CoreML inference needed for this track.
+            resolvedModel = nil
+        } else if let model {
+            resolvedModel = model
         } else {
-            self.stemCache = nil
+            localCache?.close()
+            throw PipelineError.failedToLoadModel("未加载模型")
         }
+
+        let resolvedOutputRate = outputSampleRate > 0 ? outputSampleRate : spec.sampleRate
+        let capacityFrames = UInt32(max(resolvedOutputRate * 8.0, 44_100 * 8))
+        guard let rb = vocal_ring_buffer_create(capacityFrames, resolvedOutputRate) else {
+            localCache?.close()
+            throw PipelineError.failedToCreateRingBuffer
+        }
+
+        let createdSTFT: VocalSTFTProcessor
+        do {
+            createdSTFT = try VocalSTFTProcessor(
+                nFFT: spec.nFFT,
+                hopLength: spec.hopLength,
+                dimF: spec.dimF,
+                dimT: spec.dimT
+            )
+        } catch {
+            localCache?.close()
+            vocal_ring_buffer_destroy(rb)
+            throw error
+        }
+
+        vocal_ring_buffer_set_target_vocal_gain(rb, initialVocalGain)
+        vocal_ring_buffer_set_underrun_recovery_frames(rb, UInt32(resolvedOutputRate * 2.0))
+
+        self.sourceURL = sourceURL
+        self.model = resolvedModel
+        self.spec = spec
+        self.outputSampleRate = resolvedOutputRate
+        self.stemCache = localCache
+        self.ringBuffer = rb
+        self.stft = createdSTFT
     }
 
     deinit {
@@ -128,7 +171,11 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         stateLock.lock()
         currentTaskToken &+= 1
         realtimeReachedEOF = false
+        stateLock.broadcast()
         stateLock.unlock()
+        Self.predictionCondition.lock()
+        Self.predictionCondition.broadcast()
+        Self.predictionCondition.unlock()
         vocal_ring_buffer_set_seek_mute(ringBuffer, true)
         _ = vocal_ring_buffer_reset(ringBuffer, true)
     }
@@ -144,12 +191,18 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         realtimeReachedEOF = false
         let token = currentTaskToken
         if recalibrateDelay {
-            hasCalibratedDelay = false
-            calibrationSearchLag = 22_050 // ±0.5s window to snap VBR MP3/AAC seeks to 0-sample alignment
+            calibration.hasCalibratedDelay = false
+            calibration.calibrationSearchLag = 22_050 // ±0.5s window to snap VBR MP3/AAC seeks to 0-sample alignment
         } else if isColdStart {
-            calibrationSearchLag = 8192
+            calibration.calibrationSearchLag = 8192
         }
+        let needsCalibrationSnapshot = isColdStart || recalibrateDelay || !calibration.hasCalibratedDelay
+        stateLock.broadcast()
         stateLock.unlock()
+
+        Self.predictionCondition.lock()
+        Self.predictionCondition.broadcast()
+        Self.predictionCondition.unlock()
 
         if !recalibrateDelay {
             vocal_ring_buffer_set_seek_mute(ringBuffer, false)
@@ -166,13 +219,17 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         let leadFrames = Int64((outputSampleRate * leadSeconds).rounded())
         let targetStreamFrame = max(0, currentStreamFrame + leadFrames)
 
-        if isColdStart || recalibrateDelay || !hasCalibratedDelay {
+        if needsCalibrationSnapshot {
             vocal_ring_buffer_request_bypass_snapshot(ringBuffer, 2048)
         }
 
         vocal_ring_buffer_arm(ringBuffer, (isColdStart || recalibrateDelay) ? targetStreamFrame : -1)
 
         inferenceQueue.async { [weak self] in
+            #if DEBUG
+            pthread_setname_np("coda.vocal.infer")
+            defer { pthread_setname_np("") }
+            #endif
             self?.runStreamingLoop(
                 startOutputFrame: targetStreamFrame,
                 generation: generation,
@@ -193,11 +250,38 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         isStopped = true
         currentTaskToken &+= 1
         realtimeReachedEOF = false
+        stateLock.broadcast()
         stateLock.unlock()
+
+        Self.predictionCondition.lock()
+        Self.predictionCondition.broadcast()
+        Self.predictionCondition.unlock()
 
         vocal_ring_buffer_set_seek_mute(ringBuffer, false)
         vocal_ring_buffer_set_enabled(ringBuffer, false)
         _ = vocal_ring_buffer_reset(ringBuffer, false)
+    }
+
+    private func calibrationSnapshot() -> CalibrationState {
+        stateLock.lock()
+        let snap = calibration
+        stateLock.unlock()
+        return snap
+    }
+
+    private func currentDelayOffsetFrames() -> Int64 {
+        stateLock.lock()
+        let offset = calibration.delayOffsetFrames
+        stateLock.unlock()
+        return offset
+    }
+
+    private func waitOnStateCondition(forTimeInterval interval: TimeInterval, while shouldWait: () -> Bool) {
+        stateLock.lock()
+        if shouldWait() {
+            _ = stateLock.wait(until: Date(timeIntervalSinceNow: interval))
+        }
+        stateLock.unlock()
     }
 
     private func isTokenValid(_ token: UInt64, generation: UInt64) -> Bool {
@@ -221,6 +305,47 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         return eof
     }
 
+    private func currentModel() -> MLModel? {
+        stateLock.lock()
+        let m = model
+        stateLock.unlock()
+        return m
+    }
+
+    /// Drops the pipeline's strong reference to `MLModel` once the full-track stem cache is complete.
+    private func releaseModelReference() {
+        stateLock.lock()
+        model = nil
+        stateLock.unlock()
+    }
+
+    /// Adaptive wait until the ring buffer has at least `minWriteFrames` of free space.
+    /// Uses longer intervals when paused (no playback consumption) to minimize timer wakeups.
+    private func waitForRingBufferSpace(minWriteFrames: UInt32, token: UInt64, generation: UInt64) -> Bool {
+        var lastConsumed = vocal_ring_buffer_consumed_frame_index(ringBuffer)
+        var idlePolls = 0
+        while isTokenValid(token, generation: generation) &&
+              vocal_ring_buffer_available_write(ringBuffer) < minWriteFrames {
+            let consumed = vocal_ring_buffer_consumed_frame_index(ringBuffer)
+            let interval: TimeInterval
+            if consumed == lastConsumed {
+                idlePolls += 1
+                interval = idlePolls >= 3 ? 0.25 : 0.10
+            } else {
+                lastConsumed = consumed
+                idlePolls = 0
+                interval = 0.08
+            }
+            waitOnStateCondition(forTimeInterval: interval) {
+                !self.isStopped
+                    && self.currentTaskToken == token
+                    && vocal_ring_buffer_generation(self.ringBuffer) == generation
+                    && vocal_ring_buffer_available_write(self.ringBuffer) < minWriteFrames
+            }
+        }
+        return isTokenValid(token, generation: generation)
+    }
+
     // MARK: - Core Streaming & Precomputation Loop
 
     private func runStreamingLoop(startOutputFrame: Int64, generation: UInt64, token: UInt64) {
@@ -231,13 +356,15 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         }
 
         // Calibrate small MP3/AAC encoder-delay offset if a bypass snapshot arrived
-        maybeCalibrateEncoderDelay(reader: reader)
+        maybeCalibrateEncoderDelay(reader: reader, token: token, generation: generation)
+        guard isTokenValid(token, generation: generation) else { return }
 
         let rateRatio = spec.sampleRate / outputSampleRate
-        let startModelFrame = max(0, Int64((Double(startOutputFrame) * rateRatio).rounded()) + delayOffsetFrames)
+        let startModelFrame = max(0, Int64((Double(startOutputFrame) * rateRatio).rounded()) + currentDelayOffsetFrames())
 
         // Fast path: if whole-track instrumental cache is already completed, stream from disk with zero ANE load!
         if let cache = stemCache, cache.isCompleted {
+            releaseModelReference()
             streamFromCompletedCache(
                 reader: reader,
                 cache: cache,
@@ -286,6 +413,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         var originalWindowR: [Float] = []
         var originalReadIndex = 0
         var originalStartFrame: Int64 = startModelFrame
+        var hadUnderrunJump = false
 
         reader.seek(toModelFrame: modelCursor)
 
@@ -294,8 +422,9 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             if vocal_ring_buffer_take_underrun_flag(ringBuffer) {
                 let consumed = vocal_ring_buffer_consumed_frame_index(ringBuffer)
                 if consumed > outputFrameCursor + Int64(outputSampleRate * 0.25) {
+                    hadUnderrunJump = true
                     let jumpOut = consumed + Int64(outputSampleRate * 0.5)
-                    let jumpModel = max(0, Int64((Double(jumpOut) * rateRatio).rounded()) + delayOffsetFrames)
+                    let jumpModel = max(0, Int64((Double(jumpOut) * rateRatio).rounded()) + currentDelayOffsetFrames())
                     modelCursor = jumpModel
                     outputFrameCursor = jumpOut
                     originalStartFrame = jumpModel
@@ -308,12 +437,29 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 }
             }
 
-            // Throttle producer so ring buffer stays comfortably filled (~6s) without busy-spinning
-            while isTokenValid(token, generation: generation) &&
-                  vocal_ring_buffer_available_write(ringBuffer) < UInt32(outputSampleRate * 1.5) {
-                Thread.sleep(forTimeInterval: 0.025)
+            // Throttle producer with adaptive backoff so ring buffer stays filled (~6s) with minimal wakeups
+            guard waitForRingBufferSpace(
+                minWriteFrames: UInt32(outputSampleRate * 1.5),
+                token: token,
+                generation: generation
+            ) else { return }
+
+            // If background precomputation finished the whole-track cache, seamlessly hand off to disk streaming.
+            if let cache = stemCache, cache.isCompleted {
+                releaseModelReference()
+                streamFromCompletedCache(
+                    reader: reader,
+                    cache: cache,
+                    startModelFrame: originalStartFrame,
+                    startOutputFrame: outputFrameCursor,
+                    generation: generation,
+                    token: token,
+                    existingInstResampler: instResampler,
+                    existingVocalResampler: vocalResampler,
+                    alreadyActive: reportedActive
+                )
+                return
             }
-            guard isTokenValid(token, generation: generation) else { return }
 
             // Fast partial-cache hit: if we jumped into a region already cached on disk, stream cached blocks without ANE!
             if isFirstChunk,
@@ -422,13 +568,50 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
             let isLastChunk = (modelCursor + Int64(chunkValidCount) >= totalModelFrames) || (chunkValidCount < chunkSamples)
 
+            if isTokenValid(token, generation: generation), let cache = stemCache, cache.isCompleted {
+                releaseModelReference()
+                streamFromCompletedCache(
+                    reader: reader,
+                    cache: cache,
+                    startModelFrame: originalStartFrame,
+                    startOutputFrame: outputFrameCursor,
+                    generation: generation,
+                    token: token,
+                    existingInstResampler: instResampler,
+                    existingVocalResampler: vocalResampler,
+                    alreadyActive: reportedActive
+                )
+                return
+            }
+
             // CoreML inference on ANE
             guard let separatedChunk = runModelChunk(
                 left: chunkL,
                 right: chunkR,
                 inputArray: inputArray,
-                outputScratch: &outputScratch
+                outputScratch: &outputScratch,
+                isRealtime: true,
+                shouldAbort: { [weak self] in
+                    guard let self else { return true }
+                    return !self.isTokenValid(token, generation: generation)
+                }
             ) else {
+                guard isTokenValid(token, generation: generation) else { return }
+                if let cache = stemCache, cache.isCompleted {
+                    releaseModelReference()
+                    streamFromCompletedCache(
+                        reader: reader,
+                        cache: cache,
+                        startModelFrame: originalStartFrame,
+                        startOutputFrame: outputFrameCursor,
+                        generation: generation,
+                        token: token,
+                        existingInstResampler: instResampler,
+                        existingVocalResampler: vocalResampler,
+                        alreadyActive: reportedActive
+                    )
+                    return
+                }
                 vocal_ring_buffer_set_seek_mute(ringBuffer, false)
                 onStatusChange?(false, "模型推理失败")
                 return
@@ -519,8 +702,9 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             }
 
             if isLastChunk {
-                if startModelFrame == 0 {
+                if startModelFrame == 0 && !hadUnderrunJump {
                     stemCache?.markCompleted(totalWrittenFrames: originalStartFrame)
+                    releaseModelReference()
                 }
                 markRealtimeEOFAndSchedulePrecompute()
                 break
@@ -534,6 +718,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
     private func markRealtimeEOFAndSchedulePrecompute() {
         stateLock.lock()
         realtimeReachedEOF = true
+        stateLock.broadcast()
         stateLock.unlock()
         scheduleWholeTrackPrecomputeIfNeeded()
     }
@@ -544,24 +729,32 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         startModelFrame: Int64,
         startOutputFrame: Int64,
         generation: UInt64,
-        token: UInt64
+        token: UInt64,
+        existingInstResampler: StereoRateConverter? = nil,
+        existingVocalResampler: StereoRateConverter? = nil,
+        alreadyActive: Bool = false
     ) {
         let blockSize = 16_384
         var modelCursor = startModelFrame
         var outputCursor = startOutputFrame
         let needsResample = abs(outputSampleRate - spec.sampleRate) > 1.0
-        let instResampler = needsResample ? try? StereoRateConverter(from: spec.sampleRate, to: outputSampleRate) : nil
-        let vocalResampler = needsResample ? try? StereoRateConverter(from: spec.sampleRate, to: outputSampleRate) : nil
+        let instResampler = existingInstResampler ?? (needsResample ? try? StereoRateConverter(from: spec.sampleRate, to: outputSampleRate) : nil)
+        let vocalResampler = existingVocalResampler ?? (needsResample ? try? StereoRateConverter(from: spec.sampleRate, to: outputSampleRate) : nil)
 
         reader.seek(toModelFrame: modelCursor)
-        onStatusChange?(true, nil)
+        if !alreadyActive {
+            onStatusChange?(true, nil)
+        }
+
+        var vocL = [Float](repeating: 0, count: blockSize)
+        var vocR = [Float](repeating: 0, count: blockSize)
 
         while isTokenValid(token, generation: generation) {
-            while isTokenValid(token, generation: generation) &&
-                  vocal_ring_buffer_available_write(ringBuffer) < UInt32(outputSampleRate * 1.0) {
-                Thread.sleep(forTimeInterval: 0.025)
-            }
-            guard isTokenValid(token, generation: generation) else { return }
+            guard waitForRingBufferSpace(
+                minWriteFrames: UInt32(outputSampleRate * 1.0),
+                token: token,
+                generation: generation
+            ) else { return }
 
             let orig = reader.readSequential(count: blockSize)
             guard orig.validCount > 0,
@@ -570,18 +763,23 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             }
 
             let count = min(orig.validCount, inst.left.count)
-            var vocL = [Float](repeating: 0, count: count)
-            var vocR = [Float](repeating: 0, count: count)
+            if vocL.count != count {
+                vocL = [Float](repeating: 0, count: count)
+                vocR = [Float](repeating: 0, count: count)
+            }
             vDSP_vsub(inst.left, 1, orig.left, 1, &vocL, 1, vDSP_Length(count))
             vDSP_vsub(inst.right, 1, orig.right, 1, &vocR, 1, vDSP_Length(count))
+
+            let instSliceL = inst.left.count == count ? inst.left : Array(inst.left.prefix(count))
+            let instSliceR = inst.right.count == count ? inst.right : Array(inst.right.prefix(count))
 
             let outInst: (left: [Float], right: [Float])
             let outVoc: (left: [Float], right: [Float])
             if let instResampler, let vocalResampler {
-                outInst = instResampler.convert(left: Array(inst.left.prefix(count)), right: Array(inst.right.prefix(count)))
+                outInst = instResampler.convert(left: instSliceL, right: instSliceR)
                 outVoc = vocalResampler.convert(left: vocL, right: vocR)
             } else {
-                outInst = (Array(inst.left.prefix(count)), Array(inst.right.prefix(count)))
+                outInst = (instSliceL, instSliceR)
                 outVoc = (vocL, vocR)
             }
 
@@ -612,6 +810,10 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         stateLock.unlock()
 
         precomputeQueue.async { [weak self] in
+            #if DEBUG
+            pthread_setname_np("coda.vocal.precompute")
+            defer { pthread_setname_np("") }
+            #endif
             guard let self else { return }
             defer {
                 self.stateLock.lock()
@@ -641,6 +843,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             while self.isPipelineRunning() && !cache.isCompleted {
                 guard let gap = cache.firstMissingRange(upTo: total) else {
                     cache.markCompleted(totalWrittenFrames: total)
+                    self.releaseModelReference()
                     break
                 }
 
@@ -664,7 +867,11 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     while self.isPipelineRunning() &&
                           !self.isRealtimeEOF() &&
                           vocal_ring_buffer_available_read(self.ringBuffer) < cushionFrames {
-                        Thread.sleep(forTimeInterval: 0.08)
+                        self.waitOnStateCondition(forTimeInterval: 0.15) {
+                            !self.isStopped
+                                && !self.realtimeReachedEOF
+                                && vocal_ring_buffer_available_read(self.ringBuffer) < cushionFrames
+                        }
                     }
                     guard self.isPipelineRunning(), !cache.isCompleted else { return }
 
@@ -726,7 +933,12 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                         right: chunkR,
                         inputArray: inputArray,
                         outputScratch: &outputScratch,
-                        processor: preSTFT
+                        processor: preSTFT,
+                        isRealtime: false,
+                        shouldAbort: { [weak self] in
+                            guard let self else { return true }
+                            return !self.isPipelineRunning() || cache.isCompleted
+                        }
                     ) else { return }
 
                     let validForPush = isLast
@@ -747,6 +959,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                                 let outL = count == combined.left.count ? combined.left : Array(combined.left.prefix(count))
                                 let outR = count == combined.right.count ? combined.right : Array(combined.right.prefix(count))
                                 cache.write(left: outL, right: outR, atFrame: writtenCursor)
+                                writtenCursor += Int64(count)
                             } else {
                                 let availOrig = origWinL.count - origReadIdx
                                 let n = min(count, availOrig)
@@ -766,9 +979,9 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                                         origWinR.removeFirst(origReadIdx)
                                         origReadIdx = 0
                                     }
+                                    writtenCursor += Int64(n)
                                 }
                             }
-                            writtenCursor += Int64(count)
                         }
                     }
 
@@ -776,8 +989,13 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     cursor += Int64(hopSamples)
                     isFirst = false
                     // Cooperative yield so background precomputation never competes with 120 fps CoreAnimation
-                    Thread.sleep(forTimeInterval: 0.05)
+                    self.waitOnStateCondition(forTimeInterval: 0.05) {
+                        !self.isStopped
+                    }
                 }
+            }
+            if cache.isCompleted {
+                self.releaseModelReference()
             }
         }
     }
@@ -787,8 +1005,12 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         right: [Float],
         inputArray: MLMultiArray,
         outputScratch: inout [Float],
-        processor: VocalSTFTProcessor? = nil
+        processor: VocalSTFTProcessor? = nil,
+        isRealtime: Bool = true,
+        shouldAbort: (() -> Bool)? = nil
     ) -> (left: [Float], right: [Float])? {
+        if shouldAbort?() == true { return nil }
+        guard let activeModel = currentModel() else { return nil }
         let proc = processor ?? stft
         let ptr = inputArray.dataPointer.assumingMemoryBound(to: Float.self)
         var nyq: (left: [Float], right: [Float])? = nil
@@ -799,48 +1021,99 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             }
         }
 
-        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
-            spec.inputName: MLFeatureValue(multiArray: inputArray)
-        ]),
-              let output = try? model.prediction(from: provider),
-              let outArray = output.featureValue(for: spec.outputName)?.multiArrayValue else {
-            return nil
-        }
+        return autoreleasepool {
+            guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
+                spec.inputName: MLFeatureValue(multiArray: inputArray)
+            ]) else {
+                return nil
+            }
+            if shouldAbort?() == true { return nil }
 
-        let expectedCount = 4 * spec.dimF * spec.dimT
-        switch outArray.dataType {
-        case .float32:
-            let outPtr = outArray.dataPointer.assumingMemoryBound(to: Float.self)
-            return proc.istftStereo(from: outPtr, nyquist: nil, compensate: spec.compensate)
-        case .float16:
-            if outputScratch.count != expectedCount {
-                outputScratch = [Float](repeating: 0, count: expectedCount)
+            Self.predictionCondition.lock()
+            if isRealtime {
+                Self.waitingRealtimePredictions += 1
+                while Self.predictionInFlight {
+                    if shouldAbort?() == true {
+                        Self.waitingRealtimePredictions -= 1
+                        Self.predictionCondition.broadcast()
+                        Self.predictionCondition.unlock()
+                        return nil
+                    }
+                    _ = Self.predictionCondition.wait(until: Date(timeIntervalSinceNow: 0.05))
+                }
+                Self.waitingRealtimePredictions -= 1
+                if shouldAbort?() == true {
+                    Self.predictionCondition.broadcast()
+                    Self.predictionCondition.unlock()
+                    return nil
+                }
+                Self.predictionInFlight = true
+            } else {
+                while Self.predictionInFlight || Self.waitingRealtimePredictions > 0 {
+                    if shouldAbort?() == true {
+                        Self.predictionCondition.unlock()
+                        return nil
+                    }
+                    _ = Self.predictionCondition.wait(until: Date(timeIntervalSinceNow: 0.05))
+                }
+                if shouldAbort?() == true {
+                    Self.predictionCondition.unlock()
+                    return nil
+                }
+                Self.predictionInFlight = true
             }
-            // Hardware-accelerated SIMD Float16 -> Float32 conversion via Accelerate vImage
-            outputScratch.withUnsafeMutableBufferPointer { dstBuf in
-                var srcBuf = vImage_Buffer(
-                    data: outArray.dataPointer,
-                    height: 1,
-                    width: vImagePixelCount(expectedCount),
-                    rowBytes: expectedCount * MemoryLayout<UInt16>.size
-                )
-                var dstVImg = vImage_Buffer(
-                    data: dstBuf.baseAddress!,
-                    height: 1,
-                    width: vImagePixelCount(expectedCount),
-                    rowBytes: expectedCount * MemoryLayout<Float>.size
-                )
-                vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstVImg, 0)
+            Self.predictionCondition.unlock()
+
+            let output = {
+                defer {
+                    Self.predictionCondition.lock()
+                    Self.predictionInFlight = false
+                    Self.predictionCondition.broadcast()
+                    Self.predictionCondition.unlock()
+                }
+                return try? activeModel.prediction(from: provider)
+            }()
+
+            if shouldAbort?() == true { return nil }
+            guard let outArray = output?.featureValue(for: spec.outputName)?.multiArrayValue else {
+                return nil
             }
-            return proc.istftStereo(from: outputScratch, compensate: spec.compensate)
-        default:
-            if outputScratch.count != expectedCount {
-                outputScratch = [Float](repeating: 0, count: expectedCount)
+
+            let expectedCount = 4 * spec.dimF * spec.dimT
+            switch outArray.dataType {
+            case .float32:
+                let outPtr = outArray.dataPointer.assumingMemoryBound(to: Float.self)
+                return proc.istftStereo(from: outPtr, nyquist: nil, compensate: spec.compensate)
+            case .float16:
+                if outputScratch.count != expectedCount {
+                    outputScratch = [Float](repeating: 0, count: expectedCount)
+                }
+                // Hardware-accelerated SIMD Float16 -> Float32 conversion via Accelerate vImage
+                outputScratch.withUnsafeMutableBufferPointer { dstBuf in
+                    var srcBuf = vImage_Buffer(
+                        data: outArray.dataPointer,
+                        height: 1,
+                        width: vImagePixelCount(expectedCount),
+                        rowBytes: expectedCount * MemoryLayout<UInt16>.size
+                    )
+                    var dstVImg = vImage_Buffer(
+                        data: dstBuf.baseAddress!,
+                        height: 1,
+                        width: vImagePixelCount(expectedCount),
+                        rowBytes: expectedCount * MemoryLayout<Float>.size
+                    )
+                    vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstVImg, 0)
+                }
+                return proc.istftStereo(from: outputScratch, compensate: spec.compensate)
+            default:
+                if outputScratch.count != expectedCount {
+                    outputScratch = [Float](repeating: 0, count: expectedCount)
+                }
+                for i in 0..<expectedCount {
+                    outputScratch[i] = outArray[i].floatValue
+                }
+                return proc.istftStereo(from: outputScratch, compensate: spec.compensate)
             }
-            for i in 0..<expectedCount {
-                outputScratch[i] = outArray[i].floatValue
-            }
-            return proc.istftStereo(from: outputScratch, compensate: spec.compensate)
         }
     }
 
@@ -879,26 +1152,37 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 offset += Int(written)
                 startOutputFrame += Int64(written)
             } else {
-                Thread.sleep(forTimeInterval: 0.015)
+                waitOnStateCondition(forTimeInterval: 0.015) {
+                    !self.isStopped
+                        && self.currentTaskToken == token
+                        && vocal_ring_buffer_generation(self.ringBuffer) == generation
+                        && vocal_ring_buffer_available_write(self.ringBuffer) == 0
+                }
             }
         }
     }
 
-    private func maybeCalibrateEncoderDelay(reader: Stereo44kFileReader) {
-        guard !hasCalibratedDelay else { return }
+    private func maybeCalibrateEncoderDelay(reader: Stereo44kFileReader, token: UInt64, generation: UInt64) {
+        let snap = calibrationSnapshot()
+        guard !snap.hasCalibratedDelay else { return }
         var snapshot = [Float](repeating: 0, count: 2048)
         var snapStartOutFrame: Int64 = 0
         var captured: UInt32 = 0
 
         // Wait up to ~80ms for one render callback to populate the bypass snapshot
         for _ in 0..<8 {
+            guard isTokenValid(token, generation: generation) else { return }
             captured = snapshot.withUnsafeMutableBufferPointer { buf in
                 vocal_ring_buffer_read_bypass_snapshot(ringBuffer, buf.baseAddress!, UInt32(buf.count), &snapStartOutFrame)
             }
-            if captured > 0 { break }
-            Thread.sleep(forTimeInterval: 0.010)
+            if captured > 0 || !isTokenValid(token, generation: generation) { break }
+            waitOnStateCondition(forTimeInterval: 0.010) {
+                !self.isStopped
+                    && self.currentTaskToken == token
+                    && vocal_ring_buffer_generation(self.ringBuffer) == generation
+            }
         }
-        guard captured >= 512 else { return }
+        guard captured >= 512, isTokenValid(token, generation: generation) else { return }
         let probeOut = Array(snapshot.prefix(Int(captured)))
 
         // Resample probe to model sample rate if AudioPlayer runs at 48/96kHz
@@ -912,11 +1196,11 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
         let rateRatio = spec.sampleRate / outputSampleRate
         let centerModelFrame = Int64((Double(snapStartOutFrame) * rateRatio).rounded())
-        let maxLag = calibrationSearchLag
+        let maxLag = snap.calibrationSearchLag
         let refStart = max(0, centerModelFrame - Int64(maxLag))
         let refLen = probe44k.count + maxLag * 2
         let refChunk = reader.readChunk(fromModelFrame: refStart, count: refLen)
-        guard refChunk.validCount >= probe44k.count else { return }
+        guard refChunk.validCount >= probe44k.count, isTokenValid(token, generation: generation) else { return }
 
         var refMono = [Float](repeating: 0, count: refChunk.validCount)
         var half: Float = 0.5
@@ -933,8 +1217,12 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             referenceStartOffset: expectedRefOffset,
             maxLag: maxLag
         )
-        delayOffsetFrames = Int64(lag)
-        hasCalibratedDelay = true
+        stateLock.lock()
+        if !isStopped && currentTaskToken == token {
+            calibration.delayOffsetFrames = Int64(lag)
+            calibration.hasCalibratedDelay = true
+        }
+        stateLock.unlock()
     }
 }
 
@@ -1105,8 +1393,10 @@ private final class Stereo44kFileReader {
 
                 let leftover = totalGot - take
                 if leftover > 0 {
-                    pendingL = Array(UnsafeBufferPointer(start: ch[0].advanced(by: take), count: leftover))
-                    pendingR = Array(UnsafeBufferPointer(start: ch[1].advanced(by: take), count: leftover))
+                    pendingL.removeAll(keepingCapacity: true)
+                    pendingR.removeAll(keepingCapacity: true)
+                    pendingL.append(contentsOf: UnsafeBufferPointer(start: ch[0].advanced(by: take), count: leftover))
+                    pendingR.append(contentsOf: UnsafeBufferPointer(start: ch[1].advanced(by: take), count: leftover))
                     pendingReadIdx = 0
                 }
             }
@@ -1161,6 +1451,8 @@ private final class StereoRateConverter {
     private let outFormat: AVAudioFormat
     private let converter: AVAudioConverter
     private let ratio: Double
+    private var reusableInBuffer: AVAudioPCMBuffer?
+    private var reusableOutBuffer: AVAudioPCMBuffer?
 
     init(from sourceRate: Double, to targetRate: Double) throws {
         guard let inFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sourceRate, channels: 2, interleaved: false),
@@ -1176,38 +1468,45 @@ private final class StereoRateConverter {
     }
 
     func convert(left: [Float], right: [Float]) -> (left: [Float], right: [Float]) {
-        let count = min(left.count, right.count)
-        guard count > 0,
-              let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: AVAudioFrameCount(count)) else {
-            return ([], [])
-        }
-        inBuf.frameLength = AVAudioFrameCount(count)
-        if let ch = inBuf.floatChannelData {
-            left.withUnsafeBufferPointer { ch[0].update(from: $0.baseAddress!, count: count) }
-            right.withUnsafeBufferPointer { ch[1].update(from: $0.baseAddress!, count: count) }
-        }
+        autoreleasepool {
+            let count = min(left.count, right.count)
+            guard count > 0 else { return ([], []) }
 
-        let estOut = Int((Double(count) * ratio).rounded(.up)) + 64
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: AVAudioFrameCount(estOut)) else {
-            return ([], [])
-        }
-
-        var supplied = false
-        var error: NSError?
-        _ = converter.convert(to: outBuf, error: &error) { _, outStatus in
-            if supplied {
-                outStatus.pointee = .noDataNow
-                return nil
+            let neededIn = AVAudioFrameCount(count)
+            if reusableInBuffer == nil || (reusableInBuffer?.frameCapacity ?? 0) < neededIn {
+                reusableInBuffer = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: neededIn)
             }
-            supplied = true
-            outStatus.pointee = .haveData
-            return inBuf
-        }
+            guard let inBuf = reusableInBuffer else { return ([], []) }
+            inBuf.frameLength = neededIn
+            if let ch = inBuf.floatChannelData {
+                left.withUnsafeBufferPointer { ch[0].update(from: $0.baseAddress!, count: count) }
+                right.withUnsafeBufferPointer { ch[1].update(from: $0.baseAddress!, count: count) }
+            }
 
-        let got = Int(outBuf.frameLength)
-        guard got > 0, let outCh = outBuf.floatChannelData else { return ([], []) }
-        let outL = Array(UnsafeBufferPointer(start: outCh[0], count: got))
-        let outR = Array(UnsafeBufferPointer(start: outCh[1], count: got))
-        return (outL, outR)
+            let estOut = AVAudioFrameCount(Int((Double(count) * ratio).rounded(.up)) + 64)
+            if reusableOutBuffer == nil || (reusableOutBuffer?.frameCapacity ?? 0) < estOut {
+                reusableOutBuffer = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: estOut)
+            }
+            guard let outBuf = reusableOutBuffer else { return ([], []) }
+            outBuf.frameLength = 0
+
+            var supplied = false
+            var error: NSError?
+            _ = converter.convert(to: outBuf, error: &error) { _, outStatus in
+                if supplied {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                supplied = true
+                outStatus.pointee = .haveData
+                return inBuf
+            }
+
+            let got = Int(outBuf.frameLength)
+            guard got > 0, let outCh = outBuf.floatChannelData else { return ([], []) }
+            let outL = Array(UnsafeBufferPointer(start: outCh[0], count: got))
+            let outR = Array(UnsafeBufferPointer(start: outCh[1], count: got))
+            return (outL, outR)
+        }
     }
 }

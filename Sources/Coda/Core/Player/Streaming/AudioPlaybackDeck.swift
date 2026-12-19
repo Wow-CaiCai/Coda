@@ -243,10 +243,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         currentEntryID = nil
         queuedGapless = nil
         suppressGaplessLoading = false
-        player?.delegate = nil
-        player?.attachVocalRingBuffer(nil)
-        player?.fadeOutAndStop()
+        let oldPlayer = player
         player = nil
+        oldPlayer?.delegate = nil
+        oldPlayer?.attachVocalRingBuffer(nil)
+        oldPlayer?.frameFiltering.remove(entry: "coda.spectrum")
+        oldPlayer?.fadeOutAndStop()
         attachedVocalRingBuffer = nil
         initialSeek = nil
         isSeeking = false

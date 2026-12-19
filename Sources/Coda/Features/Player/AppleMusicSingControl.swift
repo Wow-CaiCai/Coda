@@ -301,7 +301,7 @@ struct AppleMusicSingControl: View {
         ZStack {
             // Apple's official tilted handheld karaoke microphone SF Symbol
             Image(systemName: "music.mic")
-                .font(.system(size: 15.5, weight: .semibold))
+                .font(.system(size: 13.5, weight: .bold))
                 .offset(x: -1, y: 1)
 
             // Signature 3-star sparkle cluster around the mic head

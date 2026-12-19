@@ -78,6 +78,11 @@ struct LikedSongsView: View {
                 MusicLibraryHeader(title: String(localized: "我喜欢的音乐"), icon: "heart.fill",
                                    tracks: tracks, subtitle: provider?.name ?? String(localized: "全部平台"),
                                    filter: $filter, sort: $sort,
+                                   downloadCollection: .init(
+                                       owner: single.map { "playlist:\($0.summary.id)" } ?? "liked:all",
+                                       name: single?.summary.name ?? String(localized: "我喜欢的音乐"),
+                                       enabled: !tracks.isEmpty && !isLoading
+                                   ),
                                    historySource: selectionBinding, historyProviders: lists.map(\.provider),
                                    historyAll: (String(localized: "全部平台"), "heart.fill",
                                                 String(localized: "红心来源"), "likedSourceMenu"),

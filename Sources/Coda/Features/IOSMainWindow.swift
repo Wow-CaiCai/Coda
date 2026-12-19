@@ -1119,7 +1119,12 @@ public struct IOSMainWindow: View {
             // Pass `nil` in portrait so SwiftUI keeps automatic scroll margins for
             // `.tabBarMinimizeBehavior(.onScrollDown)` instead of overriding them with 0.
             .contentMargins(.bottom, isPhoneLandscape ? LandscapeChromeBar.height : nil)
-            .background(NativeTabBarVisibility(hidesBar: isPhoneLandscape))
+            .onPreferenceChange(AppPageColorSchemeKey.self) { activePageColorScheme = $0 }
+            .background(NativeTabBarVisibility(
+                hidesBar: isPhoneLandscape,
+                pageColorScheme: activePageColorScheme,
+                windowColorScheme: resolvedColorScheme
+            ))
     }
 
     @available(iOS 26.0, *)
@@ -1747,10 +1752,19 @@ private struct NowPlayingLoginPresenter: ViewModifier {
 @available(iOS 26.0, *)
 private struct NativeTabBarVisibility: UIViewRepresentable {
     let hidesBar: Bool
+    let pageColorScheme: ColorScheme?
+    let windowColorScheme: ColorScheme
 
     func makeUIView(context: Context) -> Probe { Probe() }
 
     func updateUIView(_ probe: Probe, context: Context) {
+        let schemeChanged = probe.pageColorScheme != pageColorScheme || probe.windowColorScheme != windowColorScheme
+        if schemeChanged {
+            let previousPage = probe.pageColorScheme
+            probe.pageColorScheme = pageColorScheme
+            probe.windowColorScheme = windowColorScheme
+            probe.notifyPageSchemeChanged(from: previousPage, to: pageColorScheme, windowScheme: windowColorScheme)
+        }
         guard probe.hidesBar != hidesBar || !probe.didApplyOnce else { return }
         probe.hidesBar = hidesBar
         probe.apply()
@@ -1759,7 +1773,13 @@ private struct NativeTabBarVisibility: UIViewRepresentable {
     final class Probe: UIView {
         var hidesBar = false
         var didApplyOnce = false
+        var pageColorScheme: ColorScheme?
+        var windowColorScheme: ColorScheme = .light
         private let glassSync = TabAccessoryGlassSync()
+
+        func notifyPageSchemeChanged(from previous: ColorScheme?, to next: ColorScheme?, windowScheme: ColorScheme) {
+            glassSync.pageColorSchemeChanged(from: previous, to: next, windowScheme: windowScheme)
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -1832,6 +1852,7 @@ private final class TabAccessoryGlassSync {
     private var observers: [NSObjectProtocol] = []
     private var pendingSwitchTask: Task<Void, Never>?
     private var pendingIsLight: Bool?
+    private var lightHoldTask: Task<Void, Never>?
 
     func start(locating locate: @escaping () -> UITabBarController?) {
         self.locate = locate
@@ -1852,6 +1873,7 @@ private final class TabAccessoryGlassSync {
     deinit {
         timer?.invalidate()
         pendingSwitchTask?.cancel()
+        lightHoldTask?.cancel()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -1877,12 +1899,55 @@ private final class TabAccessoryGlassSync {
         pendingSwitchTask?.cancel()
         pendingSwitchTask = nil
         pendingIsLight = nil
+        lightHoldTask?.cancel()
+        lightHoldTask = nil
+        tabs?.tabBar.overrideUserInterfaceStyle = .unspecified
+    }
+
+    /// When popping from a dark cover detail page back to a light page in light mode,
+    /// briefly nudge the native Liquid Glass tab bar back to `.light` instead of waiting
+    /// for iOS 26's slow dark -> light hysteresis, then hand control back to Liquid Glass.
+    func pageColorSchemeChanged(from previous: ColorScheme?, to next: ColorScheme?, windowScheme: ColorScheme) {
+        if tabs == nil { tabs = locate?() }
+        guard let tabs, !tabs.isTabBarHidden, tabs.tabBar.window != nil else { return }
+
+        if next == .dark {
+            lightHoldTask?.cancel()
+            lightHoldTask = nil
+            if tabs.tabBar.overrideUserInterfaceStyle != .unspecified {
+                tabs.tabBar.overrideUserInterfaceStyle = .unspecified
+            }
+            return
+        }
+
+        guard previous == .dark, next != .dark, windowScheme == .light else { return }
+
+        pendingSwitchTask?.cancel()
+        pendingSwitchTask = nil
+        pendingIsLight = nil
+        lightHoldTask?.cancel()
+
+        UIView.animate(withDuration: 0.22, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+            tabs.tabBar.overrideUserInterfaceStyle = .light
+        }
+        applyStyle(isLight: false)
+
+        lightHoldTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.lightHoldTask = nil
+            if let tabBar = self.tabs?.tabBar, tabBar.overrideUserInterfaceStyle != .unspecified {
+                tabBar.overrideUserInterfaceStyle = .unspecified
+            }
+            self.refresh()
+        }
     }
 
     private func refresh() {
         // Off screen (turned, or under a full-screen player) the last color stands.
         if tabs == nil { tabs = locate?() }
         guard let tabs, !tabs.isTabBarHidden, tabs.tabBar.window != nil else { return }
+        if lightHoldTask != nil { return }
         if label.map({ !Self.isPlainTitle($0) }) ?? true {
             guard let found = Self.plainTitle(in: tabs.tabBar) else { return }
             if let label, let registration { label.unregisterForTraitChanges(registration) }

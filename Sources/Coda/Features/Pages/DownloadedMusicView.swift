@@ -592,11 +592,10 @@ struct DownloadCollectionButton: View {
     var enabled = true
     var compact = false
     var menuPresentation = false
+    var allowsRedownloadWhenComplete = false
     @ObservedObject private var downloads = DownloadManager.shared
     @EnvironmentObject private var settings: SettingsManager
     @State private var isSubmitting = false
-    @State private var confirmRemoval = false
-    @State private var pendingRemoval: Set<Int> = []
     @State private var isRemoving = false
 
     private var collectionJobs: [DownloadJob] { downloads.jobs.filter { $0.owners.contains(owner) } }
@@ -609,10 +608,14 @@ struct DownloadCollectionButton: View {
         return !ids.isEmpty && ids.count == downloads.downloadedTrackIDs.intersection(ids).count
     }
     private var removalTitle: String {
-        owner.hasPrefix("album:") ? String(localized: "要移除此专辑的所有下载吗？") : String(localized: "要移除此歌单的所有下载吗？")
+        if owner.hasPrefix("album:") { return String(localized: "要移除此专辑的所有下载吗？") }
+        if owner.hasPrefix("recents:") { return String(localized: "要移除最近播放的所有下载吗？") }
+        return String(localized: "要移除此歌单的所有下载吗？")
     }
     private var removalAction: String {
-        owner.hasPrefix("album:") ? String(localized: "移除专辑下载") : String(localized: "移除歌单下载")
+        if owner.hasPrefix("album:") { return String(localized: "移除专辑下载") }
+        if owner.hasPrefix("recents:") { return String(localized: "移除最近播放下载") }
+        return String(localized: "移除歌单下载")
     }
     private var isActive: Bool { collectionJobs.contains { $0.status.isInProgress } }
     private var canResume: Bool { collectionJobs.contains { $0.status.canResume && $0.status != .waitingNetwork } }
@@ -629,7 +632,8 @@ struct DownloadCollectionButton: View {
 
     /// A fresh download, where a tier can be chosen; stop, resume and remove stay plain actions.
     private var offersQualityChoice: Bool {
-        !isActive && !canResume && !isComplete && enabled && !tracks.isEmpty && !isSubmitting && !isRemoving
+        !isActive && !canResume && (!isComplete || allowsRedownloadWhenComplete)
+            && enabled && !tracks.isEmpty && !isSubmitting && !isRemoving
     }
 
     @ViewBuilder private var downloadBody: some View {
@@ -685,12 +689,6 @@ struct DownloadCollectionButton: View {
         .accessibilityIdentifier("collection-download-\(owner)")
         .help(title)
         .disabled(isSubmitting || isRemoving || (!isActive && !canResume && (!enabled || tracks.isEmpty)))
-        .alert(removalTitle, isPresented: $confirmRemoval) {
-            Button("移除下载", role: .destructive) { removeDownloads() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("其他歌单中的相同歌曲也会移除下载。")
-        }
         .contextMenu {
             if !menuPresentation { auxiliaryActions }
         }
@@ -737,8 +735,16 @@ struct DownloadCollectionButton: View {
                 #endif
             }
         }
-        if !downloadedIDs.isEmpty && (!menuPresentation || !isComplete) {
-            Button(removalAction, role: .destructive) { requestRemoval() }
+        if !downloadedIDs.isEmpty && (!menuPresentation || !isComplete || allowsRedownloadWhenComplete) {
+            Button(role: .destructive) {
+                requestRemoval()
+            } label: {
+                #if os(iOS)
+                Label(removalAction, systemImage: "trash")
+                #else
+                Text(removalAction)
+                #endif
+            }
         }
     }
 
@@ -768,19 +774,22 @@ struct DownloadCollectionButton: View {
     }
 
     private func requestRemoval() {
-        pendingRemoval = downloadedIDs
-        guard !pendingRemoval.isEmpty else { return }
-        confirmRemoval = true
+        let ids = downloadedIDs
+        guard !ids.isEmpty, !isRemoving else { return }
+        MeteredDownloadCenter.shared.requestRemoval(
+            title: removalTitle,
+            message: String(localized: "其他歌单中的相同歌曲也会移除下载。")
+        ) {
+            removeDownloads(ids)
+        }
     }
 
-    private func removeDownloads() {
-        let ids = pendingRemoval
+    private func removeDownloads(_ ids: Set<Int>) {
         guard !ids.isEmpty, !isRemoving else { return }
         isRemoving = true
         Task {
             defer { isRemoving = false }
             let succeeded = await downloads.deleteLocalAudio(trackIDs: ids)
-            pendingRemoval = []
             if !succeeded { ToastCenter.shared.show(String(localized: "部分下载未能移除，请重试")) }
         }
     }

@@ -29,8 +29,9 @@ struct AppAboutInfo {
     var upstreamURL: URL? { URL(string: "https://github.com/\(Self.upstreamRepository)") }
     var issuesURL: URL? { repositoryURL?.appendingPathComponent("issues") }
     var releasesURL: URL? { repositoryURL?.appendingPathComponent("releases") }
-    /// Forked builds hide the upstream Telegram group and unconfigured GitHub Pages URL.
-    var communityURL: URL? { nil }
+    /// Invite link of the project's Telegram community group.
+    var communityURL: URL? { URL(string: "https://t.me/+pn4N_e-CBCZiMTc9") }
+    /// Forked builds hide the unconfigured GitHub Pages URL.
     var websiteURL: URL? { nil }
 
     func fileURL(_ path: String) -> URL? { URL(string: "https://github.com/\(repository)/blob/main/\(path)") }

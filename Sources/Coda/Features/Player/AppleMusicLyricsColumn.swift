@@ -26,7 +26,14 @@ final class NowPlayingLyricsInterface: ObservableObject {
 
     /// Latest playback/layout flags updated by `NowPlayingView` without
     /// publishing view invalidations.
-    var showsArtwork: Bool = false
+    var showsArtwork: Bool = false {
+        didSet {
+            if showsArtwork {
+                cancelIdleTimer()
+                if isCollapsed { isCollapsed = false }
+            }
+        }
+    }
     var isPlaying: Bool = false
     var usesLyricsInterface: Bool = false
     var isVoiceOverEnabled: Bool = false
@@ -83,7 +90,7 @@ final class NowPlayingLyricsInterface: ObservableObject {
     /// A tap on blank lyric space toggles the controls. Hiding by hand also
     /// works while paused; VoiceOver keeps them visible.
     func toggleFromTap() {
-        guard !isCollapsed, usesLyricsInterface, !isVoiceOverEnabled,
+        guard !showsArtwork, !isCollapsed, usesLyricsInterface, !isVoiceOverEnabled,
               !isInteractionActive, !isQualityPopoverPresented else {
             registerActivity()
             return

@@ -465,11 +465,11 @@ struct NowPlayingView: View {
             .onChange(of: usesPortraitLyricsInterface) { usesLyrics in
                 portraitControls.usesLyricsInterface = usesLyrics
                 // A track change clears lyrics while the next ones load; keep
-                // collapsed controls hidden then. Reveal only for a song without lyrics.
-                if usesLyrics || player.lyrics == nil {
-                    portraitControls.restartIdleTimer()
-                } else {
+                // collapsed controls hidden then. Reveal on artwork or a song without lyrics.
+                if showsArtwork || (!usesLyrics && player.lyrics != nil) {
                     portraitControls.registerActivity()
+                } else {
+                    portraitControls.restartIdleTimer()
                 }
             }
             .onChange(of: player.currentTrack?.id) { _ in
@@ -571,6 +571,7 @@ struct NowPlayingView: View {
             PortraitPlaybackControlsContainer(
                 controls: portraitControls,
                 showsFullControls: showsFullControls,
+                allowsCollapse: !showsArtwork,
                 fullControls: { collapsed in
                     portraitPlaybackControls(width: width, allowsArtwork: true, collapsed: collapsed)
                 },
@@ -996,6 +997,7 @@ struct NowPlayingView: View {
             PortraitPlaybackControlsContainer(
                 controls: portraitControls,
                 showsFullControls: showsFullControls,
+                allowsCollapse: true,
                 fullControls: { collapsed in
                     portraitPlaybackControls(width: controlsWidth, allowsArtwork: false, collapsed: collapsed, metrics: metrics)
                 },
@@ -2234,11 +2236,12 @@ private final class PortraitLyricsControlsBox: ObservableObject {
 private struct PortraitPlaybackControlsContainer<FullControls: View, UtilityBar: View>: View {
     @ObservedObject var controls: NowPlayingLyricsInterface
     let showsFullControls: Bool
+    var allowsCollapse: Bool = true
     @ViewBuilder let fullControls: (Bool) -> FullControls
     @ViewBuilder let utilityBar: () -> UtilityBar
 
     var body: some View {
-        let collapsed = controls.isCollapsed
+        let collapsed = allowsCollapse && controls.isCollapsed
         Group {
             if showsFullControls {
                 fullControls(collapsed)

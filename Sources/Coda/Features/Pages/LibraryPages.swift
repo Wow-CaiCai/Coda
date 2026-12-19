@@ -34,6 +34,7 @@ private struct RecentsList: View {
     @State private var showSearch = false
     @AppStorage("sort.recentSongs") private var sort: MusicLibrarySort = .original
     @State private var confirmsClear = false
+    @State private var isSavingCached = false
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 
@@ -73,6 +74,16 @@ private struct RecentsList: View {
     var body: some View {
         let allSongs = records.map(\.song)
         let displayed = displayedRecords
+        let cachedUnsavedCount: Int = {
+            var seen = Set<Int>()
+            var count = 0
+            for song in allSongs where seen.insert(song.id).inserted {
+                if downloads.cachedTrackIDs.contains(song.id) && !downloads.downloadedTrackIDs.contains(song.id) {
+                    count += 1
+                }
+            }
+            return count
+        }()
         SongCollectionSplitPage {
             // A platform still loading keeps its header, so another can be chosen.
             if provider == nil && isLoading && records.isEmpty {
@@ -82,6 +93,23 @@ private struct RecentsList: View {
                                    tracks: allSongs,
                                    subtitle: provider?.name ?? String(localized: "本地"),
                                    filter: $filter, sort: $sort,
+                                   downloadCollection: .init(
+                                       owner: provider.map { "recents:\($0.rawValue)" } ?? "recents:local",
+                                       name: provider.map { String(localized: "最近播放 · \($0.name)") } ?? String(localized: "最近播放"),
+                                       enabled: !allSongs.isEmpty && !isLoading,
+                                       allowsRedownloadWhenComplete: true
+                                   ),
+                                   saveCached: {
+                                       guard !isSavingCached else { return }
+                                       isSavingCached = true
+                                       let targets = allSongs
+                                       Task {
+                                           defer { isSavingCached = false }
+                                           await downloads.saveCachedTracksToDownloads(targets)
+                                       }
+                                   },
+                                   saveCachedCount: cachedUnsavedCount,
+                                   isSavingCached: isSavingCached,
                                    historySource: $selection, historyProviders: providers,
                                    clear: !usesCloudHistory && !records.isEmpty ? { confirmsClear = true } : nil,
                                    showSearch: $showSearch) {
@@ -163,11 +191,13 @@ private struct RecentsList: View {
             _ = await (history, cache)
             return
         }
+        async let cache: Void = downloads.refreshCachedTracks()
         await resource.load(lifetime: 60, force: force) {
             try await MusicProviderContext.scope(provider) {
                 try await MusicLibrary.recentSongs(limit: provider.descriptor.recentPlaysLimit)
             }
         }
+        _ = await cache
     }
 }
 

@@ -599,6 +599,13 @@ struct MusicLibraryCardLoadingView: View {
     }
 }
 
+struct MusicLibraryDownloadConfig {
+    let owner: String
+    let name: String
+    var enabled: Bool = true
+    var allowsRedownloadWhenComplete: Bool = false
+}
+
 /// Library destinations share the liked-music header without playlist-only actions.
 struct MusicLibraryHeader: View {
     let title: String
@@ -610,6 +617,10 @@ struct MusicLibraryHeader: View {
     var selectDownloads: (() -> Void)? = nil
     var scanLocal: (() -> Void)? = nil
     var isScanningLocal = false
+    var downloadCollection: MusicLibraryDownloadConfig? = nil
+    var saveCached: (() -> Void)? = nil
+    var saveCachedCount: Int = 0
+    var isSavingCached = false
     var downloadTaskCount: Int = 0
     var openDownloadTasks: (() -> Void)? = nil
     /// Platforms the more menu offers to upload to.
@@ -714,6 +725,30 @@ struct MusicLibraryHeader: View {
                 }
                 .disabled(isScanningLocal)
                 .accessibilityIdentifier("scan-local-music")
+            }
+            if let saveCached {
+                Button(action: saveCached) {
+                    Label(
+                        isSavingCached
+                            ? String(localized: "正在转存到本地…")
+                            : (saveCachedCount > 0
+                                ? String(localized: "缓存转本地（\(saveCachedCount)）")
+                                : String(localized: "缓存转本地")),
+                        systemImage: "square.and.arrow.down.on.square"
+                    )
+                }
+                .disabled(isSavingCached || saveCachedCount == 0)
+                .accessibilityIdentifier("save-cached-tracks")
+            }
+            if let downloadCollection {
+                DownloadCollectionButton(
+                    tracks: tracks,
+                    owner: downloadCollection.owner,
+                    name: downloadCollection.name,
+                    enabled: downloadCollection.enabled,
+                    menuPresentation: true,
+                    allowsRedownloadWhenComplete: downloadCollection.allowsRedownloadWhenComplete
+                )
             }
             if let upload, !uploadTargets.isEmpty {
                 uploadActions(upload)

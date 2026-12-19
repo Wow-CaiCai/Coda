@@ -20,6 +20,13 @@ struct DownloadNoticePrompt: Identifiable {
     let accept: () -> Void
 }
 
+struct CollectionDownloadRemovalPrompt: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let confirm: () -> Void
+}
+
 @MainActor
 final class MeteredDownloadCenter: ObservableObject {
     static let shared = MeteredDownloadCenter()
@@ -27,6 +34,7 @@ final class MeteredDownloadCenter: ObservableObject {
 
     @Published var prompt: MeteredDownloadPrompt?
     @Published var notice: DownloadNoticePrompt?
+    @Published var removalPrompt: CollectionDownloadRemovalPrompt?
     @Published var sourceRequest: DownloadSourceRequest?
     /// 音源优选 for the song that is playing; hosted here with the other
     /// presentations menus cannot hold.
@@ -55,6 +63,13 @@ final class MeteredDownloadCenter: ObservableObject {
             return
         }
         confirmNetwork(bulk: bulk, count: count, network: network, run: run)
+    }
+
+    func requestRemoval(title: String, message: String, confirm: @escaping () -> Void) {
+        removalPrompt = nil
+        presentAfterMenuDismiss {
+            self.removalPrompt = CollectionDownloadRemovalPrompt(title: title, message: message, confirm: confirm)
+        }
     }
 
     /// One song: opens the download source sheet (cached, official tiers, and
@@ -144,6 +159,21 @@ private struct MeteredDownloadAlertHost: View {
                 Button("取消", role: .cancel) { center.notice = nil }
             } message: { _ in
                 Text(DownloadNotice.text)
+            })
+            .background(Color.clear.alert(
+                center.removalPrompt?.title ?? "",
+                isPresented: Binding(get: { enabled && center.removalPrompt != nil }, set: {
+                    if enabled && !$0 { center.removalPrompt = nil }
+                }),
+                presenting: enabled ? center.removalPrompt : nil
+            ) { prompt in
+                Button("移除下载", role: .destructive) {
+                    center.removalPrompt = nil
+                    prompt.confirm()
+                }
+                Button("取消", role: .cancel) { center.removalPrompt = nil }
+            } message: { prompt in
+                Text(prompt.message)
             })
             .sheet(item: Binding(get: { enabled ? center.sourceRequest : nil }, set: {
                 if enabled, $0 == nil { center.sourceRequest = nil }

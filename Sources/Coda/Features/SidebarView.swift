@@ -333,7 +333,7 @@ struct SidebarView: View {
                             try await MusicLibrary.deletePlaylist(id: playlist.id)
                             if selection == .playlist(playlist.id) { selection = .home }
                             await account.refreshLibrary()
-                        } catch { ToastCenter.shared.show("删除失败：\(error.localizedDescription)") }
+                        } catch { ToastCenter.shared.show(String(localized: "删除失败：\(error.localizedDescription)")) }
                     }
                 }
             } else if !aggregateMode.isCreated(playlist, on: provider), provider.supports(.playlistSubscriptions) {
@@ -342,7 +342,7 @@ struct SidebarView: View {
                         do {
                             try await MusicLibrary.subscribePlaylist(id: playlist.id, subscribe: false)
                             await account.refreshLibrary()
-                        } catch { ToastCenter.shared.show("取消收藏失败：\(error.localizedDescription)") }
+                        } catch { ToastCenter.shared.show(String(localized: "取消收藏失败：\(error.localizedDescription)")) }
                     }
                 }
             }
@@ -786,7 +786,7 @@ struct AccountDetailsView: View {
             isLoadingRecords = false
         } catch {
             guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, rankPeriod == period else { return }
-            recordError = "听歌排行加载失败，请重试"
+            recordError = String(localized: "听歌排行加载失败，请重试")
             isLoadingRecords = false
         }
     }

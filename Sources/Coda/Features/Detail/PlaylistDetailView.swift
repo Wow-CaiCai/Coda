@@ -164,7 +164,7 @@ struct PlaylistDetailView: View {
                     try await PlatformCatalogStore.shared.renamePlaylist(id: playlistID, name: name)
                 }
                 model.detail?.name = verified
-                ToastCenter.shared.show("歌单已重命名")
+                ToastCenter.shared.show(String(localized: "歌单已重命名"))
             } catch { ToastCenter.shared.show(error.localizedDescription) }
         }
     }
@@ -177,9 +177,9 @@ struct PlaylistDetailView: View {
             do {
                 try await MusicLibrary.deletePlaylist(id: playlistID)
                 await account.refreshLibrary()
-                ToastCenter.shared.show("歌单已删除")
+                ToastCenter.shared.show(String(localized: "歌单已删除"))
                 if let onDeleted { onDeleted() } else { dismiss() }
-            } catch { ToastCenter.shared.show("删除失败：\(error.localizedDescription)") }
+            } catch { ToastCenter.shared.show(String(localized: "删除失败：\(error.localizedDescription)")) }
         }
     }
 

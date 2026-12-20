@@ -12,22 +12,26 @@ enum Disclaimer {
         let body: String
     }
 
-    static let summary = "使用 Coda 前请阅读以下条款，点按“同意并继续”即表示接受。"
+    static var summary: String {
+        String(localized: "使用 Coda 前请阅读以下条款，点按“同意并继续”即表示接受。")
+    }
 
-    static let clauses: [Clause] = [
-        Clause(id: 1, title: "软件性质",
-               body: "Coda 是开源的第三方音乐播放器，本身不提供任何音乐内容。"),
-        Clause(id: 2, title: "插件与音源",
-               body: "插件和音源脚本来自第三方，会联网并可能使用你的账号信息，请只使用你信任的来源。由此导致的账号受限等风险由你承担。"),
-        Clause(id: 3, title: "版权与用途",
-               body: "内容版权归原权利人所有，仅供个人学习交流，请勿传播或商用，请支持正版。"),
-        Clause(id: 4, title: "隐私",
-               body: "开发者不收集任何数据。登录信息保存在本机；开启账号同步后，也会存入你的 iCloud Drive。"),
-        Clause(id: 5, title: "免责",
-               body: "本软件按“现状”提供，在法律允许范围内，开发者不对使用造成的损失负责。本项目以 AGPL v3.0 发布。"),
-        Clause(id: 6, title: "其他",
-               body: "如有侵权请通过 GitHub Issues 联系。条款更新后需重新确认。"),
-    ]
+    static var clauses: [Clause] {
+        [
+            Clause(id: 1, title: String(localized: "软件性质"),
+                   body: String(localized: "Coda 是开源的第三方音乐播放器，本身不提供任何音乐内容。")),
+            Clause(id: 2, title: String(localized: "插件与音源"),
+                   body: String(localized: "插件和音源脚本来自第三方，会联网并可能使用你的账号信息，请只使用你信任的来源。由此导致的账号受限等风险由你承担。")),
+            Clause(id: 3, title: String(localized: "版权与用途"),
+                   body: String(localized: "内容版权归原权利人所有，仅供个人学习交流，请勿传播或商用，请支持正版。")),
+            Clause(id: 4, title: String(localized: "隐私"),
+                   body: String(localized: "开发者不收集任何数据。登录信息保存在本机；开启账号同步后，也会存入你的 iCloud Drive。")),
+            Clause(id: 5, title: String(localized: "免责"),
+                   body: String(localized: "本软件按“现状”提供，在法律允许范围内，开发者不对使用造成的损失负责。本项目以 AGPL v3.0 发布。")),
+            Clause(id: 6, title: String(localized: "其他"),
+                   body: String(localized: "如有侵权请通过 GitHub Issues 联系。条款更新后需重新确认。")),
+        ]
+    }
 }
 
 /// Disclaimer page. With `onAgree`/`onDecline` it is the first-launch gate;

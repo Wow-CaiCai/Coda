@@ -314,15 +314,25 @@ struct CustomSourcesSection: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private static let platformNames = ["wy": "网易云", "tx": "QQ 音乐", "kg": "酷狗", "kw": "酷我", "mg": "咪咕", "qs": "汽水"]
+    private static func platformName(for code: String) -> String? {
+        switch code {
+        case "wy": return String(localized: "网易云")
+        case "tx": return String(localized: "QQ 音乐")
+        case "kg": return String(localized: "酷狗")
+        case "kw": return String(localized: "酷我")
+        case "mg": return String(localized: "咪咕")
+        case "qs": return String(localized: "汽水")
+        default: return nil
+        }
+    }
 
     /// "网易云、QQ 音乐 · 最高 无损": the best tier by the name the source list uses.
     static func capabilitySummary(_ capabilities: [String: [String]]?) -> String? {
         guard let capabilities, !capabilities.isEmpty else { return nil }
-        let names = CustomAudioSource.searchablePlatforms.filter { capabilities[$0] != nil }.compactMap { platformNames[$0] }
+        let names = CustomAudioSource.searchablePlatforms.filter { capabilities[$0] != nil }.compactMap(platformName(for:))
         let listed = capabilities.values.map(LXQualityToken.effective)
         let best = CustomAudioSource.tokenOrder.last { token in listed.contains { $0.contains(token) } }
-        return names.joined(separator: "、") + (best.map { " · 最高 \(CustomSourcePin.tokenTitle($0))" } ?? "")
+        return names.joined(separator: String(localized: "、")) + (best.map { String(localized: " · 最高 \(CustomSourcePin.tokenTitle($0))") } ?? "")
     }
 }
 

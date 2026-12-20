@@ -112,9 +112,9 @@ enum MusicProviderError: LocalizedError {
     case unsupported, missingTrack, storage(OSStatus)
     var errorDescription: String? {
         switch self {
-        case .unsupported: return "当前音乐平台暂不支持此功能"
-        case .missingTrack: return "歌曲来源信息已失效，请重新加载歌单或搜索"
-        case .storage(let code): return "账号凭证保存失败（\(code)）"
+        case .unsupported: return String(localized: "当前音乐平台暂不支持此功能")
+        case .missingTrack: return String(localized: "歌曲来源信息已失效，请重新加载歌单或搜索")
+        case .storage(let code): return String(localized: "账号凭证保存失败（\(Int(code))）")
         }
     }
 }

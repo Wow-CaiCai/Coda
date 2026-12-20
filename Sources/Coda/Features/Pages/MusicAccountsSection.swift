@@ -117,7 +117,7 @@ struct MusicAccountsSection: View {
                 Button {
                     do {
                         Platform.copyToPasteboard(string: try manager.exportLoginData())
-                        ToastCenter.shared.show("登录数据已复制到剪贴板")
+                        ToastCenter.shared.show(String(localized: "登录数据已复制到剪贴板"))
                     } catch { presentation.errorMessage = error.localizedDescription }
                 } label: {
                     actionLabel("导出登录数据到剪贴板", systemImage: "square.and.arrow.up")
@@ -131,7 +131,9 @@ struct MusicAccountsSection: View {
                             if !AccountStore.shared.hasAuthCookie { await aggregate.adoptBase() }
                             await aggregate.refresh(force: true)
                         }
-                        ToastCenter.shared.show(count > 0 ? "已导入 \(count) 个账号，可在列表中启用" : "当前账号已登录，无需重复导入")
+                        ToastCenter.shared.show(count > 0
+                            ? String(localized: "已导入 \(count) 个账号，可在列表中启用")
+                            : String(localized: "当前账号已登录，无需重复导入"))
                     } catch { presentation.errorMessage = error.localizedDescription }
                 } label: {
                     actionLabel("从剪贴板导入登录数据", systemImage: "square.and.arrow.down")
@@ -294,8 +296,8 @@ struct AccountValidityBadge: View {
     let status: MusicAccountValidity
 
     var body: some View {
-        StatusDot(color: color, isChecking: status == .checking, help: status.rawValue,
-                  accessibilityLabel: "登录状态：\(status.rawValue)")
+        StatusDot(color: color, isChecking: status == .checking, help: status.localizedTitle,
+                  accessibilityLabel: String(localized: "登录状态：\(status.localizedTitle)"))
     }
 
     private var color: Color {

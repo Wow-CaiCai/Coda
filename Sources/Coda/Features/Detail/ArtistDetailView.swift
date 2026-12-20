@@ -249,7 +249,7 @@ struct ArtistDetailView: View {
             Menu {
                 PlatformPageMenu(page: page(artist), replace: replaceDestination)
                 DownloadCollectionButton(tracks: hotSongs, owner: "artist:\(artistID)",
-                                         name: "\(artist.name) · 热门单曲", menuPresentation: true)
+                                         name: String(localized: "\(artist.name) · 热门单曲"), menuPresentation: true)
             } label: { PlaylistMoreLabel() }
             .preparesPlatforms(of: page(artist))
             .accessibilityLabel("更多操作")

@@ -80,7 +80,7 @@ extension MusicPlatform {
     /// the platform's user IDs are not Coda's.
     func account(from session: PlatformProfile) -> UserProfile? {
         let id = PlatformCatalogStore.identifier(provider: provider, kind: "account", value: session.userID)
-        let nickname = session.nickname.isEmpty ? "\(provider.name)用户 \(session.userID)" : session.nickname
+        let nickname = session.nickname.isEmpty ? String(localized: "\(provider.name)用户 \(session.userID)") : session.nickname
         var object: [String: Any] = ["userId": id, "nickname": nickname, "vipType": session.vipType]
         object["avatarUrl"] = session.avatarURL
         return try? PlatformCatalogStore.decode(UserProfile.self, object)

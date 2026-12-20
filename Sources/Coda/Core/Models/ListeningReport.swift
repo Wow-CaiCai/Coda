@@ -48,9 +48,9 @@ enum ListeningReportPeriod: String, CaseIterable, Identifiable, Hashable {
             let format = Date.FormatStyle(calendar: calendar).month(.defaultDigits).day()
             return "\(start.formatted(format)) – \(end.formatted(format))"
         case .month:
-            return "\(year)年\(calendar.component(.month, from: start))月"
+            return String(localized: "\(year)年\(calendar.component(.month, from: start))月")
         case .year:
-            return "\(year)年"
+            return String(localized: "\(year)年")
         case .all:
             return String(localized: "全部时间")
         }
@@ -215,7 +215,7 @@ struct ListeningReport {
             let label: String
             switch unit {
             case .day: label = "\(calendar.component(.day, from: cursor))"
-            case .month: label = "\(calendar.component(.month, from: cursor))月"
+            case .month: label = String(localized: "\(calendar.component(.month, from: cursor))月")
             case .year: label = "\(calendar.component(.year, from: cursor))"
             }
             result.append(Bucket(start: cursor, label: label, seconds: 0))

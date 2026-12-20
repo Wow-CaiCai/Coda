@@ -44,7 +44,7 @@ struct LyricsSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable
 
     var title: String {
         switch rawValue {
-        case "automatic": return "自动优选"
+        case "automatic": return String(localized: "自动优选")
         case "amll": return "AMLL TTML"
         case "lrclib": return "LRCLIB"
         default: return provider?.name ?? rawValue
@@ -120,8 +120,8 @@ enum AlternativeLyricsAPI {
         case noMatch, invalidResponse
         var errorDescription: String? {
             switch self {
-            case .noMatch: return "此来源没有找到匹配的同步歌词，请尝试其他来源。"
-            case .invalidResponse: return "歌词来源暂时不可用，请稍后重试或切换来源。"
+            case .noMatch: return String(localized: "此来源没有找到匹配的同步歌词，请尝试其他来源。")
+            case .invalidResponse: return String(localized: "歌词来源暂时不可用，请稍后重试或切换来源。")
             }
         }
     }

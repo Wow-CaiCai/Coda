@@ -74,12 +74,13 @@ struct AutoMixSettingsSection: View {
     }
 
     private var footer: String {
-        switch preferences.mode {
-        case .smart:
-            "\(preferences.mode.description)\(preferences.fallbackBehavior.description)"
-        case .fixed:
-            "\(preferences.mode.description)\(preferences.fadeCurve.description)"
+        let first = preferences.mode.description
+        let second = switch preferences.mode {
+        case .smart: preferences.fallbackBehavior.description
+        case .fixed: preferences.fadeCurve.description
         }
+        let separator = first.hasSuffix("。") ? "" : " "
+        return "\(first)\(separator)\(second)"
     }
 
     private func caption(_ title: String, detail: String) -> some View {

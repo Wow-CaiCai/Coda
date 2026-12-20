@@ -1044,7 +1044,7 @@ enum PlayerControlAppearance {
 /// Shared transport appearance for full and docked playback controls.
 struct PlayerTransportButton: View {
     let icon: String
-    let label: String
+    let label: LocalizedStringKey
     var size: CGFloat = 28
     let width: CGFloat
     var tint: Color = PlayerControlAppearance.tint

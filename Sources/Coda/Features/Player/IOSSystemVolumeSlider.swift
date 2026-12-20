@@ -107,7 +107,7 @@ struct IOSSystemVolumeSlider: View {
             if let slider = volumeSlider, slider !== trackedSlider {
                 trackedSlider = slider
                 slider.addTarget(self, action: #selector(sliderValueChanged), for: .valueChanged)
-                slider.accessibilityLabel = "音量"
+                slider.accessibilityLabel = String(localized: "音量")
             }
             updateRail()
         }
@@ -126,7 +126,7 @@ struct IOSSystemVolumeSlider: View {
                 setVolumeThumbImage(state == .highlighted ? thumb : hiddenThumb, for: state)
             }
             // Keep VoiceOver on the native adjustable control.
-            volumeSlider?.accessibilityLabel = "音量"
+            volumeSlider?.accessibilityLabel = String(localized: "音量")
             setNeedsLayout()
         }
 

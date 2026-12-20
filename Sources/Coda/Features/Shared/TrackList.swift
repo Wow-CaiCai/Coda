@@ -531,7 +531,11 @@ struct TrackRow: View {
                         .font(.system(size: 10).monospacedDigit())
                 }
                 .foregroundStyle(change > 0 ? Color.red : change < 0 ? Color.green : Color.secondary)
-                .accessibilityLabel(change == 0 ? "排名不变" : "\(change > 0 ? "上升" : "下降") \(abs(change)) 名")
+                .accessibilityLabel(change == 0
+                                    ? String(localized: "排名不变")
+                                    : change > 0
+                                        ? String(localized: "上升 \(abs(change)) 名")
+                                        : String(localized: "下降 \(abs(change)) 名"))
             }
         } else {
             Text("—")

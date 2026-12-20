@@ -35,8 +35,8 @@ struct AccountCardIdentity {
     }
 
     var accessibilityText: String {
-        if isGuest { return "\(provider.name)，未登录" }
-        return [provider.name, nickname, validity.rawValue, membership].compactMap { $0 }.joined(separator: "，")
+        if isGuest { return String(localized: "\(provider.name)，未登录") }
+        return [provider.name, nickname, validity.localizedTitle, membership].compactMap { $0 }.joined(separator: "，")
     }
 }
 

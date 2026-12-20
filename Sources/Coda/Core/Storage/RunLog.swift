@@ -29,10 +29,36 @@ public enum RunLog {
         case notice = "提示"
 
         var id: String { rawValue }
+
+        var localizedTitle: String {
+            switch self {
+            case .app: return String(localized: "应用")
+            case .account: return String(localized: "账号")
+            case .playback: return String(localized: "播放")
+            case .library: return String(localized: "音乐库")
+            case .source: return String(localized: "音源")
+            case .plugin: return String(localized: "插件")
+            case .download: return String(localized: "下载")
+            case .storage: return String(localized: "存储")
+            case .settings: return String(localized: "设置")
+            case .sync: return String(localized: "同步")
+            case .update: return String(localized: "更新")
+            case .performance: return String(localized: "性能")
+            case .notice: return String(localized: "提示")
+            }
+        }
     }
 
     enum Level: String {
         case info = "信息", warning = "警告", error = "错误"
+
+        var localizedTitle: String {
+            switch self {
+            case .info: return String(localized: "信息")
+            case .warning: return String(localized: "警告")
+            case .error: return String(localized: "错误")
+            }
+        }
     }
 
     private static let queue = DispatchQueue(label: "wow.caicai.coda.run-log")

@@ -692,7 +692,7 @@ private struct PlaybackSourceAccountHeader: View {
 
     private func membershipBadge(_ membership: MusicMembership) -> some View {
         let tint = membership.isMember ? Theme.accent : Color.secondary
-        return Text(membership.rawValue)
+        return Text(membership.localizedTitle)
             .font(Theme.Typography.badge.weight(.bold))
             .foregroundStyle(tint)
             .lineLimit(1)

@@ -603,7 +603,7 @@
 "问题反馈" = "Report an Issue";
 "版本发布" = "Releases";
 "开源" = "Open Source";
-"开源许可与致谢" = "Open Source Licenses & Acknowledgements";
+"开源许可与致谢" = "Licenses & Acknowledgements";
 "Coda 是开源的第三方音乐播放器，以 GNU AGPL v3.0 发布，使用并参考了多个开源项目。内容版权归原权利人所有。" = "Coda is an open-source third-party music player released under the GNU AGPL v3.0. It uses and references several open-source projects. All content rights belong to their respective owners.";
 "免责声明" = "Disclaimer";
 "许可证" = "Licenses";
@@ -937,7 +937,7 @@
 "拖动歌单调整在音乐库中的顺序，新歌单会排在最前。" = "Drag playlists to reorder them in your library. New playlists appear first.";
 "恢复默认顺序" = "Reset Order";
 "调整歌单顺序" = "Reorder Playlists";
-"搜索歌曲、歌手、专辑、歌单" = "Search songs, artists, albums, playlists";
+"搜索歌曲、歌手、专辑、歌单" = "Songs, artists, albums, playlists";
 "搜索建议" = "Search Suggestions";
 "热搜" = "Trending Searches";
 "%@搜索失败" = "%@ search failed";

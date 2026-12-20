@@ -211,6 +211,7 @@ struct EmptyStateView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

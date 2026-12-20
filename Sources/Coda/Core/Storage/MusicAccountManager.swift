@@ -16,6 +16,15 @@ enum MusicAccountValidity: String {
     case valid = "有效"
     case invalid = "失效"
     case unknown = "暂无法验证"
+
+    var localizedTitle: String {
+        switch self {
+        case .checking: return String(localized: "验证中…")
+        case .valid: return String(localized: "有效")
+        case .invalid: return String(localized: "失效")
+        case .unknown: return String(localized: "暂无法验证")
+        }
+    }
 }
 
 @MainActor
@@ -85,8 +94,8 @@ final class MusicAccountManager: ObservableObject {
         case empty, invalid
         var errorDescription: String? {
             switch self {
-            case .empty: return "没有可导出的登录数据，请先登录账号。"
-            case .invalid: return "剪贴板中没有有效的 Coda 登录数据，或数据版本不受支持。"
+            case .empty: return String(localized: "没有可导出的登录数据，请先登录账号。")
+            case .invalid: return String(localized: "剪贴板中没有有效的 Coda 登录数据，或数据版本不受支持。")
             }
         }
     }
@@ -190,9 +199,11 @@ final class MusicAccountManager: ObservableObject {
 
     /// Membership line shown under an account in settings and the sidebar.
     func membershipTitle(for item: MusicAccount) -> String {
-        if refreshingMembershipIDs.contains(item.id), item.membership == nil { return "查询中…" }
-        let title = item.membership?.membership.rawValue ?? MusicMembership.unknown.rawValue
-        return failedMembershipIDs.contains(item.id) && item.membership != nil ? title + "（待更新）" : title
+        if refreshingMembershipIDs.contains(item.id), item.membership == nil { return String(localized: "查询中…") }
+        let title = (item.membership?.membership ?? .unknown).localizedTitle
+        return failedMembershipIDs.contains(item.id) && item.membership != nil
+            ? String(localized: "\(title)（待更新）")
+            : title
     }
     /// Makes a saved account the base one: the account behind single-account pages.
     /// Songs of every platform stay playable, so the queue is left alone.
@@ -300,7 +311,9 @@ final class MusicAccountManager: ObservableObject {
     }
 
     func addedMessage(for item: MusicAccount) -> String {
-        AggregateMode.shared.isUsing(item) ? "已启用\(item.nickname)" : "已添加\(item.nickname)，可在账号列表中启用"
+        AggregateMode.shared.isUsing(item)
+            ? String(localized: "已启用\(item.nickname)")
+            : String(localized: "已添加\(item.nickname)，可在账号列表中启用")
     }
 
     private func activate(_ provider: MusicProvider) async {

@@ -217,7 +217,9 @@ struct AlbumDetailView: View {
             artworkURL: album.picUrl, title: album.name,
             subtitle: album.artist?.name ?? String(localized: "专辑"),
             avatarURL: album.artist?.picUrl,
-            metadataText: album.publishTime > 0 ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))" : "\(tracks.count) 首歌曲 · \(totalDuration)",
+            metadataText: album.publishTime > 0
+                ? String(localized: "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))")
+                : String(localized: "\(tracks.count) 首歌曲 · \(totalDuration)"),
             filter: $filter, searchFocused: $searchFocused,
             searchPlaceholder: String(localized: "在专辑中搜索")
         ) {

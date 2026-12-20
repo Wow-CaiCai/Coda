@@ -879,7 +879,9 @@ struct AudioQualityOption: Identifiable, Equatable {
         let kbps = bitrate / 1000
         let rounded = String(format: "%.1f", kbps)
         let text = rounded.hasSuffix(".0") ? String(rounded.dropLast(2)) : rounded
-        return "\(name) · \(estimated ? "约" : "")\(text) kbps"
+        return estimated
+            ? String(localized: "\(name) · 约\(text) kbps")
+            : "\(name) · \(text) kbps"
     }
 
     static func unified(_ options: [AudioQualityOption]) -> [AudioQualityOption] {

@@ -10,8 +10,8 @@ enum QishuiAudioError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .encryptedAudio: return "音频解密失败"
-        case .unavailable: return "音频文件不可用"
+        case .encryptedAudio: return String(localized: "音频解密失败")
+        case .unavailable: return String(localized: "音频文件不可用")
         }
     }
 }

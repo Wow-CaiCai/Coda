@@ -81,8 +81,8 @@ struct RunLogView: View {
                 } header: {
                     HStack {
                         Text(matching.count > Self.shownLimit
-                             ? "最近 \(Self.shownLimit) 条（共 \(matching.count) 条）"
-                             : "共 \(matching.count) 条")
+                             ? String(localized: "最近 \(Self.shownLimit) 条（共 \(matching.count) 条）")
+                             : String(localized: "共 \(matching.count) 条"))
                         Spacer()
                         Button {
                             Task { await model.reload() }

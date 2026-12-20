@@ -9,6 +9,8 @@
 /* Begin PBXBuildFile section */
 		08B0DE0148ADA0B394AB613F /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = E2D57F7E6C3F5136DAF6322F /* LICENSE */; };
 		0A2B4E3E38405A59DBC1AEA2 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9612D317EF476475C29BFEED /* PrivacyInfo.xcprivacy */; };
+		1A2B3C4D5E6F708192A3B4C5 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 2B3C4D5E6F708192A3B4C5D6 /* Localizable.strings */; };
+		1B2C3D4E5F60718293A4B5C6 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 2C3D4E5F60718293A4B5C6D7 /* InfoPlist.strings */; };
 		57693DB7F4AAC2DDA7D8A62E /* CodaIOSUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5155B9FE65F4DACE335B77B /* CodaIOSUITests.swift */; };
 		579F287B9B2563ECED9A522E /* CodaIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB6F43736A7C81331ED98F6A /* CodaIOSApp.swift */; };
 		7DAEE54849166791FB0DD0E9 /* CodaCore in Frameworks */ = {isa = PBXBuildFile; productRef = B4D0112AD2834F6706463FCF /* CodaCore */; };
@@ -30,6 +32,10 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		3A4B5C6D7E8F9012A3B4C5D6 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		3B4C5D6E7F809123B4C5D6E7 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		3C4D5E6F70819234C5D6E7F8 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		3D4E5F6071829345D6E7F809 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		4F4C6821CD0A5450563AE1EF /* CodaIOSCoreTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CodaIOSCoreTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		5AAAA9C1D5EBB7F61ACFB5B0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		5D3392DE1AE24C9863DD9E48 /* CarPlayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlayTests.swift; sourceTree = "<group>"; };
@@ -86,6 +92,8 @@
 		4EC472C528C7B9441FF4D952 /* Resources */ = {
 			isa = PBXGroup;
 			children = (
+				2C3D4E5F60718293A4B5C6D7 /* InfoPlist.strings */,
+				2B3C4D5E6F708192A3B4C5D6 /* Localizable.strings */,
 				9612D317EF476475C29BFEED /* PrivacyInfo.xcprivacy */,
 			);
 			path = Resources;
@@ -268,10 +276,11 @@
 				};
 			};
 			buildConfigurationList = C24C4C4B38DBFEAE4E9AD81A /* Build configuration list for PBXProject "CodaIOS" */;
-			developmentRegion = en;
+			developmentRegion = zh-Hans;
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				Base,
+				"zh-Hans",
 				en,
 			);
 			mainGroup = B92C05327E856CCD80516E6F;
@@ -298,13 +307,36 @@
 			files = (
 				9A106882EF37DD3B21B5269C /* Assets.xcassets in Resources */,
 				B110ACC32CC00FF008127E5A /* COPYING in Resources */,
+				1B2C3D4E5F60718293A4B5C6 /* InfoPlist.strings in Resources */,
 				08B0DE0148ADA0B394AB613F /* LICENSE in Resources */,
+				1A2B3C4D5E6F708192A3B4C5 /* Localizable.strings in Resources */,
 				0A2B4E3E38405A59DBC1AEA2 /* PrivacyInfo.xcprivacy in Resources */,
 				D9F91CD66CD84FCA9C9D1BF7 /* ThirdPartyNotices in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXVariantGroup section */
+		2B3C4D5E6F708192A3B4C5D6 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				3A4B5C6D7E8F9012A3B4C5D6 /* en */,
+				3B4C5D6E7F809123B4C5D6E7 /* zh-Hans */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+		2C3D4E5F60718293A4B5C6D7 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				3C4D5E6F70819234C5D6E7F8 /* en */,
+				3D4E5F6071829345D6E7F809 /* zh-Hans */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin PBXSourcesBuildPhase section */
 		6D7BF9460DD36B5E3D1E3DB3 /* Sources */ = {

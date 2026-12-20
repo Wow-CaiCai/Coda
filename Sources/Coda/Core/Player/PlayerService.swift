@@ -551,7 +551,7 @@ final class PlayerService: ObservableObject {
         } catch {
             // Keep the previous behavior, and the switch in step with it.
             SettingsManager.shared.mixWithOtherApps = sessionMixesWithOthers
-            ToastCenter.shared.show("无法切换播放方式，请稍后重试")
+            ToastCenter.shared.show(String(localized: "无法切换播放方式，请稍后重试"))
         }
         guard resumes else { return }
         engine.play()
@@ -977,7 +977,7 @@ final class PlayerService: ObservableObject {
                         let reason = resolution.failures.first?.reason ?? String(localized: "没有找到这首歌")
                         ToastCenter.shared.show(String(localized: "该音源暂时无法播放：\(reason)"))
                     } else {
-                        ToastCenter.shared.show("当前音源暂不支持此音质，继续原音质播放")
+                        ToastCenter.shared.show(String(localized: "当前音源暂不支持此音质，继续原音质播放"))
                     }
                     return
                 }
@@ -998,11 +998,11 @@ final class PlayerService: ObservableObject {
                       currentTrack?.id == track.id, scope == offlineAccountScope else { return }
                 guard let data = result, let address = data.url,
                       let platformURL = track.playbackURL(address) else {
-                    ToastCenter.shared.show("当前歌曲或账号暂不支持此音质，继续原音质播放")
+                    ToastCenter.shared.show(String(localized: "当前歌曲或账号暂不支持此音质，继续原音质播放"))
                     return
                 }
                 guard data.freeTrialInfo == nil || isTrial else {
-                    ToastCenter.shared.show("此音质仅可试听，继续原音质完整播放")
+                    ToastCenter.shared.show(String(localized: "此音质仅可试听，继续原音质完整播放"))
                     return
                 }
                 url = platformURL
@@ -1017,7 +1017,7 @@ final class PlayerService: ObservableObject {
                external?.id == currentExternalSourceID, trial == isTrial {
                 if choice != nil { pinnedSource = nil; return }
                 if let actual, !alwaysHighest, actual != quality {
-                    ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
+                    ToastCenter.shared.show(String(localized: "当前可播放音质为\(actual.displayName)"))
                 }
                 return
             }
@@ -1096,7 +1096,7 @@ final class PlayerService: ObservableObject {
                 }
                 if choice != nil { ToastCenter.shared.show(PlaybackSourceChoice.switchedMessage(external: external, served: actual)) }
                 if let actual, !alwaysHighest, actual != quality {
-                    ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
+                    ToastCenter.shared.show(String(localized: "当前可播放音质为\(actual.displayName)"))
                 }
             } else if let previousURL {
                 servedQuality = previousQuality
@@ -1118,9 +1118,9 @@ final class PlayerService: ObservableObject {
                 guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
                 if case .loaded = restored {
                     scheduleLyricsResync()
-                    ToastCenter.shared.show("音质切换失败，已恢复原音源")
+                    ToastCenter.shared.show(String(localized: "音质切换失败，已恢复原音源"))
                 } else {
-                    ToastCenter.shared.show("音质切换失败，请重试播放")
+                    ToastCenter.shared.show(String(localized: "音质切换失败，请重试播放"))
                 }
             } else if replacesLoading {
                 // Nothing played before: look for a source again from here.
@@ -1130,7 +1130,7 @@ final class PlayerService: ObservableObject {
         } catch is CancellationError { return }
         catch {
             guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
-            ToastCenter.shared.show("音质切换失败，继续原音质播放")
+            ToastCenter.shared.show(String(localized: "音质切换失败，继续原音质播放"))
         }
     }
 

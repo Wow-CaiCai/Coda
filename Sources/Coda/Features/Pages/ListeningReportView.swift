@@ -630,7 +630,7 @@ private struct HourBars: View {
             .foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(highlighted.map { "最常在 \($0) 点听歌" } ?? "")
+        .accessibilityLabel(highlighted.map { String(localized: "最常在 \($0) 点听歌") } ?? "")
     }
 }
 

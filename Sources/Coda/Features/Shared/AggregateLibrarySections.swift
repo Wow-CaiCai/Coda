@@ -177,8 +177,9 @@ struct AggregateLibrarySections: View {
                 Button(isOwn(entry) ? "删除歌单" : "取消收藏", role: .destructive) { remove(entry) }
                 Button("取消", role: .cancel) {}
             } message: { entry in
-                Text(isOwn(entry) ? "「\(entry.playlist.name)」将从\(entry.provider.name)账号中删除。"
-                                  : "「\(entry.playlist.name)」将从\(entry.provider.name)的收藏中移除。")
+                Text(isOwn(entry)
+                     ? String(localized: "「\(entry.playlist.name)」将从\(entry.provider.name)账号中删除。")
+                     : String(localized: "「\(entry.playlist.name)」将从\(entry.provider.name)的收藏中移除。"))
             }
             // Each platform's shelf says its own failure.
             if layout == .merged { failures }

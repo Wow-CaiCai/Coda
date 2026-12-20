@@ -1118,7 +1118,7 @@ struct NowPlayingView: View {
         } == true
     }
 
-    private func iPadPanelButton(_ icon: String, label: String, selected: Bool,
+    private func iPadPanelButton(_ icon: String, label: LocalizedStringKey, selected: Bool,
                                  customIcon: Image? = nil,
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -1287,7 +1287,7 @@ struct NowPlayingView: View {
         ) {
             artworkSurface(size: size, cornerRadius: cornerRadius)
         }
-        .accessibilityLabel(opensAlbum ? "打开专辑：\(album?.name ?? "")" : "专辑封面")
+        .accessibilityLabel(opensAlbum ? String(localized: "打开专辑：\(album?.name ?? "")") : String(localized: "专辑封面"))
         .accessibilityHint("左右滑动切换上一首或下一首")
     }
     #endif
@@ -1692,7 +1692,7 @@ struct NowPlayingTrackMoreMenu: View {
         if track.album.id != 0 {
             let album = track.album
             Button { onOpenDestination?(.album(album.id)) } label: {
-                Label("前往专辑：" + album.name, systemImage: "music.note.list")
+                Label("前往专辑：\(album.name)", systemImage: "music.note.list")
             }
         }
         Menu {
@@ -1847,7 +1847,7 @@ struct NowPlayingTrackMoreMenu: View {
         .disabled(player.lyrics?.isEmpty != false || player.currentTrack?.id != track.id)
     }
 
-    private func lyricsTimingLabel(_ title: String, image: String) -> some View {
+    private func lyricsTimingLabel(_ title: LocalizedStringKey, image: String) -> some View {
         Label {
             Text(title)
                 .font(.system(size: 12))
@@ -2066,11 +2066,13 @@ private struct LyricsSourceMenu: View {
 
     private var selectedSourceTitle: String {
         let mode = LyricsSource.saved(for: player.currentTrack?.id ?? 0)
-        if mode == .automatic && player.lyricsSourceLoading { return "自动优选中…" }
+        if mode == .automatic && player.lyricsSourceLoading { return String(localized: "自动优选中…") }
         guard let source = player.resolvedLyricsSource else { return "" }
         let wordTimed = player.lyrics?.lines.contains { ($0.words?.count ?? 0) > 1 } == true
-        let format = player.lyrics?.isInstrumental == true ? "纯音乐" : (wordTimed ? "逐字歌词" : "逐行歌词")
-        return "当前：\(source.title) · \(format)"
+        let format = player.lyrics?.isInstrumental == true
+            ? String(localized: "纯音乐")
+            : (wordTimed ? String(localized: "逐字歌词") : String(localized: "逐行歌词"))
+        return String(localized: "当前：\(source.title) · \(format)")
     }
 
     private var sources: [LyricsSource] {

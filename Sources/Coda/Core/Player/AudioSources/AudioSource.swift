@@ -26,7 +26,7 @@ struct AudioSourceID: RawRepresentable, Hashable, Sendable, CustomStringConverti
     }
 
     var displayName: String {
-        if self == .custom { return "自定义音源" }
+        if self == .custom { return String(localized: "自定义音源") }
         return platform?.name ?? PluginSourceDirectory.name(rawValue) ?? rawValue
     }
 

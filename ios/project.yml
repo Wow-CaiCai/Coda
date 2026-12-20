@@ -4,6 +4,7 @@ name: CodaIOS
 options:
   deploymentTarget:
     iOS: "16.0"
+  developmentLanguage: zh-Hans
   createIntermediateGroups: true
 configFiles:
   Debug: "../Sources/iOS&iPadOS/Config/Debug.xcconfig"
@@ -26,7 +27,10 @@ targets:
         buildPhase: resources
       - path: ../COPYING
         buildPhase: resources
-      - path: ../Sources/Coda/Resources/PrivacyInfo.xcprivacy
+      - path: ../Sources/Coda/Resources
+        includes:
+          - "PrivacyInfo.xcprivacy"
+          - "*.lproj/*.strings"
         buildPhase: resources
     configFiles:
       Debug: "../Sources/iOS&iPadOS/Config/Debug.xcconfig"

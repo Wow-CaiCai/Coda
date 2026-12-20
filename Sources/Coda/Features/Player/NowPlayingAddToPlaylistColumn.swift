@@ -321,7 +321,7 @@ struct AddToPlaylistContent: View {
         let liked = likedPlaylist(on: platform)
         return Button { toggleLiked(on: platform) } label: {
             row(name: likedName(on: platform),
-                detail: liked.map { "\($0.trackCount) 首" } ?? String(localized: "红心歌曲"),
+                detail: liked.map { String(localized: "\($0.trackCount) 首") } ?? String(localized: "红心歌曲"),
                 contains: contains) {
                 if let liked {
                     PlaylistArtwork(playlist: liked, pixelSize: 120, animated: false)
@@ -347,7 +347,7 @@ struct AddToPlaylistContent: View {
                 save(to: playlist, on: platform)
             }
         } label: {
-            row(name: playlist.name, detail: "\(playlist.trackCount) 首", contains: contains) {
+            row(name: playlist.name, detail: String(localized: "\(playlist.trackCount) 首"), contains: contains) {
                 PlaylistArtwork(playlist: playlist, pixelSize: 120, animated: false)
             }
         }
@@ -362,7 +362,7 @@ struct AddToPlaylistContent: View {
                 .clipShape(RoundedRectangle(cornerRadius: 9))
             VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                 Text(name).font(Theme.Typography.body.weight(.semibold))
-                Text(detail + (contains ? " · 已包含这首歌" : ""))
+                Text(contains ? String(localized: "\(detail) · 已包含这首歌") : detail)
                     .font(Theme.Typography.secondary).foregroundStyle(secondaryForeground)
             }
             .lineLimit(1)
@@ -405,7 +405,7 @@ struct AddToPlaylistContent: View {
     private func perform(on platform: MusicProvider, _ change: @escaping @MainActor (Track) async -> Void) {
         guard !isSaving else { return }
         guard account.isLoggedIn(on: platform) else {
-            ToastCenter.shared.show("登录后即可收藏歌曲")
+            ToastCenter.shared.show(String(localized: "登录后即可收藏歌曲"))
             return
         }
         isNameFocused = false
@@ -413,7 +413,7 @@ struct AddToPlaylistContent: View {
         Task { @MainActor in
             defer { isSaving = false }
             guard let target = await target(on: platform) else {
-                ToastCenter.shared.show("未在\(platform.name)找到这首歌")
+                ToastCenter.shared.show(String(localized: "未在\(platform.name)找到这首歌"))
                 return
             }
             await change(target)
@@ -427,14 +427,16 @@ struct AddToPlaylistContent: View {
             await account.toggleLike(trackID: target.id)
             // toggleLike reports its own failures; only confirm a real change.
             guard account.isLiked(target.id) != wasLiked else { return }
-            ToastCenter.shared.show(wasLiked ? "已从「\(name)」中移除" : "已收藏到「\(name)」")
+            ToastCenter.shared.show(wasLiked
+                ? String(localized: "已从「\(name)」中移除")
+                : String(localized: "已收藏到「\(name)」"))
             onClose()
         }
     }
 
     private func remove(from playlist: PlaylistSummary, on platform: MusicProvider) {
         guard platform.supports(.playlistChanges) else {
-            ToastCenter.shared.show("歌单已包含这首歌")
+            ToastCenter.shared.show(String(localized: "歌单已包含这首歌"))
             onClose()
             return
         }
@@ -442,11 +444,11 @@ struct AddToPlaylistContent: View {
             do {
                 try await MusicLibrary.playlistTracks(op: "del", playlistID: playlist.id, trackIDs: [target.id])
                 included.remove(playlist.id)
-                ToastCenter.shared.show("已从「\(playlist.name)」中移除")
+                ToastCenter.shared.show(String(localized: "已从「\(playlist.name)」中移除"))
                 onClose()
                 await account.refreshLibrary()
             } catch {
-                ToastCenter.shared.show("移除失败：\(error.localizedDescription)")
+                ToastCenter.shared.show(String(localized: "移除失败：\(error.localizedDescription)"))
             }
         }
     }
@@ -480,7 +482,7 @@ struct AddToPlaylistContent: View {
         guard let platform = platform ?? createPlatform else { return }
         let name = playlist?.name ?? newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
-            ToastCenter.shared.show("请输入歌单名称")
+            ToastCenter.shared.show(String(localized: "请输入歌单名称"))
             return
         }
         perform(on: platform) { target in
@@ -491,17 +493,17 @@ struct AddToPlaylistContent: View {
                     guard let created = try await MusicProviderContext.scope(platform, {
                         try await MusicLibrary.createPlaylist(name: name, isPrivate: false)
                     }) else {
-                        ToastCenter.shared.show("收藏失败：未能创建歌单")
+                        ToastCenter.shared.show(String(localized: "收藏失败：未能创建歌单"))
                         return
                     }
                     id = created
                 }
                 try await MusicLibrary.playlistTracks(op: "add", playlistID: id, trackIDs: [target.id])
-                ToastCenter.shared.show("已收藏到「\(name)」")
+                ToastCenter.shared.show(String(localized: "已收藏到「\(name)」"))
                 onClose()
                 await account.refreshLibrary()
             } catch {
-                ToastCenter.shared.show("收藏失败：\(error.localizedDescription)")
+                ToastCenter.shared.show(String(localized: "收藏失败：\(error.localizedDescription)"))
                 await account.refreshLibrary()
             }
         }

@@ -61,7 +61,7 @@ struct CurrentPlaybackDeviceButton: View {
                 Text("当前为 iOS 模拟器，声音通过 Mac 输出。请在 Mac 的声音设置中切换输出设备；AirPlay 和蓝牙设备选择需在 iPhone 或 iPad 真机上使用。")
             }
             #else
-            AnchoredAirPlayPicker(accessibilityName: "隔空播放，当前设备：\(deviceName)")
+            AnchoredAirPlayPicker(accessibilityName: String(localized: "隔空播放，当前设备：\(deviceName)"))
             #endif
         }
         .onAppear(perform: updateDeviceName)
@@ -136,7 +136,7 @@ private struct AnchoredAirPlayPicker: UIViewRepresentable {
             addSubview(anchor)
             addSubview(button)
             button.accessibilityIdentifier = "iPadAirPlayButton"
-            button.accessibilityValue = "已收起"
+            button.accessibilityValue = String(localized: "已收起")
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -172,13 +172,13 @@ private struct AnchoredAirPlayPicker: UIViewRepresentable {
             let dismiss: @convention(block) () -> Void = { [weak self] in
                 DispatchQueue.main.async {
                     self?.controls = nil
-                    self?.picker?.button.accessibilityValue = "已收起"
+                    self?.picker?.button.accessibilityValue = String(localized: "已收起")
                 }
             }
             controls.setValue(dismiss, forKey: "dismissHandler")
             self.controls = controls
             controls.perform(NSSelectorFromString("present"))
-            picker.button.accessibilityValue = "已展开"
+            picker.button.accessibilityValue = String(localized: "已展开")
         }
 
         private func showFallback(in picker: PickerView) {
@@ -187,11 +187,11 @@ private struct AnchoredAirPlayPicker: UIViewRepresentable {
         }
 
         func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
-            picker?.button.accessibilityValue = "已展开"
+            picker?.button.accessibilityValue = String(localized: "已展开")
         }
 
         func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
-            picker?.button.accessibilityValue = "已收起"
+            picker?.button.accessibilityValue = String(localized: "已收起")
         }
 
         func dismiss() {

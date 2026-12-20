@@ -139,7 +139,9 @@ struct CollectionsView: View {
                 .labelsHidden()
                 .frame(maxWidth: 220)
                 Spacer(minLength: 0)
-                Text(page.tab == .albums ? "\(albums.count) 张专辑" : "\(artists.count) 位歌手")
+                Text(page.tab == .albums
+                     ? String(localized: "\(albums.count) 张专辑")
+                     : String(localized: "\(artists.count) 位歌手"))
                     .font(Theme.Typography.secondary)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()

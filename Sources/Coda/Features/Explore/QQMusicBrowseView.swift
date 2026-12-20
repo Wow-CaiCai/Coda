@@ -17,7 +17,7 @@ struct QQMusicBrowseView: View {
 
     private var title: String {
         switch kind {
-        case .songRelated: return "歌曲相关内容"
+        case .songRelated: return String(localized: "歌曲相关内容")
         }
     }
 

@@ -18,6 +18,25 @@ enum MusicMembership: String, Codable {
 
     var isMember: Bool { self != .unknown && self != .none }
 
+    var localizedTitle: String {
+        switch self {
+        case .qishuiVIP: return String(localized: "汽水会员")
+        case .bodianVIP: return String(localized: "波点会员")
+        case .bodianBigVIP: return String(localized: "波点大会员")
+        case .unknown: return String(localized: "会员状态未知")
+        case .none: return String(localized: "非会员")
+        case .neteasePackage: return String(localized: "音乐包")
+        case .neteaseVIP: return String(localized: "黑胶VIP")
+        case .neteaseSVIP: return String(localized: "黑胶SVIP")
+        case .qqGreen: return String(localized: "绿钻")
+        case .qqDeluxe: return String(localized: "豪华绿钻")
+        case .qqSuper: return String(localized: "超级会员")
+        case .kugouVIP: return String(localized: "VIP会员")
+        case .kugouDeluxe: return String(localized: "豪华VIP")
+        case .kugouSuper: return String(localized: "超级VIP")
+        }
+    }
+
     static func netease(_ response: [String: Any], now: Date = Date()) -> Self {
         guard integer(response["code"]) == 200, let data = response["data"] as? [String: Any] else { return .unknown }
         let products: [(String, Self)] = [("redplus", .neteaseSVIP), ("associator", .neteaseVIP), ("musicPackage", .neteasePackage)]

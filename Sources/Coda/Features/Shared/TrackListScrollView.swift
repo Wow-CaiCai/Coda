@@ -526,16 +526,16 @@ struct MusicLibraryHeaderSkeleton: View {
                 }
             } else if artistHero {
                 // Artist pages use the same centered phone hero as their loaded content.
-                PlaylistDetailHero(artworkURL: nil, title: "正在加载歌手",
-                                       subtitle: "歌手信息", avatarURL: nil,
-                                       metadataText: "正在加载歌曲信息",
+                PlaylistDetailHero(artworkURL: nil, title: String(localized: "正在加载歌手"),
+                                       subtitle: String(localized: "歌手信息"), avatarURL: nil,
+                                       metadataText: String(localized: "正在加载歌曲信息"),
                                        showsAvatar: false, isLoading: true) {
                     MusicLibraryActionSkeleton()
                 }
             } else {
-                PlaylistHeader(artworkURL: nil, title: "正在加载页面",
-                                    subtitle: "正在加载", avatarURL: nil,
-                                    metadataText: "正在加载歌曲信息",
+                PlaylistHeader(artworkURL: nil, title: String(localized: "正在加载页面"),
+                                    subtitle: String(localized: "正在加载"), avatarURL: nil,
+                                    metadataText: String(localized: "正在加载歌曲信息"),
                                     filter: .constant(""), searchFocused: .constant(false),
                                     isLoading: true) {
                     MusicLibraryActionSkeleton(showsSaveButton: showsSaveButton)
@@ -601,7 +601,7 @@ struct MusicLibraryHeader: View {
             artworkURL: tracks.first?.album.picUrl, title: title,
             subtitle: account.profile?.nickname ?? String(localized: "我的音乐"),
             avatarURL: account.profile?.avatarUrl,
-            metadataText: subtitle.map { "\(tracks.count) 首歌曲 · \($0)" } ?? "\(tracks.count) 首歌曲",
+            metadataText: subtitle.map { String(localized: "\(tracks.count) 首歌曲 · \($0)") } ?? String(localized: "\(tracks.count) 首歌曲"),
             filter: $filter, searchFocused: $searchFocused,
             searchPlaceholder: String(localized: "搜索歌曲")
         ) {

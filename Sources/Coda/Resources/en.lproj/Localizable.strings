@@ -1115,7 +1115,7 @@
 "音频解密失败" = "Audio decryption failed";
 "音频文件不可用" = "Audio file unavailable";
 "已切换到%@（%@）" = "Switched to %1$@ (%2$@)";
-"跟随播放音质" = "Match Playback Quality";
+"跟随播放音质" = "Match Playback";
 "同时查询所有已启用平台的官方接口与自定义音源，最先返回且满足期望音质的音源用于播放。" = "Queries official APIs of all enabled services and custom sources in parallel, playing the first stream that meets your preferred quality.";
 "同时查询所有已启用平台的官方接口（含登录与游客状态），最先返回且满足期望音质的平台用于播放。" = "Queries official APIs of all enabled services (signed-in and guest), playing the first stream that meets your preferred quality.";
 "只使用已启用的自定义音源，所有歌曲都从自定义音源获取。" = "Uses only enabled custom sources for all playback.";
@@ -1580,3 +1580,15 @@
 "根据你的口味生成连续推荐" = "Continuous picks based on your taste";
 "我的音乐" = "My Music";
 "今日推荐" = "Today’s Picks";
+
+/* Run log categories, levels & third-party notice headings */
+"应用" = "App";
+"性能" = "Performance";
+"提示" = "Notice";
+"信息" = "Info";
+"警告" = "Warning";
+"错误" = "Error";
+"本仓库中集成或改编的代码与资源" = "Integrated or Adapted Code & Assets";
+"已随平台实现移到插件仓库" = "Moved to Plugin Repositories";
+"历史调研资料" = "Historical Research Notes";
+"许可证说明" = "License Notes";

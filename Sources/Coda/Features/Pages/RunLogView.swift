@@ -46,7 +46,7 @@ struct RunLogView: View {
                     Picker("分类", selection: $category) {
                         Text("全部").tag(RunLog.Category?.none)
                         ForEach(RunLog.Category.allCases) { value in
-                            Text(value.rawValue).tag(Optional(value))
+                            Text(value.localizedTitle).tag(Optional(value))
                         }
                     }
                     Toggle("仅显示警告与错误", isOn: $problemsOnly)
@@ -147,11 +147,11 @@ private struct RunLogRow: View {
             HStack(spacing: 6) {
                 Text(entry.time)
                     .monospacedDigit()
-                Text(entry.category)
+                Text(RunLog.Category(rawValue: entry.category)?.localizedTitle ?? entry.category)
                     .padding(.horizontal, 5)
                     .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
                 if let level = entry.level {
-                    Text(level)
+                    Text(RunLog.Level(rawValue: level)?.localizedTitle ?? level)
                         .foregroundStyle(entry.level == RunLog.Level.error.rawValue ? Color.red : Color.orange)
                 }
             }

@@ -215,6 +215,17 @@ final class PlayerService: ObservableObject {
     @Published private(set) var isTrial = false
     let clock = PlaybackClock()
     let lyricsCursor = LyricsCursor()
+    #if os(iOS)
+    /// True while the player mirrors the system's Now Playing item (for example
+    /// Spotify playing in the background) so the normal Now Playing page and
+    /// its lyric animation follow it without playing any audio in Coda.
+    @Published private(set) var isSystemPlayback = false
+    @Published private(set) var systemArtwork: UIImage?
+    private var systemSnapshot: SystemNowPlayingSnapshot?
+    private var systemIdentity = ""
+    private var systemLyricsTask: Task<Void, Never>?
+    private let systemMonitor = SystemNowPlayingMonitor()
+    #endif
     let sleepTimer = SleepTimer()
     /// Passthrough to the clock so existing `progress` reads/writes keep working.
     var progress: TimeInterval {
@@ -315,9 +326,174 @@ final class PlayerService: ObservableObject {
     /// Live playback position straight from the player, for smooth per-frame
     /// karaoke highlighting (the published `progress` is intentionally coarse).
     var livePlaybackTime: TimeInterval {
+        #if os(iOS)
+        if isSystemPlayback, let snapshot = systemSnapshot {
+            return snapshot.elapsed(at: Date())
+        }
+        #endif
         if let pendingSeek, engine.itemID == pendingSeek.itemID { return pendingSeek.target }
         return engine.currentPlaybackTime ?? progress
     }
+
+    #if os(iOS)
+    // MARK: - System Now Playing mirror
+
+    private func applySystemSnapshot(_ snapshot: SystemNowPlayingSnapshot?) {
+        guard let snapshot else {
+            if isSystemPlayback { endSystemMirror() }
+            return
+        }
+        if isSystemPlayback {
+            updateSystemMirror(snapshot)
+            return
+        }
+        // Never take over while Coda itself is playing or resolving a song.
+        let codaBusy = engine.state == .playing || engine.state == .loading || isBuffering
+            || trackResolution != nil || (isPlaying && currentTrack != nil)
+        guard !codaBusy else { return }
+        beginSystemMirror(snapshot)
+    }
+
+    private func beginSystemMirror(_ snapshot: SystemNowPlayingSnapshot) {
+        systemSnapshot = snapshot
+        isSystemPlayback = true
+        playbackStall = nil
+        stallRecoveries = nil
+        backgroundKeepAlive.update(needed: false)
+        applySystemMirrorTrack(snapshot)
+        isPlaying = snapshot.isPlaying
+        isBuffering = false
+        duration = snapshot.duration
+        systemArtwork = snapshot.artwork
+        progress = snapshot.elapsed(at: Date())
+        updateLyricsCursor(at: livePlaybackTime)
+        lyricsCursor.seekRevision &+= 1
+        if isPlaying { startClockSampling() }
+    }
+
+    private func updateSystemMirror(_ snapshot: SystemNowPlayingSnapshot) {
+        systemSnapshot = snapshot
+        if snapshot.identity != systemIdentity { applySystemMirrorTrack(snapshot) }
+        if abs(snapshot.duration - duration) > 0.05 { duration = snapshot.duration }
+        if systemArtwork !== snapshot.artwork { systemArtwork = snapshot.artwork }
+        let playing = snapshot.isPlaying
+        if isPlaying != playing { isPlaying = playing }
+        if isBuffering { isBuffering = false }
+        let elapsed = snapshot.elapsed(at: Date())
+        if abs(elapsed - progress) > 0.15 || !playing { progress = elapsed }
+        updateLyricsCursor(at: livePlaybackTime)
+    }
+
+    private func applySystemMirrorTrack(_ snapshot: SystemNowPlayingSnapshot) {
+        systemIdentity = snapshot.identity
+        let track = Track(systemTitle: snapshot.title.isEmpty ? "未知歌曲" : snapshot.title,
+                          artist: snapshot.artist, album: snapshot.album,
+                          durationMS: max(0, Int((snapshot.duration * 1000).rounded())),
+                          id: Self.systemMirrorTrackID(for: snapshot.identity))
+        systemLyricsTask?.cancel()
+        lyricsLoad?.task.cancel()
+        lyricsLoad = nil
+        let requestID = UUID()
+        lyricsRequestID = requestID
+        lyrics = nil
+        lyricsSource = .lrclib
+        resolvedLyricsSource = nil
+        lyricsLoadFailed = false
+        lyricsSourceLoading = true
+        lyricsSourcesWithoutLyrics = []
+        duration = snapshot.duration
+        currentTrack = track
+        systemArtwork = snapshot.artwork
+        lyricsCursor.activeIndex = nil
+        let identity = snapshot.identity
+        systemLyricsTask = Task { @MainActor [weak self] in
+            // Reuse the normal LRCLIB provider and parser; the synthetic track
+            // supplies the system item's title, artists, album and duration.
+            let selection = try? await AlternativeLyricsAPI.resolve(track: track, source: .lrclib)
+            guard let self, !Task.isCancelled, self.isSystemPlayback,
+                  self.systemIdentity == identity, self.lyricsRequestID == requestID else { return }
+            self.applySystemMirrorLyrics(selection.map { LyricsParser.parse($0.response, track: track) })
+        }
+    }
+
+    private func applySystemMirrorLyrics(_ parsed: ParsedLyrics?) {
+        lyricsSourceLoading = false
+        lyricsSource = .lrclib
+        resolvedLyricsSource = parsed == nil ? nil : .lrclib
+        lyricsLoadFailed = false
+        lyrics = parsed ?? ParsedLyrics()
+    }
+
+    @discardableResult
+    private func sendSystemCommand(_ command: SystemMediaRemote.Command, _ action: String) -> Bool {
+        let sent = SystemMediaRemote.send(command)
+        RunLog.info(.playback, "系统镜像：" + action + "（发送=" + (sent ? "成功" : "失败") + "）")
+        return sent
+    }
+
+    /// Applies the expected play/pause state right away; the next MediaRemote
+    /// sample is authoritative and corrects it if the command did not land.
+    private func setMirroredPlaying(_ playing: Bool) {
+        let now = Date()
+        if var snapshot = systemSnapshot {
+            let elapsed = snapshot.elapsed(at: now)
+            snapshot.elapsedAtAnchor = elapsed
+            snapshot.anchorTime = now
+            snapshot.deliveredAt = now
+            snapshot.rate = playing ? (snapshot.rate > 0.01 ? snapshot.rate : 1) : 0
+            systemSnapshot = snapshot
+        }
+        if isPlaying != playing { isPlaying = playing }
+        progress = livePlaybackTime
+        updateLyricsCursor(at: progress)
+        if playing { startClockSampling() }
+    }
+
+    private func sampleSystemClock() {
+        guard isSystemPlayback, let snapshot = systemSnapshot else { return }
+        let elapsed = snapshot.elapsed(at: Date())
+        updateLyricsCursor(at: elapsed)
+        if abs(elapsed - progress) > 0.3 { progress = elapsed }
+    }
+
+    private func endSystemMirror() {
+        guard isSystemPlayback else { return }
+        systemLyricsTask?.cancel()
+        systemLyricsTask = nil
+        systemSnapshot = nil
+        isPlaying = false
+        isBuffering = false
+        progress = 0
+        duration = 0
+        lyricsLoad?.task.cancel()
+        lyricsLoad = nil
+        lyrics = nil
+        lyricsSource = .automatic
+        resolvedLyricsSource = nil
+        lyricsLoadFailed = false
+        lyricsSourceLoading = false
+        lyricsSourcesWithoutLyrics = []
+        systemArtwork = nil
+        currentTrack = nil
+        systemIdentity = ""
+        isSystemPlayback = false
+        playbackStall = nil
+        stallRecoveries = nil
+        backgroundKeepAlive.update(needed: false)
+        lyricsCursor.activeIndex = nil
+        lyricsCursor.seekRevision &+= 1
+    }
+
+    private static func systemMirrorTrackID(for identity: String) -> Int {
+        var hash: UInt64 = 1469598103934665603
+        for byte in identity.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        let positive = Int(hash & 0x7FFF_FFFF)
+        return -(positive == 0 ? 1 : positive)
+    }
+    #endif
     private var pendingSeek: (target: TimeInterval, itemID: UUID)?
     private var seekCompletion: (@MainActor () -> Void)?
     private var clockSampling: Task<Void, Never>?
@@ -480,6 +656,13 @@ final class PlayerService: ObservableObject {
         #endif
 
         startClockSampling()
+
+        #if os(iOS)
+        systemMonitor.onUpdate = { [weak self] snapshot in
+            Task { @MainActor [weak self] in self?.applySystemSnapshot(snapshot) }
+        }
+        systemMonitor.start()
+        #endif
 
         lyricsSettingsObservation = SettingsManager.shared.$verbatimLyrics
             .removeDuplicates().dropFirst().sink { [weak self] enabled in
@@ -691,6 +874,16 @@ final class PlayerService: ObservableObject {
     }
 
     func togglePlayPause() {
+        #if os(iOS)
+        if isSystemPlayback {
+            let playing = !isPlaying
+            if sendSystemCommand(playing ? .play : .pause, playing ? "播放" : "暂停") {
+                setMirroredPlaying(playing)
+            }
+            systemMonitor.refresh()
+            return
+        }
+        #endif
         RunLog.info(.playback, isPlaying ? "点击暂停" : "点击播放 \(currentTrack.map(PlaybackDiagnostics.name) ?? "（无歌曲）")")
         if isLoadingQishuiFeed || fmLoadID != nil {
             pause()
@@ -719,6 +912,13 @@ final class PlayerService: ObservableObject {
     }
 
     func pause() {
+        #if os(iOS)
+        if isSystemPlayback {
+            if sendSystemCommand(.pause, "暂停") { setMirroredPlaying(false) }
+            systemMonitor.refresh()
+            return
+        }
+        #endif
         if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
         fmLoadID = nil
         cancelQishuiFeedLoad()
@@ -737,11 +937,25 @@ final class PlayerService: ObservableObject {
     }
 
     func next() {
+        #if os(iOS)
+        if isSystemPlayback {
+            sendSystemCommand(.nextTrack, "下一首")
+            systemMonitor.refresh()
+            return
+        }
+        #endif
         RunLog.info(.playback, "下一首（当前 \(currentTrack?.id ?? 0)）")
         advanceToNext(userInitiated: true)
     }
 
     func previous() {
+        #if os(iOS)
+        if isSystemPlayback {
+            sendSystemCommand(.previousTrack, "上一首")
+            systemMonitor.refresh()
+            return
+        }
+        #endif
         RunLog.info(.playback, "上一首（当前 \(currentTrack?.id ?? 0)）")
         guard let idx = PlaybackAdvancePlan.previousIndex(
             queueCount: activeQueue.count, currentIndex: currentIndex,
@@ -755,6 +969,15 @@ final class PlayerService: ObservableObject {
     private func updateLyricsCursor(at seconds: TimeInterval, wordByWord: Bool? = nil) {
         let wordTimed = (wordByWord ?? SettingsManager.shared.verbatimLyrics) && lyricsHaveWordTiming
         // Line lyrics lead by 0.2s. Authored word timing uses its original timestamps.
+        #if os(iOS)
+        if isSystemPlayback {
+            let playing = isPlaying && !isBuffering
+            let rate = playing ? max(0, systemSnapshot?.rate ?? 1) : 0
+            lyricsCursor.synchronize(lyrics: lyrics, revision: lyricsRevision, at: seconds, playing: playing,
+                rate: rate, duration: duration, advanceTime: wordTimed ? 0 : 0.2, timeOffset: lyricsTimeOffset)
+            return
+        }
+        #endif
         lyricsCursor.synchronize(lyrics: lyrics, revision: lyricsRevision, at: seconds, playing: isPlaying && !isBuffering && pendingSeek == nil,
             rate: Double(engine.rate), duration: duration, advanceTime: wordTimed ? 0 : 0.2, timeOffset: lyricsTimeOffset)
     }
@@ -795,6 +1018,28 @@ final class PlayerService: ObservableObject {
     }
 
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
+        #if os(iOS)
+        if isSystemPlayback {
+            guard seconds.isFinite else { return }
+            let target = min(max(0, seconds), duration > 0 ? duration : max(0, seconds))
+            SystemMediaRemote.setElapsedTime(target)
+            RunLog.info(.playback, "系统镜像：跳转 " + String(Int(target)) + "s")
+            // Re-anchor the cached snapshot so the 30 Hz lyric clock keeps
+            // following the drag target until the next MediaRemote sample.
+            if var snapshot = systemSnapshot {
+                snapshot.elapsedAtAnchor = target
+                snapshot.anchorTime = Date()
+                snapshot.deliveredAt = Date()
+                systemSnapshot = snapshot
+            }
+            progress = target
+            updateLyricsCursor(at: target)
+            lyricsCursor.seekRevision &+= 1
+            systemMonitor.refresh()
+            completion?()
+            return
+        }
+        #endif
         RunLog.info(.playback, "跳转 \(currentTrack?.id ?? 0) \(Int(progress))s → \(Int(seconds))s")
         guard seconds.isFinite else { return }
         scheduleLyricsResync()
@@ -1124,7 +1369,7 @@ final class PlayerService: ObservableObject {
                 }
             } else if replacesLoading {
                 // Nothing played before: look for a source again from here.
-                ToastCenter.shared.show(String(localized: "该音源暂时无法播放，正在查找其他音源"))
+                ToastCenter.shared.show(String(localized: "该音源暂时无法播放，正���查找其他音源"))
                 await resolveAndLoad(track, generation: generation, resumeAt: position)
             }
         } catch is CancellationError { return }
@@ -1226,6 +1471,13 @@ final class PlayerService: ObservableObject {
     }
 
     private func superviseSoundGap() {
+        #if os(iOS)
+        if isSystemPlayback {
+            backgroundKeepAlive.update(needed: false)
+            playbackStall = nil
+            return
+        }
+        #endif
         let waiting = isPlaying && currentTrack != nil && engine.state != .playing
         #if os(iOS)
         backgroundKeepAlive.update(needed: waiting && UIApplication.shared.applicationState != .active)
@@ -1262,6 +1514,9 @@ final class PlayerService: ObservableObject {
     }
 
     private func samplePlaybackClock() {
+        #if os(iOS)
+        if isSystemPlayback { sampleSystemClock(); return }
+        #endif
         guard !isScrubbing, pendingSeek == nil,
               let seconds = engine.currentPlaybackTime, seconds.isFinite else { return }
         samplePlaybackReporting(position: seconds, advancing: isPlaying && engine.state == .playing && !isBuffering)
@@ -1565,6 +1820,9 @@ final class PlayerService: ObservableObject {
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
+        #if os(iOS)
+        if isSystemPlayback { endSystemMirror() }
+        #endif
         PlaybackDiagnostics.note("play \(PlaybackDiagnostics.name(track)) platform=\(track.provider.rawValue) "
             + "auto=\(pendingAutoAdvance) resumeAt=\(Int(resumeAt)) local=\(localLease != nil)")
         fmLoadID = nil
@@ -2209,6 +2467,9 @@ final class PlayerService: ObservableObject {
     }
 
     func selectLyricsSource(_ source: LyricsSource) async {
+        #if os(iOS)
+        if isSystemPlayback { return }
+        #endif
         guard let track = currentTrack else { return }
         lyricsLoad?.task.cancel()
         lyricsLoad = nil
@@ -2218,11 +2479,17 @@ final class PlayerService: ObservableObject {
     }
 
     func loadCurrentLyricsIfNeeded() async {
+        #if os(iOS)
+        if isSystemPlayback { return }
+        #endif
         guard lyrics == nil, let track = currentTrack else { return }
         await loadLyrics(for: track, generation: resolveGeneration)
     }
 
     private func loadLyrics(for track: Track, generation: Int, userInitiated: Bool = false) async {
+        #if os(iOS)
+        guard !isSystemPlayback else { return }
+        #endif
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
         if let pending = lyricsLoad, pending.trackID == track.id, pending.generation == generation {
             await pending.task.value
@@ -2853,12 +3120,18 @@ final class PlayerService: ObservableObject {
 
 
     private func samplePlaybackReporting(position: TimeInterval, advancing: Bool) {
+        #if os(iOS)
+        if isSystemPlayback { return }
+        #endif
         for reporter in platformReporters { reporter.sample(position: position, advancing: advancing) }
         cloudHistoryReporter.sample(position: position, advancing: advancing)
         localHistory.sample(position: position, advancing: advancing)
     }
 
     private func scrobbleStartIfNeeded() {
+        #if os(iOS)
+        if isSystemPlayback { return }
+        #endif
         guard let track = currentTrack else { return }
         localHistory.begin(track)
         if !isTrial { cloudHistoryReporter.begin(track) }
@@ -2869,6 +3142,9 @@ final class PlayerService: ObservableObject {
     }
 
     private func scrobbleIfNeeded(completed: Bool) {
+        #if os(iOS)
+        if isSystemPlayback { return }
+        #endif
         cloudHistoryReporter.finish()
         localHistory.finish()
         if source.qishuiFeed != nil { qishuiContinuation.record(currentTrack, position: progress) }
@@ -3039,6 +3315,9 @@ final class PlayerService: ObservableObject {
     }
 
     private func persistState() {
+        #if os(iOS)
+        if isSystemPlayback { return }
+        #endif
         lastPlaybackCheckpoint = .now
         let state = PlaybackState(session: playbackSession, recentContexts: recentContexts, audioQualityBadge: audioQualityBadgeState)
         PlaybackStateStorage.save(state, to: Self.stateFileURL)

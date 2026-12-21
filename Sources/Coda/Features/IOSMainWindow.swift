@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 #if os(iOS)
 enum IPadChrome {
@@ -1586,17 +1587,44 @@ private struct PlayerChromeTopOverlay: ViewModifier {
     }
 }
 
+/// Drives the screen-awake condition with only the mirror flags it needs, so
+/// observing PlayerService does not rebuild the window on every progress tick.
+@MainActor
+private final class MirrorLyricsAwakeState: ObservableObject {
+    static let shared = MirrorLyricsAwakeState()
+    @Published private(set) var isActive = false
+    private var cancellables = Set<AnyCancellable>()
+
+    private init() {
+        let player = PlayerService.shared
+        Publishers.CombineLatest3(
+            player.$isSystemPlayback.removeDuplicates(),
+            player.$isPlaying.removeDuplicates(),
+            player.$showNowPlaying.removeDuplicates()
+        )
+        .map { $0.0 && $0.1 && $0.2 }
+        .removeDuplicates()
+        .sink { [weak self] in self?.isActive = $0 }
+        .store(in: &cancellables)
+    }
+}
+
 private struct ScreenAwake: ViewModifier {
     let enabled: Bool
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var mirrorAwake = MirrorLyricsAwakeState.shared
+
+    /// The player's keep-awake preference, or a system-playback lyrics page
+    /// that is currently mirroring and playing.
+    private var staysAwake: Bool { enabled || mirrorAwake.isActive }
 
     func body(content: Content) -> some View {
         content
-            .onAppear { apply(enabled) }
+            .onAppear { apply(staysAwake) }
             .onDisappear { apply(false) }
-            .onChange(of: enabled) { apply($0) }
+            .onChange(of: staysAwake) { apply($0) }
             .onChange(of: scenePhase) { phase in
-                if phase == .active { apply(enabled) }
+                if phase == .active { apply(staysAwake) }
             }
     }
 

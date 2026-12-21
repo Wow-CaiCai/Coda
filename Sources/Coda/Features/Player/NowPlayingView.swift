@@ -142,7 +142,7 @@ struct NowPlayingView: View {
             // Browsing never triggers a lookup, and the cover stays in place
             // while the closing page animates away.
             guard player.showNowPlaying else { return }
-            await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
+            await motionCover.load(motionCoverEnabled && !player.isSystemPlayback ? player.currentTrack : nil)
         }
         #endif
         .onChange(of: player.currentTrack?.id) { _ in
@@ -194,7 +194,8 @@ struct NowPlayingView: View {
         #if os(macOS)
         artworkStore.artwork
         #else
-        loadedArtwork.image(for: currentArtworkURL)
+        if player.isSystemPlayback, let image = player.systemArtwork { return image }
+        return loadedArtwork.image(for: currentArtworkURL)
         #endif
     }
 

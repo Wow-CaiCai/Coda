@@ -1369,7 +1369,7 @@ final class PlayerService: ObservableObject {
                 }
             } else if replacesLoading {
                 // Nothing played before: look for a source again from here.
-                ToastCenter.shared.show(String(localized: "该音源暂时无法播放，正���查找其他音源"))
+                ToastCenter.shared.show(String(localized: "该音源暂时无法播放，正在查找其他音源"))
                 await resolveAndLoad(track, generation: generation, resumeAt: position)
             }
         } catch is CancellationError { return }

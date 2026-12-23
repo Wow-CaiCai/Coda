@@ -339,13 +339,15 @@ struct CoverCardBody: View {
                 // play control stays outside so it remains a live control.
                 .drawingGroup()
                 .overlay(alignment: .bottomLeading) {
-                    if let onPlay, isHovering {
-                        PlayOverlayButton(visible: true, action: onPlay)
-                            .padding(Theme.Spacing.small)
-                            .transition(.opacity.combined(with: .scale(scale: 0.7)))
+                    ZStack {
+                        if let onPlay, isHovering {
+                            PlayOverlayButton(visible: true, action: onPlay)
+                                .padding(Theme.Spacing.small)
+                                .transition(.opacity.combined(with: .scale(scale: 0.7)))
+                        }
                     }
+                    .animation(AppAnimation.spring, value: isHovering)
                 }
-                .animation(AppAnimation.spring, value: isHovering)
 
             Text(title)
                 .font(Theme.Typography.body.weight(.medium))
@@ -426,7 +428,7 @@ struct HomeToplistsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            NavigationLink(value: Destination.toplists) {
+            Button { openDestination(.toplists) } label: {
                 HStack(spacing: Theme.Spacing.small) {
                     Text("排行榜").font(Theme.Typography.sectionTitle.bold())
                     DisclosureChevron()

@@ -336,7 +336,7 @@ private struct AggregateSectionView: View, Equatable {
                 openDestination(.aggregate(.discovery(provider, slot)))
             }
             HomeCoverShelf(items: playlists, cardWidth: HomeLayout.coverSize) { playlist in
-                NavigationLink(value: Destination.playlist(playlist.id)) {
+                Button { openDestination(.playlist(playlist.id)) } label: {
                     PlaylistCoverCard(playlist: playlist,
                                       subtitle: slot == .radios ? playlist.copywriter ?? playlist.creator?.nickname : nil,
                                       size: HomeLayout.coverSize, cornerRadius: HomeLayout.coverCornerRadius)
@@ -352,7 +352,7 @@ private struct AggregateSectionView: View, Equatable {
                 openDestination(.aggregate(.albums(provider)))
             }
             HomeCoverShelf(items: albums, cardWidth: HomeLayout.coverSize) { album in
-                NavigationLink(value: Destination.album(album.id)) {
+                Button { openDestination(.album(album.id)) } label: {
                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
                                   subtitle: album.artistName, size: HomeLayout.coverSize,
                                   cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true)
@@ -370,7 +370,7 @@ private struct AggregateSectionView: View, Equatable {
             ProfileDetailCoverShelf(itemCount: artists.count, resetKey: artists.first?.id,
                                     artistCards: true) { visibleCount in
                 ForEach(artists.prefix(visibleCount)) { artist in
-                    NavigationLink(value: Destination.artist(artist.id)) {
+                    Button { openDestination(.artist(artist.id)) } label: {
                         ProfileDetailArtistCardBody(artist: artist)
                     }
                     .buttonStyle(.interactiveCard)

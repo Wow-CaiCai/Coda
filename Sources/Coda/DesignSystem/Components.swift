@@ -232,6 +232,7 @@ struct PlayOverlayButton: View {
                 .foregroundStyle(.white)
                 .frame(width: size, height: size)
                 .background(Theme.accent.opacity(0.92), in: Circle())
+                .contentShape(Circle())
                 .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
         }
         .buttonStyle(.pressable)

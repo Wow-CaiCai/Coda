@@ -33,7 +33,7 @@ struct ToplistsView: View {
     private func content(of provider: MusicProvider, providers: [MusicProvider]) -> some View {
         if let charts = model.toplistsByProvider[provider], !charts.isEmpty {
             HomeCoverShelf(items: charts, cardWidth: HomeLayout.coverSize) { toplist in
-                NavigationLink(value: Destination.playlist(toplist.id)) {
+                Button { openDestination(.playlist(toplist.id)) } label: {
                     ToplistCoverCard(toplist: toplist, size: HomeLayout.coverSize,
                                      cornerRadius: HomeLayout.coverCornerRadius)
                 }

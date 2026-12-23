@@ -28,6 +28,7 @@ private struct MacInteractiveCardStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed ? pressScale : (isHovering ? hoverScale : 1.0))
             .modifier(MacCardHoverShadow(enabled: showShadow, active: isHovering))
             .animation(AppAnimation.spring, value: configuration.isPressed)

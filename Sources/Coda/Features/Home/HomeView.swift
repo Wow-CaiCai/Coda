@@ -339,13 +339,15 @@ struct CoverCardBody: View {
                 // play control stays outside so it remains a live control.
                 .drawingGroup()
                 .overlay(alignment: .bottomLeading) {
-                    if let onPlay, isHovering {
-                        PlayOverlayButton(visible: true, action: onPlay)
-                            .padding(Theme.Spacing.small)
-                            .transition(.opacity.combined(with: .scale(scale: 0.7)))
+                    ZStack {
+                        if let onPlay, isHovering {
+                            PlayOverlayButton(visible: true, action: onPlay)
+                                .padding(Theme.Spacing.small)
+                                .transition(.opacity.combined(with: .scale(scale: 0.7)))
+                        }
                     }
+                    .animation(AppAnimation.spring, value: isHovering)
                 }
-                .animation(AppAnimation.spring, value: isHovering)
 
             Text(title)
                 .font(Theme.Typography.body.weight(.medium))

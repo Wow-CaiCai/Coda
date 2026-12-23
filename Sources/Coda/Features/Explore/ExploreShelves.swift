@@ -70,6 +70,7 @@ private struct ExploreCategoryShelf: View {
             })
                 .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
                 .padding(.horizontal, phoneLayout.contentInset)
+                .aboveHorizontalScroller()
 
             if model.items.isEmpty, let error = model.errorMessage {
                 HStack(spacing: Theme.Spacing.control) {

@@ -428,7 +428,7 @@ struct HomeToplistsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            NavigationLink(value: Destination.toplists) {
+            Button { openDestination(.toplists) } label: {
                 HStack(spacing: Theme.Spacing.small) {
                     Text("排行榜").font(Theme.Typography.sectionTitle.bold())
                     DisclosureChevron()

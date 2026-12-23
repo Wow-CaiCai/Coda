@@ -115,7 +115,7 @@ struct ArtistDetailView: View {
                 .padding(.horizontal, layout.contentInset)
             ProfileDetailCoverShelf(itemCount: similar.count, resetKey: similar.first?.id) { visibleCount in
                 ForEach(similar.prefix(visibleCount)) { sim in
-                    NavigationLink(value: Destination.artist(sim.id)) {
+                    Button { openDestination(.artist(sim.id)) } label: {
                         ProfileDetailArtistCardBody(artist: sim)
                     }
                     .buttonStyle(.interactiveCard)
@@ -257,7 +257,7 @@ struct ArtistDetailView: View {
         }
     }
     private func albumCard(_ album: AlbumSummary) -> some View {
-        NavigationLink(value: Destination.album(album.id)) {
+        Button { openDestination(.album(album.id)) } label: {
             CoverCardBody(
                 coverURL: album.picUrl?.resizedImageURL(384),
                 title: album.name,

@@ -86,7 +86,7 @@ private struct ExploreCategoryShelf: View {
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
                 HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth) { item in
-                    NavigationLink(value: Destination.playlist(item.playlist.id)) {
+                    Button { openDestination(.playlist(item.playlist.id)) } label: {
                         PlaylistCoverCard(playlist: item.playlist, size: cardWidth,
                                           cornerRadius: HomeLayout.coverCornerRadius, badge: item.provider) {
                             Task { await ExplorePlayback.play(item.playlist) }

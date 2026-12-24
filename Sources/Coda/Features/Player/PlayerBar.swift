@@ -502,13 +502,12 @@ private struct AppleMusicCapsuleScrubber: View {
             let railHeight: CGFloat = (isDragging || isHovering) ? 4 : 2.5
 
             ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.14))
-                    .frame(height: railHeight)
-                Capsule()
-                    .fill(isDragging ? Color.primary : Color.primary.opacity(0.75))
-                    .frame(width: width * fraction, height: railHeight)
+                Color.primary.opacity(0.14)
+                (isDragging ? Color.primary : Color.primary.opacity(0.75))
+                    .frame(width: width * fraction)
             }
+            .frame(height: railHeight)
+            .clipShape(Capsule())
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             .contentShape(Rectangle())
             #if os(macOS)

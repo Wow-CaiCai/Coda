@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+#
+# prepare-trollstore-ipa.sh — ad-hoc / ldid pseudo-sign an iOS .app with minimal
+# Siri entitlements (no embedded.mobileprovision) for TrollStore & universal
+# resigning tools (Feather / ESign / Sideloadly / AltStore).
+#
+# Usage:
+#   bash Scripts/prepare-trollstore-ipa.sh <path-to-CodaIOS.app> [output.ipa]
+
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 <path-to-CodaIOS.app> [output.ipa]" >&2
+  exit 1
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_PATH="$1"
+OUTPUT_IPA="${2:-}"
+ENTITLEMENTS="$REPO_ROOT/Sources/iOS&iPadOS/Config/SiriMinimal.entitlements"
+
+if [[ ! -d "$APP_PATH" ]]; then
+  echo "App bundle not found: $APP_PATH" >&2
+  exit 1
+fi
+
+if [[ ! -f "$ENTITLEMENTS" ]]; then
+  echo "Entitlements file not found: $ENTITLEMENTS" >&2
+  exit 1
+fi
+
+# Strip any personal provisioning profile so the universal IPA works on any device.
+rm -f "$APP_PATH/embedded.mobileprovision"
+
+if command -v ldid >/dev/null 2>&1; then
+  if [[ -d "$APP_PATH/Frameworks" ]]; then
+    shopt -s nullglob
+    for item in "$APP_PATH/Frameworks"/*.dylib "$APP_PATH/Frameworks"/*.framework; do
+      ldid -S "$item"
+    done
+    shopt -u nullglob
+  fi
+  ldid -S"$ENTITLEMENTS" "$APP_PATH"
+  echo "✅ Pseudo-signed with ldid + SiriMinimal.entitlements"
+else
+  if [[ -d "$APP_PATH/Frameworks" ]]; then
+    shopt -s nullglob
+    for item in "$APP_PATH/Frameworks"/*.dylib "$APP_PATH/Frameworks"/*.framework; do
+      codesign --force --sign - --timestamp=none "$item"
+    done
+    shopt -u nullglob
+  fi
+  codesign --force --sign - --entitlements "$ENTITLEMENTS" --timestamp=none "$APP_PATH"
+  echo "✅ Ad-hoc signed with codesign + SiriMinimal.entitlements (install ldid if preferred)"
+fi
+
+if [[ -n "$OUTPUT_IPA" ]]; then
+  mkdir -p "$(dirname "$OUTPUT_IPA")"
+  ABS_OUTPUT_IPA="$(cd "$(dirname "$OUTPUT_IPA")" && pwd)/$(basename "$OUTPUT_IPA")"
+  WORK_DIR="$(mktemp -d /tmp/coda-trollstore-ipa.XXXXXX)"
+  trap 'rm -rf "$WORK_DIR"' EXIT
+  mkdir -p "$WORK_DIR/Payload"
+  cp -R "$APP_PATH" "$WORK_DIR/Payload/$(basename "$APP_PATH")"
+  rm -f "$ABS_OUTPUT_IPA"
+  (cd "$WORK_DIR" && zip -qry "$ABS_OUTPUT_IPA" Payload)
+  echo "✅ Packaged universal IPA: $ABS_OUTPUT_IPA"
+fi

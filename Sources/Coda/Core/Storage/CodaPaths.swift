@@ -34,6 +34,13 @@ enum CodaPaths {
         networkCache.appendingPathComponent("vocal-stems", isDirectory: true)
     }
 
+    #if os(iOS)
+    /// Persistent downsampled thumbnails for Control Center media suggestion cards.
+    static var controlCenterArtwork: URL {
+        applicationSupport.appendingPathComponent("ControlCenterArtwork", isDirectory: true)
+    }
+    #endif
+
     static var isOfflineUITest: Bool {
         #if DEBUG
         return Bundle.main.object(forInfoDictionaryKey: "CodaTestingDirectory") is String

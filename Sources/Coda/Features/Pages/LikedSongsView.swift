@@ -127,6 +127,11 @@ struct LikedSongsView: View {
             source.content.errorMessage.map { shown.count > 1 ? "\(source.provider.name)：\($0)" : $0 }
         }.joined(separator: "\n")
         let single = provider.flatMap { _ in shown.first }
+        let downloadConfig = MusicLibraryDownloadConfig(
+            owner: single.map { "playlist:\($0.summary.id)" } ?? "liked:all",
+            name: single?.summary.name ?? String(localized: "我喜欢的音乐"),
+            enabled: !tracks.isEmpty && !isLoading
+        )
 
         SongCollectionSplitPage {
             if isLoading && provider == nil {
@@ -135,14 +140,12 @@ struct LikedSongsView: View {
                 MusicLibraryHeader(title: String(localized: "我喜欢的音乐"), icon: "heart.fill",
                                    tracks: tracks, subtitle: provider?.name ?? String(localized: "全部平台"),
                                    filter: $filter, sort: $sort,
-                                   downloadCollection: .init(
-                                       owner: single.map { "playlist:\($0.summary.id)" } ?? "liked:all",
-                                       name: single?.summary.name ?? String(localized: "我喜欢的音乐"),
-                                       enabled: !tracks.isEmpty && !isLoading
-                                   ),
+                                   downloadCollection: downloadConfig,
                                    historySource: selectionBinding, historyProviders: lists.map(\.provider),
                                    historyAll: (String(localized: "全部平台"), "heart.fill",
                                                 String(localized: "红心来源"), "likedSourceMenu"),
+                                   historyAllButtonIcon: "line.3.horizontal.decrease",
+                                   movesMoreToTopBarOnPhone: true,
                                    showSearch: $showSearch,
                                    onShufflePlay: {
                                        if let single {
@@ -211,6 +214,25 @@ struct LikedSongsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
+        .toolbar {
+            if trackLayout.phoneLayout.isEnabled && !(isLoading && provider == nil) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        MusicLibraryMoreMenuItems(
+                            tracks: tracks,
+                            sort: $sort,
+                            downloadCollection: downloadConfig,
+                            showSearch: $showSearch
+                        )
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("likedMoreActions")
+                }
+            }
+        }
         #endif
         .panelRefresh(key: "liked:\(account.libraryRevision):" + shown.map { "\($0.provider.rawValue):\($0.summary.id)" }.joined(separator: ",")) { _ in
             await load(shown)

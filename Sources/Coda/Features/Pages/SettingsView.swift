@@ -229,6 +229,22 @@ private struct GeneralSettingsPage: View {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
                 }
             }
+            Section {
+                let diagnostics = SiriCapabilityDiagnostics.shared
+                HStack {
+                    Text("控制中心媒体建议")
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(diagnostics.status == .ready ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(diagnostics.statusLabel)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text(SiriCapabilityDiagnostics.shared.detailMessage)
+            }
         }
         .settingsPageTitle("通用")
         #endif

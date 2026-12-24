@@ -557,7 +557,8 @@ struct MusicLibraryHeaderSkeleton: View {
                                        subtitle: "歌手信息", avatarURL: nil,
                                        metadataText: "正在加载歌曲信息",
                                        circularArtwork: true, showsAvatar: false, isLoading: true,
-                                       fullBleedArtwork: fullBleedArtwork) {
+                                       fullBleedArtwork: fullBleedArtwork,
+                                       showsSubtitle: false) {
                     MusicLibraryActionSkeleton()
                 }
             } else {
@@ -637,6 +638,11 @@ struct MusicLibraryHeader: View {
     var historyProviders: [MusicProvider] = []
     /// Overrides the switcher's meaning of nil (e.g. every platform's cloud).
     var historyAll: (title: String, icon: String, menuTitle: String, id: String)? = nil
+    /// Overrides the circular switcher button icon when nil ("all") is selected.
+    var historyAllButtonIcon: String? = nil
+    /// Moves the `...` menu to the navigation bar on phone layouts, placing Shuffle
+    /// on the left and the source/tasks button on the right.
+    var movesMoreToTopBarOnPhone = false
     var clear: (() -> Void)? = nil
     var showSearch: Binding<Bool>? = nil
     var searchPrompt: String = String(localized: "搜索歌曲")
@@ -679,106 +685,151 @@ struct MusicLibraryHeader: View {
                 if let onShufflePlay { onShufflePlay() }
                 else { PlayerService.shared.playShuffled(tracks: tracks, source: .none) }
             },
-            showsSaveButton: false, horizontalPadding: horizontalPadding,
+            showsSaveButton: false,
+            movesLeadingMenuToTrailingOnPhone: movesMoreToTopBarOnPhone,
+            horizontalPadding: horizontalPadding,
             leadingMenu: historyProviders.isEmpty ? openDownloadTasks.map { open in
                 AnyView(DownloadTasksButton(count: downloadTaskCount, action: open))
             } : historySource.map { selection in
                 if let historyAll {
                     return AnyView(HistorySourceMenu(selection: selection, providers: historyProviders,
                                                      allTitle: historyAll.title, allIcon: historyAll.icon,
+                                                     buttonAllIcon: historyAllButtonIcon,
                                                      title: historyAll.menuTitle, accessibilityID: historyAll.id))
                 }
-                return AnyView(HistorySourceMenu(selection: selection, providers: historyProviders))
+                return AnyView(HistorySourceMenu(selection: selection, providers: historyProviders,
+                                                 buttonAllIcon: historyAllButtonIcon))
             }
         ) {
             Menu {
-                if showsMenuSearch, let showSearch {
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                            showSearch.wrappedValue = true
-                        }
-                    } label: {
-                        Label(searchPrompt, systemImage: "magnifyingglass")
-                    }
-                }
-                moreActions
+                MusicLibraryMoreMenuItems(
+                    tracks: tracks,
+                    sort: $sort,
+                    selectDownloads: selectDownloads,
+                    scanLocal: scanLocal,
+                    isScanningLocal: isScanningLocal,
+                    openDownloadDirectory: openDownloadDirectory,
+                    changeDownloadDirectory: changeDownloadDirectory,
+                    isChangingDownloadDirectory: isChangingDownloadDirectory,
+                    downloadCollection: downloadCollection,
+                    saveCached: saveCached,
+                    saveCachedCount: saveCachedCount,
+                    isSavingCached: isSavingCached,
+                    uploadTargets: uploadTargets,
+                    upload: upload,
+                    isUploading: isUploading,
+                    clear: clear,
+                    showSearch: showsMenuSearch ? showSearch : nil,
+                    searchPrompt: searchPrompt
+                )
             } label: { PlaylistMoreLabel() }
                 .tint(.primary)
                 .accessibilityLabel("更多操作")
         }
     }
+}
 
-    private var moreActions: some View {
-        Group {
-            Menu {
-                Picker("排序方式", selection: $sort) {
-                    ForEach(MusicLibrarySort.allCases, id: \.self) { order in
-                        Text(LocalizedStringKey(order.rawValue)).tag(order)
-                    }
+/// Shared `...` menu contents for library pages (used both inline and in the phone top-right toolbar).
+struct MusicLibraryMoreMenuItems: View {
+    let tracks: [Track]
+    @Binding var sort: MusicLibrarySort
+    var selectDownloads: (() -> Void)? = nil
+    var scanLocal: (() -> Void)? = nil
+    var isScanningLocal = false
+    var openDownloadDirectory: (() -> Void)? = nil
+    var changeDownloadDirectory: (() -> Void)? = nil
+    var isChangingDownloadDirectory = false
+    var downloadCollection: MusicLibraryDownloadConfig? = nil
+    var saveCached: (() -> Void)? = nil
+    var saveCachedCount: Int = 0
+    var isSavingCached = false
+    var uploadTargets: [MusicProvider] = []
+    var upload: ((MusicProvider) -> Void)? = nil
+    var isUploading = false
+    var clear: (() -> Void)? = nil
+    var showSearch: Binding<Bool>? = nil
+    var searchPrompt: String = String(localized: "搜索歌曲")
+
+    @EnvironmentObject private var account: AccountStore
+
+    var body: some View {
+        if let showSearch {
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    showSearch.wrappedValue = true
                 }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
-            if let selectDownloads {
-                Button(action: selectDownloads) { Label("选择", systemImage: "checkmark.circle") }
-                    .disabled(tracks.isEmpty)
-                    .accessibilityIdentifier("select-downloads")
+            } label: {
+                Label(searchPrompt, systemImage: "magnifyingglass")
             }
-            if let scanLocal {
-                Button(action: scanLocal) {
-                    Label(isScanningLocal ? String(localized: "正在扫描本地…") : String(localized: "扫描本地"),
-                          systemImage: "folder.badge.plus")
+        }
+        Menu {
+            Picker("排序方式", selection: $sort) {
+                ForEach(MusicLibrarySort.allCases, id: \.self) { order in
+                    Text(LocalizedStringKey(order.rawValue)).tag(order)
                 }
-                .disabled(isScanningLocal)
-                .accessibilityIdentifier("scan-local-music")
             }
-            if openDownloadDirectory != nil || changeDownloadDirectory != nil {
-                Divider()
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
+        if let selectDownloads {
+            Button(action: selectDownloads) { Label("选择", systemImage: "checkmark.circle") }
+                .disabled(tracks.isEmpty)
+                .accessibilityIdentifier("select-downloads")
+        }
+        if let scanLocal {
+            Button(action: scanLocal) {
+                Label(isScanningLocal ? String(localized: "正在扫描本地…") : String(localized: "扫描本地"),
+                      systemImage: "folder.badge.plus")
             }
-            if let openDownloadDirectory {
-                Button(action: openDownloadDirectory) {
-                    Label("打开下载目录", systemImage: "folder")
-                }
-                .accessibilityIdentifier("open-download-directory")
+            .disabled(isScanningLocal)
+            .accessibilityIdentifier("scan-local-music")
+        }
+        if openDownloadDirectory != nil || changeDownloadDirectory != nil {
+            Divider()
+        }
+        if let openDownloadDirectory {
+            Button(action: openDownloadDirectory) {
+                Label("打开下载目录", systemImage: "folder")
             }
-            if let changeDownloadDirectory {
-                Button(action: changeDownloadDirectory) {
-                    Label(isChangingDownloadDirectory ? String(localized: "正在迁移下载目录…") : String(localized: "更改下载目录…"),
-                          systemImage: "folder.badge.gearshape")
-                }
-                .disabled(isChangingDownloadDirectory)
-                .accessibilityIdentifier("change-download-directory")
+            .accessibilityIdentifier("open-download-directory")
+        }
+        if let changeDownloadDirectory {
+            Button(action: changeDownloadDirectory) {
+                Label(isChangingDownloadDirectory ? String(localized: "正在迁移下载目录…") : String(localized: "更改下载目录…"),
+                      systemImage: "folder.badge.gearshape")
             }
-            if let saveCached {
-                Button(action: saveCached) {
-                    Label(
-                        isSavingCached
-                            ? String(localized: "正在转存到本地…")
-                            : (saveCachedCount > 0
-                                ? String(localized: "缓存转本地（\(saveCachedCount)）")
-                                : String(localized: "缓存转本地")),
-                        systemImage: "square.and.arrow.down.on.square"
-                    )
-                }
-                .disabled(isSavingCached || saveCachedCount == 0)
-                .accessibilityIdentifier("save-cached-tracks")
-            }
-            if let downloadCollection {
-                DownloadCollectionButton(
-                    tracks: tracks,
-                    owner: downloadCollection.owner,
-                    name: downloadCollection.name,
-                    enabled: downloadCollection.enabled,
-                    menuPresentation: true,
-                    allowsRedownloadWhenComplete: downloadCollection.allowsRedownloadWhenComplete
+            .disabled(isChangingDownloadDirectory)
+            .accessibilityIdentifier("change-download-directory")
+        }
+        if let saveCached {
+            Button(action: saveCached) {
+                Label(
+                    isSavingCached
+                        ? String(localized: "正在转存到本地…")
+                        : (saveCachedCount > 0
+                            ? String(localized: "缓存转本地（\(saveCachedCount)）")
+                            : String(localized: "缓存转本地")),
+                    systemImage: "square.and.arrow.down.on.square"
                 )
             }
-            if let upload, !uploadTargets.isEmpty {
-                uploadActions(upload)
-            }
-            if let clear {
-                Button(role: .destructive, action: clear) { Label("清空播放记录", systemImage: "trash") }
-            }
+            .disabled(isSavingCached || saveCachedCount == 0)
+            .accessibilityIdentifier("save-cached-tracks")
+        }
+        if let downloadCollection {
+            DownloadCollectionButton(
+                tracks: tracks,
+                owner: downloadCollection.owner,
+                name: downloadCollection.name,
+                enabled: downloadCollection.enabled,
+                menuPresentation: true,
+                allowsRedownloadWhenComplete: downloadCollection.allowsRedownloadWhenComplete
+            )
+        }
+        if let upload, !uploadTargets.isEmpty {
+            uploadActions(upload)
+        }
+        if let clear {
+            Button(role: .destructive, action: clear) { Label("清空播放记录", systemImage: "trash") }
         }
     }
 

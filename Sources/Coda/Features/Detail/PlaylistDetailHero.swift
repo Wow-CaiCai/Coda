@@ -5,16 +5,16 @@ import SwiftUI
 
 enum FullBleedScrollBlurStyle: Equatable {
     /// Default for playlists and library pages: static 1:1 covers dissolve
-    /// directly into page tint without mirror blur; scroll blur starts at ~42%.
+    /// directly into page tint without mirror blur; scroll blur starts at ~40%.
     case standard
-    /// Artist page: static covers dissolve directly into page tint without
-    /// mirror blur; motion covers keep the resting bottom soft blur. Whole-hero
-    /// blur starts at ~22% scroll with an ease-in curve.
+    /// Artist page: both static and motion covers fill the full hero height,
+    /// dissolve via the same alpha mask, and keep the resting bottom soft blur.
+    /// Whole-hero blur starts at ~20% scroll with an ease-in curve.
     case artist
     /// Album page: static 1:1 covers dissolve directly into page tint without
-    /// mirror blur and start whole-hero ease-in blur at ~22% scroll; motion
+    /// mirror blur and start whole-hero ease-in blur at ~20% scroll; motion
     /// covers dissolve directly into page tint via a combined alpha mask with
-    /// resting bottom soft blur, and start whole-hero ease-in blur at ~30%.
+    /// resting bottom soft blur, and start whole-hero ease-in blur at ~28%.
     case album
 }
 
@@ -451,23 +451,48 @@ struct PlaylistDetailHero<Actions: View>: View {
             return false
             #endif
         }()
-        let sharpHeight = width + pullDown
+        let fillsHeroHeight = scrollBlurStyle == .artist
+        let staticHeight = fillsHeroHeight ? height : (width + pullDown)
+        let staticMaskStops = fillsHeroHeight
+            ? FullBleedHeroMaskStops.artistMotionDissolve
+            : FullBleedHeroMaskStops.cleanTintDissolve
 
         return ZStack(alignment: .top) {
-            // Layer 2A: Sharp static cover dissolving directly into the solid page tint.
-            CachedAsyncImage(url: imageURL, animated: false) { Color.clear }
-                .frame(width: width, height: sharpHeight)
-                .clipped()
-                .mask(alignment: .top) {
-                    LinearGradient(
-                        stops: FullBleedHeroMaskStops.cleanTintDissolve,
-                        startPoint: .top,
-                        endPoint: .bottom
+            // Layer 2A: Static cover dissolving into the page background.
+            // Artist pages scale it to fill the full hero height with the same
+            // mask and bottom progressive blur curtain as motion covers.
+            ZStack(alignment: .top) {
+                CachedAsyncImage(url: imageURL, animated: false) { Color.clear }
+                    .frame(width: width, height: staticHeight)
+                    .clipped()
+                    .mask(alignment: .top) {
+                        LinearGradient(
+                            stops: staticMaskStops,
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(width: width, height: staticHeight)
+                    }
+
+                #if os(iOS)
+                if fillsHeroHeight && !showsMotion {
+                    HeroProgressiveBlurView(
+                        maxBlurRadius: 5,
+                        rampStart: 0.0,
+                        rampEnd: 0.90,
+                        isActive: playingMotion
                     )
-                    .frame(width: width, height: sharpHeight)
+                    .frame(width: width, height: height * 0.40)
+                    .offset(y: height * 0.60)
+                    .frame(width: width, height: height, alignment: .top)
+                    .clipped()
+                    .allowsHitTesting(false)
                 }
-                .opacity(showsMotion ? 0 : 1)
-                .animation(.easeInOut(duration: 0.35), value: showsMotion)
+                #endif
+            }
+            .frame(width: width, height: staticHeight, alignment: .top)
+            .opacity(showsMotion ? 0 : 1)
+            .animation(.easeInOut(duration: 0.35), value: showsMotion)
 
             // Layer 2B: Motion video fills the full hero height (`resizeAspectFill`) and
             // dissolves directly into `DetailArtworkBackground` via pure alpha stops (no
@@ -516,7 +541,7 @@ struct PlaylistDetailHero<Actions: View>: View {
 
             // Layer 2C: Whole-hero blur that activates once scrolling nearly passes
             // half the cover, gradually increasing blur intensity across the entire frame.
-            let maxScrollBlurRadius: CGFloat = 22
+            let maxScrollBlurRadius: CGFloat = 25
             let scrollBlurRadius = blurProgress * maxScrollBlurRadius
             HeroUniformBlurView(
                 blurRadius: scrollBlurRadius,
@@ -553,22 +578,22 @@ struct PlaylistDetailHero<Actions: View>: View {
     ) -> CGFloat {
         switch scrollBlurStyle {
         case .standard:
-            let blurStart = coverHeight * 0.42
+            let blurStart = coverHeight * 0.40
             let blurRange = max(coverHeight * 0.46, 1)
             return min(1, max(0, (scrollUp - blurStart) / blurRange))
         case .artist:
-            let blurStart = coverHeight * 0.22
+            let blurStart = coverHeight * 0.20
             let blurRange = max(coverHeight * 0.56, 1)
             let linear = min(1, max(0, (scrollUp - blurStart) / blurRange))
             return pow(linear, 1.6)
         case .album:
             if showsMotion {
-                let blurStart = coverHeight * 0.30
+                let blurStart = coverHeight * 0.28
                 let blurRange = max(coverHeight * 0.50, 1)
                 let linear = min(1, max(0, (scrollUp - blurStart) / blurRange))
                 return pow(linear, 1.6)
             } else {
-                let blurStart = coverHeight * 0.22
+                let blurStart = coverHeight * 0.20
                 let blurRange = max(coverHeight * 0.56, 1)
                 let linear = min(1, max(0, (scrollUp - blurStart) / blurRange))
                 return pow(linear, 1.6)
@@ -666,7 +691,9 @@ struct PlaylistDetailHero<Actions: View>: View {
                 .accessibilityHidden(true)
 
             heroTitleBlock
-            heroSubtitleBlock
+            if showsSubtitle {
+                heroSubtitleBlock
+            }
             heroMetadataBlock
 
             actions()
@@ -821,18 +848,27 @@ struct PlaylistPrimaryActions<More: View>: View {
     var primaryIcon: String? = "play.fill"
     var showsSaveButton = true
     var showsSaveInTrailingSlot = false
+    var movesLeadingMenuToTrailingOnPhone = false
     var saveAccessibilityLabel: String? = nil
     var saveAccessibilityIdentifier = "playlistSubscribe"
     var horizontalPadding: CGFloat? = nil
-    /// A menu left of the play button.
+    /// A menu left of the play button (or right of it on phone when `movesLeadingMenuToTrailingOnPhone` is true).
     var leadingMenu: AnyView? = nil
     @ViewBuilder var more: () -> More
 
     @Environment(\.colorScheme) private var colorScheme
 
+    private var usesPhoneTrailingLeadingMenu: Bool {
+        #if os(iOS)
+        return !usesWideDetailHeader && movesLeadingMenuToTrailingOnPhone
+        #else
+        return false
+        #endif
+    }
+
     private var usesPhoneShuffleSlot: Bool {
         #if os(iOS)
-        return !usesWideDetailHeader && leadingMenu == nil && onShufflePlay != nil
+        return !usesWideDetailHeader && (leadingMenu == nil || movesLeadingMenuToTrailingOnPhone) && onShufflePlay != nil
         #else
         return false
         #endif
@@ -879,12 +915,14 @@ struct PlaylistPrimaryActions<More: View>: View {
                 saveButton
             }
 
-            leadingMenu
-                #if os(macOS)
-                .menuStyle(.button)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                #endif
+            if !usesPhoneTrailingLeadingMenu {
+                leadingMenu
+                    #if os(macOS)
+                    .menuStyle(.button)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    #endif
+            }
 
             Button(action: onPlayAll) {
                 Group {
@@ -902,7 +940,14 @@ struct PlaylistPrimaryActions<More: View>: View {
             }
             .disabled(!canPlay)
 
-            if usesPhoneShuffleSlot && showsSaveButton && showsSaveInTrailingSlot {
+            if usesPhoneTrailingLeadingMenu {
+                leadingMenu
+                    #if os(macOS)
+                    .menuStyle(.button)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    #endif
+            } else if usesPhoneShuffleSlot && showsSaveButton && showsSaveInTrailingSlot {
                 saveButton
             } else {
                 more()
@@ -949,6 +994,7 @@ struct HistorySourceMenu: View {
     /// What nil stands for: this device's history, or every platform's cloud.
     var allTitle = String(localized: "本地")
     var allIcon = "clock.fill"
+    var buttonAllIcon: String? = nil
     var title = String(localized: "记录来源")
     var accessibilityID = "recentsSourceMenu"
 
@@ -990,7 +1036,7 @@ struct HistorySourceMenu: View {
         if let selection {
             PlatformMark(provider: selection, size: 24)
         } else {
-            Image(systemName: allIcon).font(.title2.weight(.semibold))
+            Image(systemName: buttonAllIcon ?? allIcon).font(.title2.weight(.semibold))
         }
     }
 }
@@ -1458,7 +1504,7 @@ private final class VariableBlurVisualEffectView: UIVisualEffectView {
 /// `gaussianBlur` backdrop filter at 1x scale when available, with a public `UIBlurEffect` fallback.
 private struct HeroUniformBlurView: UIViewRepresentable {
     var blurRadius: CGFloat
-    var maxBlurRadius: CGFloat = 22
+    var maxBlurRadius: CGFloat = 25
     var isActive: Bool = false
 
     func makeUIView(context: Context) -> UniformBlurHostView {

@@ -84,6 +84,22 @@ private struct RecentsList: View {
             }
             return count
         }()
+        let downloadConfig = MusicLibraryDownloadConfig(
+            owner: provider.map { "recents:\($0.rawValue)" } ?? "recents:local",
+            name: provider.map { String(localized: "最近播放 · \($0.name)") } ?? String(localized: "最近播放"),
+            enabled: !allSongs.isEmpty && !isLoading,
+            allowsRedownloadWhenComplete: true
+        )
+        let saveCachedAction: () -> Void = {
+            guard !isSavingCached else { return }
+            isSavingCached = true
+            let targets = allSongs
+            Task {
+                defer { isSavingCached = false }
+                await downloads.saveCachedTracksToDownloads(targets)
+            }
+        }
+        let clearAction: (() -> Void)? = !usesCloudHistory && !records.isEmpty ? { confirmsClear = true } : nil
         SongCollectionSplitPage {
             // A platform still loading keeps its header, so another can be chosen.
             if provider == nil && isLoading && records.isEmpty {
@@ -93,26 +109,17 @@ private struct RecentsList: View {
                                    tracks: allSongs,
                                    subtitle: provider?.name ?? String(localized: "本地"),
                                    filter: $filter, sort: $sort,
-                                   downloadCollection: .init(
-                                       owner: provider.map { "recents:\($0.rawValue)" } ?? "recents:local",
-                                       name: provider.map { String(localized: "最近播放 · \($0.name)") } ?? String(localized: "最近播放"),
-                                       enabled: !allSongs.isEmpty && !isLoading,
-                                       allowsRedownloadWhenComplete: true
-                                   ),
-                                   saveCached: {
-                                       guard !isSavingCached else { return }
-                                       isSavingCached = true
-                                       let targets = allSongs
-                                       Task {
-                                           defer { isSavingCached = false }
-                                           await downloads.saveCachedTracksToDownloads(targets)
-                                       }
-                                   },
+                                   downloadCollection: downloadConfig,
+                                   saveCached: saveCachedAction,
                                    saveCachedCount: cachedUnsavedCount,
                                    isSavingCached: isSavingCached,
                                    historySource: $selection, historyProviders: providers,
-                                   clear: !usesCloudHistory && !records.isEmpty ? { confirmsClear = true } : nil,
-                                   showSearch: $showSearch) {
+                                   movesMoreToTopBarOnPhone: true,
+                                   clear: clearAction,
+                                   showSearch: $showSearch,
+                                   onShufflePlay: {
+                                       player.playShuffled(tracks: displayed.map(\.song), source: .none, context: .recents)
+                                   }) {
                     player.play(tracks: displayed.map(\.song), source: .none, context: .recents)
                 }
             }
@@ -159,6 +166,29 @@ private struct RecentsList: View {
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
+        .toolbar {
+            if trackLayout.phoneLayout.isEnabled && !(provider == nil && isLoading && records.isEmpty) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        MusicLibraryMoreMenuItems(
+                            tracks: allSongs,
+                            sort: $sort,
+                            downloadCollection: downloadConfig,
+                            saveCached: saveCachedAction,
+                            saveCachedCount: cachedUnsavedCount,
+                            isSavingCached: isSavingCached,
+                            clear: clearAction,
+                            showSearch: $showSearch
+                        )
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("recentsMoreActions")
+                }
+            }
+        }
         #endif
         .panelRefresh(key: "recents:\(provider?.rawValue ?? "local"):\(userID)") { await load(force: $0) }
         .alert(provider.map { "清空\($0.name)本地播放记录？" } ?? "清空本地播放记录？", isPresented: $confirmsClear) {

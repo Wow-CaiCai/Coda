@@ -60,7 +60,11 @@ struct DownloadedMusicView: View {
                                        isChangingDownloadDirectory: isChangingDownloadDirectoryState,
                                        downloadTaskCount: pendingCount, openDownloadTasks: {
                                            openDestination(.downloadTasks)
-                                       }, showSearch: $showSearch) {
+                                       }, movesMoreToTopBarOnPhone: true,
+                                       showSearch: $showSearch,
+                                       onShufflePlay: {
+                                           player.playShuffled(tracks: displayed, source: .none)
+                                       }) {
                         player.play(tracks: displayed, source: .none)
                     }
                 }
@@ -147,6 +151,30 @@ struct DownloadedMusicView: View {
                     }
                     .disabled(isRemoving || (!isSelecting && displayed.isEmpty))
                     .accessibilityIdentifier("select-downloads")
+                }
+            } else if phoneLayout.isEnabled && (downloads.isReady || downloads.errorMessage != nil) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        MusicLibraryMoreMenuItems(
+                            tracks: tracks,
+                            sort: $sort,
+                            selectDownloads: {
+                                selectedIDs = []
+                                isSelecting = true
+                            },
+                            scanLocal: localScanAction,
+                            isScanningLocal: localScanningState,
+                            openDownloadDirectory: openDownloadDirectoryAction,
+                            changeDownloadDirectory: changeDownloadDirectoryAction,
+                            isChangingDownloadDirectory: isChangingDownloadDirectoryState,
+                            showSearch: $showSearch
+                        )
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("downloadsMoreActions")
                 }
             }
         }

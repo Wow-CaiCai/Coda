@@ -3595,6 +3595,48 @@ final class PlayerService: ObservableObject {
         startPlaying(session.currentTrack, resumeAt: session.progress)
     }
 
+    #if os(iOS)
+    /// Activates the audio session and resumes the restored playback session
+    /// without requiring any foreground UI. Used by `INPlayMediaIntent` handling.
+    @discardableResult
+    func resumeRestoredSessionForBackgroundIntent() -> Bool {
+        guard let track = currentTrack else { return false }
+        wasPlayingBeforeInterruption = false
+        resumeOnForegroundAfterInterruption = false
+        do {
+            try setSessionCategory(mixing: sessionMixesWithOthers)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            RunLog.warning(.playback, "后台续播激活音频会话失败：\(error.localizedDescription)")
+        }
+        if isPlaying {
+            NowPlayingManager.shared.updateElapsed(progress, rate: 1)
+            return true
+        }
+        if !engine.hasCurrentItem {
+            startPlaying(track, resumeAt: progress)
+        } else {
+            engine.play()
+            isPlaying = engine.state == .playing || engine.state == .loading
+            if isPlaying { scrobbleStartIfNeeded() }
+            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+        }
+        return true
+    }
+
+    /// Prepares the audio session before starting a background intent playlist.
+    func activateAudioSessionForBackgroundIntent() {
+        wasPlayingBeforeInterruption = false
+        resumeOnForegroundAfterInterruption = false
+        do {
+            try setSessionCategory(mixing: sessionMixesWithOthers)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            RunLog.warning(.playback, "后台播放激活音频会话失败：\(error.localizedDescription)")
+        }
+    }
+    #endif
+
     private func applyPlaybackSession(_ session: PlaybackSession) {
         // Older Mac builds could reorder the queue for AutoMix; keep that order as listed.
         queue = session.automaticOrder ? session.orderedQueue : session.queue

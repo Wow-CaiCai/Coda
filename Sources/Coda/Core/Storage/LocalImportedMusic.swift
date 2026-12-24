@@ -1,13 +1,17 @@
-#if os(iOS)
 import AVFoundation
 import Foundation
 import ImageIO
 import os.log
 import SwiftUI
+#if os(iOS)
 import UIKit
+#else
+import AppKit
+#endif
 
-/// Scans the user-visible iOS Files folder (`On My iPhone ▸ Coda`) for audio files
-/// placed there directly by the user (excluding Coda's own managed downloads).
+/// Scans the user-visible local music folder (`On My iPhone ▸ Coda` on iOS, or
+/// the user-chosen custom download directory on macOS) for audio files placed
+/// there directly by the user (excluding Coda's own managed downloads).
 /// Reads local tags, embedded/sidecar artwork, and sidecar `.lrc` lyrics, and
 /// supports on-demand/post-scan metadata matching, stripping, and file renaming.
 @MainActor
@@ -61,6 +65,17 @@ final class LocalImportedMusic: ObservableObject {
         CodaPaths.applicationSupport.appendingPathComponent("local-import-covers", isDirectory: true)
     }
 
+    /// Root folder scanned for user-placed local audio files.
+    /// iOS scans the Files-exposed `Documents` folder; macOS scans the user-chosen
+    /// custom download directory (`nil` when using the default private store).
+    private nonisolated static var scanRootDirectory: URL? {
+        #if os(iOS)
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        #else
+        CodaPaths.publicDownloads
+        #endif
+    }
+
     var tracks: [Track] { entries.map(\.track) }
     var trackIDs: Set<Int> { Set(entriesByID.keys) }
 
@@ -77,18 +92,18 @@ final class LocalImportedMusic: ObservableObject {
     }
 
     /// Restores previously scanned entries from the local index file without
-    /// touching or enumerating Documents. Does nothing if the user has never scanned.
+    /// touching or enumerating the scan root. Does nothing if the user has never scanned.
     func restoreCachedIfPresent() {
         guard !CodaPaths.isOfflineUITest, !cacheLoaded else { return }
         cacheLoaded = true
+        guard let root = Self.scanRootDirectory else { return }
         let cached = Self.loadCache()
         guard !cached.isEmpty else { return }
         cacheByPath = cached
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var restored: [Entry] = []
         restored.reserveCapacity(cached.count)
         for item in cached.values {
-            let fileURL = documents.appendingPathComponent(item.relativePath)
+            let fileURL = root.appendingPathComponent(item.relativePath)
             let modifiedAt = Date(timeIntervalSince1970: item.modifiedAt)
             restored.append(Self.makeEntry(from: item, fileURL: fileURL, modifiedAt: modifiedAt, probeSidecarCover: false))
         }
@@ -97,15 +112,41 @@ final class LocalImportedMusic: ObservableObject {
         entriesByID = Dictionary(restored.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
+    #if os(macOS)
+    /// Clears cached local-import entries when the custom download directory changes
+    /// so stale relative paths from the previous folder are never resolved against the new one.
+    func resetForDirectoryChange() {
+        scanToken = UUID()
+        autoMatchTask?.cancel()
+        autoMatchTask = nil
+        failedMatchTrackIDs.removeAll()
+        entries = []
+        entriesByID = [:]
+        cacheByPath = [:]
+        cacheLoaded = true
+        saveCacheAsync([:])
+        DownloadManager.shared.notifyLocalImportedMusicChanged()
+    }
+    #endif
+
     struct ScanSummary: Sendable, Equatable {
         let added: Int
         let total: Int
     }
 
-    /// Scans Documents for user-imported audio files, skipping files managed by `OfflineStore`.
+    /// Scans the local music root for user-imported audio files, skipping files managed by `OfflineStore`.
     @discardableResult
     func scan(excluding managedPaths: Set<String>) async -> ScanSummary {
         guard !CodaPaths.isOfflineUITest else { return ScanSummary(added: 0, total: 0) }
+        guard let root = Self.scanRootDirectory else {
+            if !entries.isEmpty || !cacheByPath.isEmpty {
+                entries = []
+                entriesByID = [:]
+                cacheByPath = [:]
+                saveCacheAsync([:])
+            }
+            return ScanSummary(added: 0, total: 0)
+        }
         let token = UUID()
         scanToken = token
         await diskTask?.value
@@ -126,10 +167,9 @@ final class LocalImportedMusic: ObservableObject {
         }
         let existingCache = cacheByPath
         let previousPaths = Set(existingCache.keys)
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
         let result = await Task.detached(priority: .utility) {
-            await Self.performScan(documents: documents, excluding: managedPaths, cache: existingCache)
+            await Self.performScan(documents: root, excluding: managedPaths, cache: existingCache)
         }.value
 
         guard scanToken == token, !Task.isCancelled else {
@@ -496,8 +536,8 @@ final class LocalImportedMusic: ObservableObject {
                     }
                 }
 
-                let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                let newRelativePath = Self.relativePath(of: newURL, under: documents.standardizedFileURL.path)
+                let root = Self.scanRootDirectory ?? newURL.deletingLastPathComponent()
+                let newRelativePath = Self.relativePath(of: newURL, under: root.standardizedFileURL.path)
                 let newID = Self.stableLocalID(for: newRelativePath)
 
                 var newCoverFileName = oldCached?.coverFileName
@@ -578,10 +618,11 @@ final class LocalImportedMusic: ObservableObject {
         return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Presents a native iOS alert with a text field so renaming works reliably from any
-    /// Menu, contextMenu, or full-screen sheet without SwiftUI alert-host conflicts.
+    /// Presents a native alert with a text field so renaming works reliably from any
+    /// Menu, contextMenu, popover, or full-screen sheet without SwiftUI alert-host conflicts.
     func presentRenameAlert(for trackID: Int) {
         guard let currentName = entriesByID[trackID]?.fileURL.deletingPathExtension().lastPathComponent else { return }
+        #if os(iOS)
         guard let presenter = Self.topViewController() else { return }
 
         let alert = UIAlertController(
@@ -601,8 +642,23 @@ final class LocalImportedMusic: ObservableObject {
             self?.rename(trackID: trackID, to: text)
         })
         presenter.present(alert, animated: true)
+        #else
+        let alert = NSAlert()
+        alert.messageText = String(localized: "重命名本地文件")
+        alert.addButton(withTitle: String(localized: "保存"))
+        alert.addButton(withTitle: String(localized: "取消"))
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = currentName
+        field.placeholderString = String(localized: "输入文件名")
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        if alert.runModal() == .alertFirstButtonReturn {
+            rename(trackID: trackID, to: field.stringValue)
+        }
+        #endif
     }
 
+    #if os(iOS)
     private static func topViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
@@ -613,6 +669,7 @@ final class LocalImportedMusic: ObservableObject {
         }
         return top
     }
+    #endif
 
     @discardableResult
     private func applyUpdatedEntry(
@@ -790,10 +847,11 @@ final class LocalImportedMusic: ObservableObject {
         cache: [String: CachedIndexEntry]
     ) async -> ScanResult {
         let fm = FileManager.default
-        let rootPath = documents.standardizedFileURL.path
+        let root = documents.standardizedFileURL
+        let rootPath = root.path
         let keys: [URLResourceKey] = [.isRegularFileKey, .isHiddenKey, .fileSizeKey, .contentModificationDateKey]
         guard let enumerator = fm.enumerator(
-            at: documents,
+            at: root,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else {
@@ -1126,4 +1184,3 @@ struct LocalImportedTrackMenuItems: View {
         .disabled(isBusy)
     }
 }
-#endif

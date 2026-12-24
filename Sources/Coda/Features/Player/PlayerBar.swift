@@ -211,6 +211,32 @@ struct AdaptiveCapsulePlayerBar: View {
                     ) {
                         settings.showDesktopLyrics.toggle()
                     }
+                    .help(settings.showDesktopLyrics && settings.desktopLyricsLocked
+                          ? "桌面歌词（已锁定，右键可解锁）"
+                          : "桌面歌词")
+                    .contextMenu {
+                        if settings.showDesktopLyrics {
+                            Button {
+                                settings.desktopLyricsLocked.toggle()
+                            } label: {
+                                Label(
+                                    settings.desktopLyricsLocked ? "解锁桌面歌词" : "锁定桌面歌词",
+                                    systemImage: settings.desktopLyricsLocked ? "lock.open" : "lock"
+                                )
+                            }
+                            Button {
+                                settings.showDesktopLyrics = false
+                            } label: {
+                                Label("关闭桌面歌词", systemImage: "xmark")
+                            }
+                        } else {
+                            Button {
+                                settings.showDesktopLyrics = true
+                            } label: {
+                                Label("显示桌面歌词", systemImage: "inset.filled.bottomthird.square")
+                            }
+                        }
+                    }
                 }
                 #endif
 
@@ -450,7 +476,6 @@ private struct AppleMusicPillIconButton: View {
 /// center track block, matching Apple Music's floating pill scrubber.
 private struct AppleMusicCapsuleScrubber: View {
     @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var clock = PlayerService.shared.clock
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
     @Environment(\.scenePhase) private var scenePhase
 
@@ -472,7 +497,7 @@ private struct AppleMusicCapsuleScrubber: View {
             let width = max(geo.size.width, 1)
             let duration = isDragging ? dragDuration : player.duration
             let position = isDragging ? dragProgress : player.livePlaybackTime
-            let elapsed = position.isFinite ? max(position, 0) : clock.progress
+            let elapsed = position.isFinite ? max(position, 0) : player.clock.progress
             let fraction = duration.isFinite && duration > 0 ? min(max(elapsed / duration, 0), 1) : 0
             let railHeight: CGFloat = (isDragging || isHovering) ? 4 : 2.5
 
@@ -507,8 +532,57 @@ private struct AppleMusicCapsuleScrubber: View {
             }
         }
         .frame(height: 8)
+        #if os(macOS)
+        .background(alignment: .bottom) {
+            // Cover the full height of the center track capsule so horizontal
+            // two-finger swipes anywhere on it seek smoothly, while vertical
+            // scroll / mouse wheel works directly on the lower scrubber zone.
+            Color.clear
+                .frame(height: LandscapeChromeBar.height - 2)
+                .trackpadScrollAdjust(
+                    mode: .horizontalWithBottomVerticalZone(18),
+                    isEnabled: !player.showNowPlaying && player.hasCurrentTrack,
+                    onDelta: { delta in
+                        guard !player.showNowPlaying, player.duration.isFinite, player.duration > 0 else {
+                            return false
+                        }
+                        if !isDragging {
+                            dragDuration = player.duration
+                            dragTrackID = player.currentTrack?.id
+                            let current = player.livePlaybackTime
+                            dragProgress = current.isFinite
+                                ? min(dragDuration, max(0, current))
+                                : player.clock.progress
+                            isDragging = true
+                            player.isScrubbing = true
+                        }
+                        guard dragTrackID == player.currentTrack?.id else {
+                            cancelScrub()
+                            return false
+                        }
+                        dragProgress = min(dragDuration, max(0, dragProgress + Double(delta) * dragDuration))
+                        return true
+                    },
+                    onEnded: {
+                        if isDragging, dragTrackID == player.currentTrack?.id {
+                            player.seek(to: dragProgress)
+                        }
+                        cancelScrub()
+                    }
+                )
+        }
+        .onChange(of: player.showNowPlaying) { showing in
+            if showing && isDragging { cancelScrub() }
+        }
+        #endif
         .onChange(of: player.currentTrack?.id) { _ in
             if isDragging { cancelScrub() }
+        }
+        .onReceive(PlayerService.shared.clock.$progress) { _ in
+            // Only wake on coarse clock writes when visible and not already driven
+            // by the continuous tick loop (e.g., paused seeks or track resets).
+            guard !player.showNowPlaying, windowVisibility.isVisible, !isDragging, !updatesContinuously else { return }
+            tick &+= 1
         }
         .onDisappear { if isDragging { cancelScrub() } }
         .accessibilityElement(children: .ignore)
@@ -643,6 +717,32 @@ private struct DockedPlayerBar: View {
                                       width: 44, tint: .primary, height: 44,
                                       active: settings.showDesktopLyrics) {
                     settings.showDesktopLyrics.toggle()
+                }
+                .help(settings.showDesktopLyrics && settings.desktopLyricsLocked
+                      ? "桌面歌词（已锁定，右键可解锁）"
+                      : "桌面歌词")
+                .contextMenu {
+                    if settings.showDesktopLyrics {
+                        Button {
+                            settings.desktopLyricsLocked.toggle()
+                        } label: {
+                            Label(
+                                settings.desktopLyricsLocked ? "解锁桌面歌词" : "锁定桌面歌词",
+                                systemImage: settings.desktopLyricsLocked ? "lock.open" : "lock"
+                            )
+                        }
+                        Button {
+                            settings.showDesktopLyrics = false
+                        } label: {
+                            Label("关闭桌面歌词", systemImage: "xmark")
+                        }
+                    } else {
+                        Button {
+                            settings.showDesktopLyrics = true
+                        } label: {
+                            Label("显示桌面歌词", systemImage: "inset.filled.bottomthird.square")
+                        }
+                    }
                 }
                 PlayerTransportButton(icon: "list.bullet", label: "播放列表", size: 19,
                                       width: 44, tint: .primary, height: 44,
@@ -889,8 +989,17 @@ struct PlayerVolumeIcon: View {
 struct VolumeControl: View {
     var controlWidth: CGFloat = 26
     var filled = false
-    @EnvironmentObject private var player: PlayerService
+    @State private var volumeTier = Self.tier(for: PlayerService.shared.volume)
     @State private var showPopover = false
+
+    private static func tier(for level: Float) -> Int {
+        switch level {
+        case 0: 0
+        case ..<0.4: 1
+        case ..<0.75: 2
+        default: 3
+        }
+    }
 
     var body: some View {
         Group {
@@ -907,6 +1016,11 @@ struct VolumeControl: View {
                 PlayerIconButton(icon: volumeIcon, size: 13) { showPopover.toggle() }
             }
         }
+        // Only invalidate this popover host when the speaker glyph tier actually
+        // crosses a threshold, keeping 120Hz trackpad scrolls inside the popover smooth.
+        .onReceive(PlayerService.shared.volumeState.$level.map(Self.tier).removeDuplicates()) { tier in
+            volumeTier = tier
+        }
         .popover(isPresented: $showPopover, arrowEdge: .top) {
             VolumeSlider()
                 .padding(.vertical, 12)
@@ -916,10 +1030,10 @@ struct VolumeControl: View {
     }
 
     private var volumeIcon: String {
-        let base: String = switch player.volume {
+        let base: String = switch volumeTier {
         case 0: "speaker.slash"
-        case ..<0.4: "speaker.wave.1"
-        case ..<0.75: "speaker.wave.2"
+        case 1: "speaker.wave.1"
+        case 2: "speaker.wave.2"
         default: "speaker.wave.3"
         }
         return filled ? "\(base).fill" : base
@@ -927,17 +1041,24 @@ struct VolumeControl: View {
 }
 
 struct VolumeSlider: View {
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var volumeState = PlayerService.shared.volumeState
 
     var body: some View {
         PlayerSlider(
-            fraction: Double(player.volume), axis: .vertical, fillColor: .primary,
+            fraction: Double(volumeState.level), axis: .vertical, fillColor: .primary,
             trackColor: .primary.opacity(NowPlayingSliderStyle.trackOpacity),
-            animatesExternalChanges: true,
-            onChanged: { player.volume = Float($0) },
-            onEnded: { player.volume = Float($0) }
+            animatesExternalChanges: false,
+            onChanged: { PlayerService.shared.setVolume(Float($0), persist: false) },
+            onEnded: { PlayerService.shared.setVolume(Float($0), persist: true) }
         )
         .frame(width: 22, height: 110)
+        .trackpadScrollAdjust(onDelta: { delta in
+            let next = min(1, max(0, Double(PlayerService.shared.volume) + Double(delta)))
+            PlayerService.shared.setVolume(Float(next), persist: false)
+            return true
+        }, onEnded: {
+            PlayerService.shared.flushPendingVolumePersistence()
+        })
     }
 
 }
@@ -1029,6 +1150,7 @@ struct PlayerTransportControls: View {
     }
 
     var body: some View {
+        let playPauseDiameter = min(width / 5, height, 40 * glyphScale + 16)
         HStack(spacing: 0) {
             PlayerTransportButton(
                 icon: player.isFMMode ? "trash" : orderIcon,
@@ -1039,13 +1161,15 @@ struct PlayerTransportControls: View {
                 if player.isFMMode { player.fmTrash() } else { cycleOrder() }
             }
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 28 * glyphScale,
-                                  width: width / 5, height: height, disabled: player.isFMMode, action: player.previous)
+                                  width: width / 5, height: height, pressDiameter: playPauseDiameter,
+                                  disabled: player.isFMMode, action: player.previous)
             PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
                                   size: 40 * glyphScale, width: width / 5, height: height,
                                   action: player.togglePlayPause)
                 .accessibilityIdentifier("iPadPlayPauseButton")
             PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 28 * glyphScale,
-                                  width: width / 5, height: height, action: player.next)
+                                  width: width / 5, height: height, pressDiameter: playPauseDiameter,
+                                  action: player.next)
             PlayerTransportButton(icon: player.repeatMode == .one ? "repeat.1" : "repeat",
                                   label: "循环模式", size: 17 * glyphScale, width: width / 5, height: height,
                                   active: player.repeatMode != .off, disabled: player.isFMMode,
@@ -1067,6 +1191,7 @@ struct PlayerTransportButton: View {
     let width: CGFloat
     var tint: Color = PlayerControlAppearance.tint
     var height: CGFloat = 64
+    var pressDiameter: CGFloat? = nil
     var active = false
     var disabled = false
     let action: () -> Void
@@ -1087,7 +1212,7 @@ struct PlayerTransportButton: View {
                 }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PlayerTransportButtonStyle(diameter: min(width, height, size + 16), tint: tint))
+        .buttonStyle(PlayerTransportButtonStyle(diameter: pressDiameter ?? min(width, height, size + 16), tint: tint))
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: active)
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)

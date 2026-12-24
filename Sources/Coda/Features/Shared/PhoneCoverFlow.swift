@@ -101,10 +101,8 @@ struct PhoneFlowSongs: Equatable {
 final class PhoneFlowCenter: ObservableObject {
     static let shared = PhoneFlowCenter()
     @Published private(set) var songs: [Destination: PhoneFlowSongs] = [:]
-    #if os(iOS)
     /// Platform filter shared between `LikedSongsView` and its Cover Flow overlay (`nil` = all platforms).
     @Published var likedSongsProvider: MusicProvider?
-    #endif
     /// Where each row stopped.
     var focus: [CoverFlowOverlay.Page: String] = [:]
     private var order: [Destination] = []
@@ -222,7 +220,6 @@ struct CoverFlowOverlay: View {
     @ObservedObject private var collectionsPage = CollectionsPage.shared
     @ObservedObject private var collections = AggregateCollections.shared
     @ObservedObject private var mode = AggregateMode.shared
-    #if os(iOS)
     private enum PlaylistFilter: Hashable {
         case all
         case recent
@@ -241,7 +238,6 @@ struct CoverFlowOverlay: View {
     @AppStorage(LibraryPlaylistOrder.coverFlowStorageKey) private var coverFlowPlaylistOrder = ""
     @State private var playlistFilter: PlaylistFilter = .all
     @State private var isReorderingPlaylists = false
-    #endif
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openDestination) private var openDestination
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedPlaylistOrder = ""
@@ -363,26 +359,19 @@ struct CoverFlowOverlay: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            #if os(iOS)
             .id(rowIdentity)
-            #else
-            .id(displayed)
-            #endif
             .transition(.opacity)
             // iOS 16 gives touches to the hosted view's container even when the view declines
             // them; the row below ignores its own while it turns.
             CoverFlowFlipHost(flip: flip).allowsHitTesting(false)
             if isWaiting { ProgressView().controlSize(.large) }
             titleBar
-            #if os(iOS)
             if displayed == .playlists && (mode.providers.count > 1 || !recentCollections.items.isEmpty || playlists.count > 1) {
                 playlistTopTrailingControl
             } else if isLikedSongsPage && likedProviders.count > 1 {
                 likedSongsTopTrailingControl
             }
-            #endif
         }
-        #if os(iOS)
         .sheet(isPresented: $isReorderingPlaylists) {
             LibraryPlaylistOrderSheet(
                 entries: playlists,
@@ -401,7 +390,6 @@ struct CoverFlowOverlay: View {
                 }
             }
         }
-        #endif
     }
 
     /// The page's name, centered at the top, level with the main window's top floating controls.
@@ -446,7 +434,6 @@ struct CoverFlowOverlay: View {
         }
     }
 
-    #if os(iOS)
     private var rowIdentity: String {
         switch displayed {
         case .playlists: return "\(displayed)|\(activePlaylistFilter.id)"
@@ -478,6 +465,7 @@ struct CoverFlowOverlay: View {
     /// lets the user filter liked songs by platform (or all platforms).
     private var likedSongsTopTrailingControl: some View {
         let side: CGFloat = FloatingGlassCircleButton.defaultDiameter
+        let iconSize: CGFloat = FloatingGlassCircleButton.defaultIconSize
         let active = activeLikedProvider
         let selection = Binding<MusicProvider?>(
             get: { active },
@@ -496,16 +484,23 @@ struct CoverFlowOverlay: View {
         } label: {
             Group {
                 if let provider = active {
-                    PlatformMark(provider: provider, size: 20)
+                    PlatformMark(provider: provider, size: side <= 36 ? 18 : 20)
                 } else {
                     Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: iconSize, weight: .semibold))
                         .foregroundStyle(.primary)
                 }
             }
             .frame(width: side, height: side)
-            .libraryGlass(in: Circle(), interactive: true)
+            .modifier(FloatingGlassSurface(shape: Circle(), interactive: true))
+            .contentShape(Circle())
         }
+        #if os(macOS)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #endif
         .tint(.primary)
         .padding(.top, topInset)
         .padding(.trailing, topTrailingControlInset)
@@ -532,6 +527,7 @@ struct CoverFlowOverlay: View {
     /// lets the user filter by Continue Playing / platform and customize Cover Flow's playlist order.
     private var playlistTopTrailingControl: some View {
         let side: CGFloat = FloatingGlassCircleButton.defaultDiameter
+        let iconSize: CGFloat = FloatingGlassCircleButton.defaultIconSize
         let active = activePlaylistFilter
         let hasRecent = !recentCollections.items.isEmpty || active == .recent
         return Menu {
@@ -566,20 +562,27 @@ struct CoverFlowOverlay: View {
             Group {
                 switch active {
                 case .platform(let provider):
-                    PlatformMark(provider: provider, size: 20)
+                    PlatformMark(provider: provider, size: side <= 36 ? 18 : 20)
                 case .recent:
                     Image(systemName: "clock")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: iconSize, weight: .semibold))
                         .foregroundStyle(.primary)
                 case .all:
                     Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: iconSize, weight: .semibold))
                         .foregroundStyle(.primary)
                 }
             }
             .frame(width: side, height: side)
-            .libraryGlass(in: Circle(), interactive: true)
+            .modifier(FloatingGlassSurface(shape: Circle(), interactive: true))
+            .contentShape(Circle())
         }
+        #if os(macOS)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #endif
         .tint(.primary)
         .padding(.top, topInset)
         .padding(.trailing, topTrailingControlInset)
@@ -588,7 +591,6 @@ struct CoverFlowOverlay: View {
         .allowsHitTesting(!(hidesRow || isTurning))
         .accessibilityLabel("筛选平台与排序")
     }
-    #endif
 
     // MARK: - Switching
 
@@ -917,11 +919,9 @@ struct CoverFlowOverlay: View {
     private func items(of page: Page) -> [CoverFlowItem] {
         switch page {
         case .playlists:
-            #if os(iOS)
             if activePlaylistFilter == .recent {
                 return recentCollectionFlowItems
             }
-            #endif
             return playlists.map { entry in
                 CoverFlowItem(id: entry.id, cover: entry.playlist.coverURL,
                               playlistID: entry.playlist.id, title: entry.playlist.name,
@@ -948,7 +948,6 @@ struct CoverFlowOverlay: View {
     /// followed by each platform's playlists (interleaved across platforms when
     /// showing all), and overridden by Cover Flow's own custom order if set.
     private var playlists: [LibraryPlaylistEntry] {
-        #if os(iOS)
         let active = activePlatformFilter
         let providers = active.map { [$0] } ?? mode.providers
         let storedPerPlatform = LibraryPlaylistOrder.decode(storedPlaylistOrder)
@@ -987,21 +986,6 @@ struct CoverFlowOverlay: View {
         let customOrder = LibraryPlaylistOrder.decode(coverFlowPlaylistOrder)
         guard !customOrder.isEmpty else { return defaultOrdered }
         return LibraryPlaylistOrder.apply(customOrder, to: defaultOrdered)
-        #else
-        let all = mode.providers.flatMap { provider in
-            let likedID = provider == account.provider ? account.likedSongsPlaylist?.id : nil
-            return mode.orderedPlaylists(of: provider, likedID: likedID)
-                .map { LibraryPlaylistEntry(playlist: $0, provider: provider) }
-        }
-        func rank(_ entry: LibraryPlaylistEntry) -> Int {
-            let likedID = entry.provider == account.provider ? account.likedSongsPlaylist?.id : nil
-            if entry.playlist.isLikedSongsList || entry.playlist.id == likedID { return 0 }
-            return mode.isCreated(entry.playlist, on: entry.provider) ? 1 : 2
-        }
-        let ranked = all.map { (entry: $0, rank: rank($0)) }
-        let ordered = (0...2).flatMap { value in ranked.filter { $0.rank == value }.map(\.entry) }
-        return LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedPlaylistOrder), to: ordered)
-        #endif
     }
 
     private func initial(of page: Page) -> String? {
@@ -1034,7 +1018,6 @@ struct CoverFlowOverlay: View {
         PlayerService.shared.play(tracks: songs.tracks, source: songs.source, startAt: track, context: songs.context)
     }
 
-    #if os(iOS)
     /// Cards for the "继续播放" filter: includes playlists, albums, and aggregated liked songs.
     private var recentCollectionFlowItems: [CoverFlowItem] {
         recentCollections.items.map { item in
@@ -1071,7 +1054,6 @@ struct CoverFlowOverlay: View {
             }
         }
     }
-    #endif
 
     private func open(_ item: CoverFlowItem) {
         switch item.target {

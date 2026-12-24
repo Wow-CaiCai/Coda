@@ -197,11 +197,17 @@ public final class PerformanceMonitor {
             ? Double(reading.energyNanojoules - last.energyNanojoules) / 1e9 : nil
         let player = PlayerService.shared
         let spectrum = AudioSpectrum.shared
+        #if os(macOS)
+        let nowPlayingOpen = player.showNowPlaying || DesktopFullScreenPlayerWindowController.shared.isOpen
+        #else
+        let nowPlayingOpen = player.showNowPlaying
+        #endif
         return Delta(end: now, wall: wall, cpu: max(0, reading.cpu - last.cpu), gpu: gpu, energy: energy,
                      wakeups: Double(reading.wakeups &- last.wakeups), memory: Self.memoryFootprint(),
                      threads: usage, playing: player.isPlaying,
-                     spectrum: spectrum.tapState == .tapped && spectrum.isLive,
-                     nowPlaying: player.showNowPlaying)
+                     spectrum: spectrum.tapState == .tapped && spectrum.isLive
+                         && AudioSpectrum.isSamplingEnabled && AudioSpectrum.hasActiveConsumers,
+                     nowPlaying: nowPlayingOpen)
     }
 
     private func alertIfBusy(_ delta: Delta) {

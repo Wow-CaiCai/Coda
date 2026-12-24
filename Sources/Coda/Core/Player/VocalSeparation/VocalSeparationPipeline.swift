@@ -53,19 +53,48 @@ final class VocalSeparationPipeline: @unchecked Sendable {
     private static var predictionInFlight = false
     private static var waitingRealtimePredictions = 0
 
+    /// Single set of STFT + CoreML input/output scratch buffers shared between
+    /// real-time streaming and background precomputation (strictly serialized by
+    /// `predictionCondition`), cutting peak vocal-separation buffer memory in half
+    /// and releasing immediately once whole-track caching completes.
+    private final class InferenceWorkspace {
+        let stft: VocalSTFTProcessor
+        let inputArray: MLMultiArray
+        var outputScratch: [Float] = []
+
+        init(spec: VocalModelSpec) throws {
+            self.stft = try VocalSTFTProcessor(
+                nFFT: spec.nFFT,
+                hopLength: spec.hopLength,
+                dimF: spec.dimF,
+                dimT: spec.dimT
+            )
+            guard let array = try? MLMultiArray(
+                shape: [1, 4, NSNumber(value: spec.dimF), NSNumber(value: spec.dimT)],
+                dataType: .float32
+            ) else {
+                throw PipelineError.failedToCreateMultiArray
+            }
+            self.inputArray = array
+        }
+    }
+
     private let ringBuffer: OpaquePointer
     private var model: MLModel?
-    private let stft: VocalSTFTProcessor
+    private var inferenceWorkspace: InferenceWorkspace?
     private let stemCache: VocalStemCache?
 
-    private let inferenceQueue = DispatchQueue(
+    /// Shared serial queues reused across all tracks so CoreML/BNNS/Espresso never
+    /// duplicates per-thread workspaces across GCD worker threads on track changes,
+    /// and a dying track's inference buffers always deallocate before the next starts.
+    private static let sharedInferenceQueue = DispatchQueue(
         label: "coda.vocal.inference",
         qos: .userInitiated,
         autoreleaseFrequency: .workItem
     )
-    private let precomputeQueue = DispatchQueue(
+    private static let sharedPrecomputeQueue = DispatchQueue(
         label: "coda.vocal.precompute",
-        qos: .background,
+        qos: .utility,
         autoreleaseFrequency: .workItem
     )
 
@@ -84,6 +113,9 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
     /// Called on an arbitrary queue when the pipeline transitions into active playback or fails.
     var onStatusChange: ((Bool, String?) -> Void)?
+    /// Called on an arbitrary queue once the full-track stem cache completes and
+    /// the pipeline drops its `MLModel` reference.
+    var onModelReleased: (() -> Void)?
 
     init(
         sourceURL: URL,
@@ -128,18 +160,17 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             throw PipelineError.failedToCreateRingBuffer
         }
 
-        let createdSTFT: VocalSTFTProcessor
-        do {
-            createdSTFT = try VocalSTFTProcessor(
-                nFFT: spec.nFFT,
-                hopLength: spec.hopLength,
-                dimF: spec.dimF,
-                dimT: spec.dimT
-            )
-        } catch {
-            localCache?.close()
-            vocal_ring_buffer_destroy(rb)
-            throw error
+        let createdWorkspace: InferenceWorkspace?
+        if resolvedModel != nil {
+            do {
+                createdWorkspace = try InferenceWorkspace(spec: spec)
+            } catch {
+                localCache?.close()
+                vocal_ring_buffer_destroy(rb)
+                throw error
+            }
+        } else {
+            createdWorkspace = nil
         }
 
         vocal_ring_buffer_set_target_vocal_gain(rb, initialVocalGain)
@@ -151,7 +182,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         self.outputSampleRate = resolvedOutputRate
         self.stemCache = localCache
         self.ringBuffer = rb
-        self.stft = createdSTFT
+        self.inferenceWorkspace = createdWorkspace
     }
 
     deinit {
@@ -225,16 +256,18 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
         vocal_ring_buffer_arm(ringBuffer, (isColdStart || recalibrateDelay) ? targetStreamFrame : -1)
 
-        inferenceQueue.async { [weak self] in
+        Self.sharedInferenceQueue.async { [weak self] in
             #if DEBUG
             pthread_setname_np("coda.vocal.infer")
             defer { pthread_setname_np("") }
             #endif
-            self?.runStreamingLoop(
-                startOutputFrame: targetStreamFrame,
-                generation: generation,
-                token: token
-            )
+            autoreleasepool {
+                self?.runStreamingLoop(
+                    startOutputFrame: targetStreamFrame,
+                    generation: generation,
+                    token: token
+                )
+            }
         }
     }
 
@@ -250,6 +283,10 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         isStopped = true
         currentTaskToken &+= 1
         realtimeReachedEOF = false
+        model = nil
+        inferenceWorkspace = nil
+        onStatusChange = nil
+        onModelReleased = nil
         stateLock.broadcast()
         stateLock.unlock()
 
@@ -312,11 +349,23 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         return m
     }
 
-    /// Drops the pipeline's strong reference to `MLModel` once the full-track stem cache is complete.
+    private func currentInferenceWorkspace() -> InferenceWorkspace? {
+        stateLock.lock()
+        let ws = inferenceWorkspace
+        stateLock.unlock()
+        return ws
+    }
+
+    /// Drops the pipeline's strong references to `MLModel` and its shared
+    /// STFT/tensor workspace once the full-track stem cache is complete.
     private func releaseModelReference() {
         stateLock.lock()
+        let hadModel = model != nil
         model = nil
+        inferenceWorkspace = nil
+        let callback = hadModel ? onModelReleased : nil
         stateLock.unlock()
+        callback?()
     }
 
     /// Adaptive wait until the ring buffer has at least `minWriteFrames` of free space.
@@ -376,21 +425,66 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             return
         }
 
+        // Run real-time inference inside its own scope so MLMultiArray, outputScratch,
+        // and sliding chunk buffers are immediately freed if whole-track cache finishes mid-song.
+        if let handoff = runRealtimeInferenceLoop(
+            reader: reader,
+            startModelFrame: startModelFrame,
+            startOutputFrame: startOutputFrame,
+            generation: generation,
+            token: token
+        ) {
+            releaseModelReference()
+            streamFromCompletedCache(
+                reader: reader,
+                cache: handoff.cache,
+                startModelFrame: handoff.startModelFrame,
+                startOutputFrame: handoff.startOutputFrame,
+                generation: generation,
+                token: token,
+                existingInstResampler: handoff.instResampler,
+                existingVocalResampler: handoff.vocalResampler,
+                alreadyActive: handoff.alreadyActive
+            )
+        }
+    }
+
+    private struct CompletedCacheHandoff {
+        let cache: VocalStemCache
+        let startModelFrame: Int64
+        let startOutputFrame: Int64
+        let instResampler: StereoRateConverter?
+        let vocalResampler: StereoRateConverter?
+        let alreadyActive: Bool
+    }
+
+    private func runRealtimeInferenceLoop(
+        reader: Stereo44kFileReader,
+        startModelFrame: Int64,
+        startOutputFrame: Int64,
+        generation: UInt64,
+        token: UInt64
+    ) -> CompletedCacheHandoff? {
+        guard currentInferenceWorkspace() != nil else {
+            if let cache = stemCache, cache.isCompleted {
+                return CompletedCacheHandoff(
+                    cache: cache,
+                    startModelFrame: startModelFrame,
+                    startOutputFrame: startOutputFrame,
+                    instResampler: nil,
+                    vocalResampler: nil,
+                    alreadyActive: false
+                )
+            }
+            return nil
+        }
+
+        let rateRatio = spec.sampleRate / outputSampleRate
         // Real-time chunked CoreML ANE inference path with sequential sliding-window decoding
-        let chunkSamples = stft.chunkSampleCount
+        let chunkSamples = (spec.dimT - 1) * spec.hopLength
         let hopSamples = chunkSamples / 2
         let tailKeep = chunkSamples - hopSamples
         var overlapAdder = ChunkOverlapAdder(chunkSize: chunkSamples, trimRatio: 0.10)
-
-        guard let inputArray = try? MLMultiArray(
-            shape: [1, 4, NSNumber(value: spec.dimF), NSNumber(value: spec.dimT)],
-            dataType: .float32
-        ) else {
-            vocal_ring_buffer_set_seek_mute(ringBuffer, false)
-            onStatusChange?(false, PipelineError.failedToCreateMultiArray.localizedDescription)
-            return
-        }
-        var outputScratch = [Float](repeating: 0, count: 4 * spec.dimF * spec.dimT)
 
         let needsResample = abs(outputSampleRate - spec.sampleRate) > 1.0
         // Separate converters for Inst and Vocals so internal polyphase FIR states never cross-contaminate.
@@ -442,23 +536,18 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 minWriteFrames: UInt32(outputSampleRate * 1.5),
                 token: token,
                 generation: generation
-            ) else { return }
+            ) else { return nil }
 
             // If background precomputation finished the whole-track cache, seamlessly hand off to disk streaming.
             if let cache = stemCache, cache.isCompleted {
-                releaseModelReference()
-                streamFromCompletedCache(
-                    reader: reader,
+                return CompletedCacheHandoff(
                     cache: cache,
                     startModelFrame: originalStartFrame,
                     startOutputFrame: outputFrameCursor,
-                    generation: generation,
-                    token: token,
-                    existingInstResampler: instResampler,
-                    existingVocalResampler: vocalResampler,
+                    instResampler: instResampler,
+                    vocalResampler: vocalResampler,
                     alreadyActive: reportedActive
                 )
-                return
             }
 
             // Fast partial-cache hit: if we jumped into a region already cached on disk, stream cached blocks without ANE!
@@ -569,55 +658,43 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             let isLastChunk = (modelCursor + Int64(chunkValidCount) >= totalModelFrames) || (chunkValidCount < chunkSamples)
 
             if isTokenValid(token, generation: generation), let cache = stemCache, cache.isCompleted {
-                releaseModelReference()
-                streamFromCompletedCache(
-                    reader: reader,
+                return CompletedCacheHandoff(
                     cache: cache,
                     startModelFrame: originalStartFrame,
                     startOutputFrame: outputFrameCursor,
-                    generation: generation,
-                    token: token,
-                    existingInstResampler: instResampler,
-                    existingVocalResampler: vocalResampler,
+                    instResampler: instResampler,
+                    vocalResampler: vocalResampler,
                     alreadyActive: reportedActive
                 )
-                return
             }
 
             // CoreML inference on ANE
             guard let separatedChunk = runModelChunk(
                 left: chunkL,
                 right: chunkR,
-                inputArray: inputArray,
-                outputScratch: &outputScratch,
                 isRealtime: true,
                 shouldAbort: { [weak self] in
                     guard let self else { return true }
                     return !self.isTokenValid(token, generation: generation)
                 }
             ) else {
-                guard isTokenValid(token, generation: generation) else { return }
+                guard isTokenValid(token, generation: generation) else { return nil }
                 if let cache = stemCache, cache.isCompleted {
-                    releaseModelReference()
-                    streamFromCompletedCache(
-                        reader: reader,
+                    return CompletedCacheHandoff(
                         cache: cache,
                         startModelFrame: originalStartFrame,
                         startOutputFrame: outputFrameCursor,
-                        generation: generation,
-                        token: token,
-                        existingInstResampler: instResampler,
-                        existingVocalResampler: vocalResampler,
+                        instResampler: instResampler,
+                        vocalResampler: vocalResampler,
                         alreadyActive: reportedActive
                     )
-                    return
                 }
                 vocal_ring_buffer_set_seek_mute(ringBuffer, false)
                 onStatusChange?(false, "模型推理失败")
-                return
+                return nil
             }
 
-            guard isTokenValid(token, generation: generation) else { return }
+            guard isTokenValid(token, generation: generation) else { return nil }
 
             let combined = overlapAdder.push(
                 left: separatedChunk.left,
@@ -713,6 +790,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             modelCursor += Int64(hopSamples)
             isFirstChunk = false
         }
+        return nil
     }
 
     private func markRealtimeEOFAndSchedulePrecompute() {
@@ -809,7 +887,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         precomputeScheduled = true
         stateLock.unlock()
 
-        precomputeQueue.async { [weak self] in
+        Self.sharedPrecomputeQueue.async { [weak self] in
             #if DEBUG
             pthread_setname_np("coda.vocal.precompute")
             defer { pthread_setname_np("") }
@@ -820,198 +898,195 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 self.precomputeScheduled = false
                 self.stateLock.unlock()
             }
-            guard self.isPipelineRunning(), !cache.isCompleted else { return }
-            guard let reader = try? Stereo44kFileReader(url: self.sourceURL, targetSampleRate: self.spec.sampleRate),
-                  let preSTFT = try? VocalSTFTProcessor(
-                    nFFT: self.spec.nFFT,
-                    hopLength: self.spec.hopLength,
-                    dimF: self.spec.dimF,
-                    dimT: self.spec.dimT
-                  ),
-                  let inputArray = try? MLMultiArray(
-                    shape: [1, 4, NSNumber(value: self.spec.dimF), NSNumber(value: self.spec.dimT)],
-                    dataType: .float32
-                  ) else { return }
+            autoreleasepool {
+                self.runWholeTrackPrecompute(cache: cache)
+            }
+        }
+    }
 
-            var outputScratch = [Float](repeating: 0, count: 4 * self.spec.dimF * self.spec.dimT)
-            let chunkSamples = preSTFT.chunkSampleCount
-            let hopSamples = chunkSamples / 2
-            let tailKeep = chunkSamples - hopSamples
-            let total = reader.totalTargetFrames
-            let cushionFrames = UInt32(self.outputSampleRate * 4.5)
+    private func runWholeTrackPrecompute(cache: VocalStemCache) {
+        guard isPipelineRunning(), !cache.isCompleted else { return }
+        guard let reader = try? Stereo44kFileReader(url: sourceURL, targetSampleRate: spec.sampleRate),
+              let precomputeWorkspace = try? InferenceWorkspace(spec: spec) else {
+            return
+        }
 
-            while self.isPipelineRunning() && !cache.isCompleted {
-                guard let gap = cache.firstMissingRange(upTo: total) else {
-                    cache.markCompleted(totalWrittenFrames: total)
-                    self.releaseModelReference()
-                    break
-                }
+        let chunkSamples = (spec.dimT - 1) * spec.hopLength
+        let hopSamples = chunkSamples / 2
+        let tailKeep = chunkSamples - hopSamples
+        let total = reader.totalTargetFrames
+        let cushionFrames = UInt32(outputSampleRate * 4.5)
 
-                // Fill this contiguous missing gap `[gap.lowerBound ..< gap.upperBound)` sequentially
-                var adder = ChunkOverlapAdder(chunkSize: chunkSamples, trimRatio: 0.10)
-                var cursor = gap.lowerBound
-                var writtenCursor = gap.lowerBound
-                var isFirst = true
+        while isPipelineRunning() && !cache.isCompleted {
+            guard let gap = cache.firstMissingRange(upTo: total) else {
+                cache.markCompleted(totalWrittenFrames: total)
+                releaseModelReference()
+                break
+            }
 
-                var chunkL = [Float](repeating: 0, count: chunkSamples)
-                var chunkR = [Float](repeating: 0, count: chunkSamples)
-                var chunkValidCount = 0
-                var origWinL: [Float] = []
-                var origWinR: [Float] = []
-                var origReadIdx = 0
+            // Fill this contiguous missing gap `[gap.lowerBound ..< gap.upperBound)` sequentially
+            var adder = ChunkOverlapAdder(chunkSize: chunkSamples, trimRatio: 0.10)
+            var cursor = gap.lowerBound
+            var writtenCursor = gap.lowerBound
+            var isFirst = true
 
-                reader.seek(toModelFrame: cursor)
+            var chunkL = [Float](repeating: 0, count: chunkSamples)
+            var chunkR = [Float](repeating: 0, count: chunkSamples)
+            var chunkValidCount = 0
+            var origWinL: [Float] = []
+            var origWinR: [Float] = []
+            var origReadIdx = 0
 
-                while self.isPipelineRunning() && !cache.isCompleted && writtenCursor < gap.upperBound {
-                    // Never compete with real-time ANE inference unless ring buffer has >= 4.5s cushion or EOF
-                    while self.isPipelineRunning() &&
-                          !self.isRealtimeEOF() &&
-                          vocal_ring_buffer_available_read(self.ringBuffer) < cushionFrames {
-                        self.waitOnStateCondition(forTimeInterval: 0.15) {
-                            !self.isStopped
-                                && !self.realtimeReachedEOF
-                                && vocal_ring_buffer_available_read(self.ringBuffer) < cushionFrames
-                        }
-                    }
-                    guard self.isPipelineRunning(), !cache.isCompleted else { return }
+            reader.seek(toModelFrame: cursor)
 
-                    if isFirst {
-                        let read = reader.readSequential(count: chunkSamples)
-                        guard read.validCount > 0 else { break }
-                        chunkL = read.left
-                        chunkR = read.right
-                        chunkValidCount = read.validCount
-                        if self.spec.outputStem == .vocals {
-                            origWinL = Array(chunkL.prefix(chunkValidCount))
-                            origWinR = Array(chunkR.prefix(chunkValidCount))
-                            origReadIdx = 0
-                        }
-                    } else {
-                        let retained = max(0, min(tailKeep, chunkValidCount - hopSamples))
-                        if retained > 0 {
-                            chunkL.withUnsafeMutableBufferPointer { buf in
-                                let base = buf.baseAddress!
-                                memmove(base, base.advanced(by: hopSamples), retained * MemoryLayout<Float>.size)
-                            }
-                            chunkR.withUnsafeMutableBufferPointer { buf in
-                                let base = buf.baseAddress!
-                                memmove(base, base.advanced(by: hopSamples), retained * MemoryLayout<Float>.size)
-                            }
-                        }
-                        let nextHop = reader.readSequential(count: hopSamples)
-                        let newValid = retained + nextHop.validCount
-                        guard newValid > 0 else { break }
-                        if nextHop.validCount > 0 {
-                            chunkL.withUnsafeMutableBufferPointer { dst in
-                                nextHop.left.withUnsafeBufferPointer { src in
-                                    dst.baseAddress!.advanced(by: retained).update(from: src.baseAddress!, count: nextHop.validCount)
-                                }
-                            }
-                            chunkR.withUnsafeMutableBufferPointer { dst in
-                                nextHop.right.withUnsafeBufferPointer { src in
-                                    dst.baseAddress!.advanced(by: retained).update(from: src.baseAddress!, count: nextHop.validCount)
-                                }
-                            }
-                            if self.spec.outputStem == .vocals {
-                                origWinL.append(contentsOf: nextHop.left.prefix(nextHop.validCount))
-                                origWinR.append(contentsOf: nextHop.right.prefix(nextHop.validCount))
-                            }
-                        }
-                        if newValid < chunkSamples {
-                            let zeroCount = vDSP_Length(chunkSamples - newValid)
-                            chunkL.withUnsafeMutableBufferPointer { vDSP_vclr($0.baseAddress!.advanced(by: newValid), 1, zeroCount) }
-                            chunkR.withUnsafeMutableBufferPointer { vDSP_vclr($0.baseAddress!.advanced(by: newValid), 1, zeroCount) }
-                        }
-                        chunkValidCount = newValid
-                    }
-
-                    let reachesGapEnd = cursor + Int64(chunkValidCount) >= gap.upperBound
-                    let isLast = reachesGapEnd || (cursor + Int64(chunkValidCount) >= total) || (chunkValidCount < chunkSamples)
-
-                    guard let separated = self.runModelChunk(
-                        left: chunkL,
-                        right: chunkR,
-                        inputArray: inputArray,
-                        outputScratch: &outputScratch,
-                        processor: preSTFT,
-                        isRealtime: false,
-                        shouldAbort: { [weak self] in
-                            guard let self else { return true }
-                            return !self.isPipelineRunning() || cache.isCompleted
-                        }
-                    ) else { return }
-
-                    let validForPush = isLast
-                        ? min(chunkValidCount, Int(max(0, min(gap.upperBound, total) - cursor)))
-                        : chunkValidCount
-                    let combined = adder.push(
-                        left: separated.left,
-                        right: separated.right,
-                        isFirstChunk: isFirst,
-                        isLastChunk: isLast,
-                        validInputSamples: validForPush
-                    )
-
-                    if !combined.left.isEmpty {
-                        let count = Int(min(Int64(combined.left.count), max(0, gap.upperBound - writtenCursor)))
-                        if count > 0 {
-                            if self.spec.outputStem == .instrumental {
-                                let outL = count == combined.left.count ? combined.left : Array(combined.left.prefix(count))
-                                let outR = count == combined.right.count ? combined.right : Array(combined.right.prefix(count))
-                                cache.write(left: outL, right: outR, atFrame: writtenCursor)
-                                writtenCursor += Int64(count)
-                            } else {
-                                let availOrig = origWinL.count - origReadIdx
-                                let n = min(count, availOrig)
-                                if n > 0 {
-                                    var instL = [Float](repeating: 0, count: n)
-                                    var instR = [Float](repeating: 0, count: n)
-                                    origWinL.withUnsafeBufferPointer { oLBuf in
-                                        origWinR.withUnsafeBufferPointer { oRBuf in
-                                            vDSP_vsub(combined.left, 1, oLBuf.baseAddress!.advanced(by: origReadIdx), 1, &instL, 1, vDSP_Length(n))
-                                            vDSP_vsub(combined.right, 1, oRBuf.baseAddress!.advanced(by: origReadIdx), 1, &instR, 1, vDSP_Length(n))
-                                        }
-                                    }
-                                    cache.write(left: instL, right: instR, atFrame: writtenCursor)
-                                    origReadIdx += n
-                                    if origReadIdx >= chunkSamples {
-                                        origWinL.removeFirst(origReadIdx)
-                                        origWinR.removeFirst(origReadIdx)
-                                        origReadIdx = 0
-                                    }
-                                    writtenCursor += Int64(n)
-                                }
-                            }
-                        }
-                    }
-
-                    if isLast { break }
-                    cursor += Int64(hopSamples)
-                    isFirst = false
-                    // Cooperative yield so background precomputation never competes with 120 fps CoreAnimation
-                    self.waitOnStateCondition(forTimeInterval: 0.05) {
+            while isPipelineRunning() && !cache.isCompleted && writtenCursor < gap.upperBound {
+                // Never compete with real-time ANE inference unless ring buffer has >= 4.5s cushion or EOF
+                while isPipelineRunning() &&
+                      !isRealtimeEOF() &&
+                      vocal_ring_buffer_available_read(ringBuffer) < cushionFrames {
+                    waitOnStateCondition(forTimeInterval: 0.15) {
                         !self.isStopped
+                            && !self.realtimeReachedEOF
+                            && vocal_ring_buffer_available_read(self.ringBuffer) < cushionFrames
                     }
                 }
+                guard isPipelineRunning(), !cache.isCompleted else { return }
+
+                if isFirst {
+                    let read = reader.readSequential(count: chunkSamples)
+                    guard read.validCount > 0 else { break }
+                    chunkL = read.left
+                    chunkR = read.right
+                    chunkValidCount = read.validCount
+                    if spec.outputStem == .vocals {
+                        origWinL = Array(chunkL.prefix(chunkValidCount))
+                        origWinR = Array(chunkR.prefix(chunkValidCount))
+                        origReadIdx = 0
+                    }
+                } else {
+                    let retained = max(0, min(tailKeep, chunkValidCount - hopSamples))
+                    if retained > 0 {
+                        chunkL.withUnsafeMutableBufferPointer { buf in
+                            let base = buf.baseAddress!
+                            memmove(base, base.advanced(by: hopSamples), retained * MemoryLayout<Float>.size)
+                        }
+                        chunkR.withUnsafeMutableBufferPointer { buf in
+                            let base = buf.baseAddress!
+                            memmove(base, base.advanced(by: hopSamples), retained * MemoryLayout<Float>.size)
+                        }
+                    }
+                    let nextHop = reader.readSequential(count: hopSamples)
+                    let newValid = retained + nextHop.validCount
+                    guard newValid > 0 else { break }
+                    if nextHop.validCount > 0 {
+                        chunkL.withUnsafeMutableBufferPointer { dst in
+                            nextHop.left.withUnsafeBufferPointer { src in
+                                dst.baseAddress!.advanced(by: retained).update(from: src.baseAddress!, count: nextHop.validCount)
+                            }
+                        }
+                        chunkR.withUnsafeMutableBufferPointer { dst in
+                            nextHop.right.withUnsafeBufferPointer { src in
+                                dst.baseAddress!.advanced(by: retained).update(from: src.baseAddress!, count: nextHop.validCount)
+                            }
+                        }
+                        if spec.outputStem == .vocals {
+                            origWinL.append(contentsOf: nextHop.left.prefix(nextHop.validCount))
+                            origWinR.append(contentsOf: nextHop.right.prefix(nextHop.validCount))
+                        }
+                    }
+                    if newValid < chunkSamples {
+                        let zeroCount = vDSP_Length(chunkSamples - newValid)
+                        chunkL.withUnsafeMutableBufferPointer { vDSP_vclr($0.baseAddress!.advanced(by: newValid), 1, zeroCount) }
+                        chunkR.withUnsafeMutableBufferPointer { vDSP_vclr($0.baseAddress!.advanced(by: newValid), 1, zeroCount) }
+                    }
+                    chunkValidCount = newValid
+                }
+
+                let reachesGapEnd = cursor + Int64(chunkValidCount) >= gap.upperBound
+                let isLast = reachesGapEnd || (cursor + Int64(chunkValidCount) >= total) || (chunkValidCount < chunkSamples)
+
+                guard let separated = runModelChunk(
+                    left: chunkL,
+                    right: chunkR,
+                    workspaceOverride: precomputeWorkspace,
+                    isRealtime: false,
+                    shouldAbort: { [weak self] in
+                        guard let self else { return true }
+                        return !self.isPipelineRunning() || cache.isCompleted
+                    }
+                ) else { return }
+
+                let validForPush = isLast
+                    ? min(chunkValidCount, Int(max(0, min(gap.upperBound, total) - cursor)))
+                    : chunkValidCount
+                let combined = adder.push(
+                    left: separated.left,
+                    right: separated.right,
+                    isFirstChunk: isFirst,
+                    isLastChunk: isLast,
+                    validInputSamples: validForPush
+                )
+
+                if !combined.left.isEmpty {
+                    let count = Int(min(Int64(combined.left.count), max(0, gap.upperBound - writtenCursor)))
+                    if count > 0 {
+                        if spec.outputStem == .instrumental {
+                            let outL = count == combined.left.count ? combined.left : Array(combined.left.prefix(count))
+                            let outR = count == combined.right.count ? combined.right : Array(combined.right.prefix(count))
+                            cache.write(left: outL, right: outR, atFrame: writtenCursor)
+                            writtenCursor += Int64(count)
+                        } else {
+                            let availOrig = origWinL.count - origReadIdx
+                            let n = min(count, availOrig)
+                            if n > 0 {
+                                var instL = [Float](repeating: 0, count: n)
+                                var instR = [Float](repeating: 0, count: n)
+                                origWinL.withUnsafeBufferPointer { oLBuf in
+                                    origWinR.withUnsafeBufferPointer { oRBuf in
+                                        vDSP_vsub(combined.left, 1, oLBuf.baseAddress!.advanced(by: origReadIdx), 1, &instL, 1, vDSP_Length(n))
+                                        vDSP_vsub(combined.right, 1, oRBuf.baseAddress!.advanced(by: origReadIdx), 1, &instR, 1, vDSP_Length(n))
+                                    }
+                                }
+                                cache.write(left: instL, right: instR, atFrame: writtenCursor)
+                                origReadIdx += n
+                                if origReadIdx >= chunkSamples {
+                                    origWinL.removeFirst(origReadIdx)
+                                    origWinR.removeFirst(origReadIdx)
+                                    origReadIdx = 0
+                                }
+                                writtenCursor += Int64(n)
+                            }
+                        }
+                    }
+                }
+
+                if isLast { break }
+                cursor += Int64(hopSamples)
+                isFirst = false
+                // Cooperative yield so background precomputation never competes with 120 fps CoreAnimation
+                waitOnStateCondition(forTimeInterval: 0.05) {
+                    !self.isStopped
+                }
             }
-            if cache.isCompleted {
-                self.releaseModelReference()
-            }
+        }
+        if cache.isCompleted {
+            releaseModelReference()
         }
     }
 
     private func runModelChunk(
         left: [Float],
         right: [Float],
-        inputArray: MLMultiArray,
-        outputScratch: inout [Float],
-        processor: VocalSTFTProcessor? = nil,
+        workspaceOverride: InferenceWorkspace? = nil,
         isRealtime: Bool = true,
         shouldAbort: (() -> Bool)? = nil
     ) -> (left: [Float], right: [Float])? {
         if shouldAbort?() == true { return nil }
-        guard let activeModel = currentModel() else { return nil }
-        let proc = processor ?? stft
+        guard let activeModel = currentModel(),
+              let workspace = workspaceOverride ?? currentInferenceWorkspace() else { return nil }
+
+        let proc = workspace.stft
+        let inputArray = workspace.inputArray
         let ptr = inputArray.dataPointer.assumingMemoryBound(to: Float.self)
         var nyq: (left: [Float], right: [Float])? = nil
 
@@ -1029,6 +1104,8 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             }
             if shouldAbort?() == true { return nil }
 
+            // Serialize only the CoreML prediction itself so STFT/iSTFT never
+            // stall real-time streaming behind background precomputation.
             Self.predictionCondition.lock()
             if isRealtime {
                 Self.waitingRealtimePredictions += 1
@@ -1085,11 +1162,11 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 let outPtr = outArray.dataPointer.assumingMemoryBound(to: Float.self)
                 return proc.istftStereo(from: outPtr, nyquist: nil, compensate: spec.compensate)
             case .float16:
-                if outputScratch.count != expectedCount {
-                    outputScratch = [Float](repeating: 0, count: expectedCount)
+                if workspace.outputScratch.count != expectedCount {
+                    workspace.outputScratch = [Float](repeating: 0, count: expectedCount)
                 }
                 // Hardware-accelerated SIMD Float16 -> Float32 conversion via Accelerate vImage
-                outputScratch.withUnsafeMutableBufferPointer { dstBuf in
+                workspace.outputScratch.withUnsafeMutableBufferPointer { dstBuf in
                     var srcBuf = vImage_Buffer(
                         data: outArray.dataPointer,
                         height: 1,
@@ -1104,15 +1181,15 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     )
                     vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstVImg, 0)
                 }
-                return proc.istftStereo(from: outputScratch, compensate: spec.compensate)
+                return proc.istftStereo(from: workspace.outputScratch, compensate: spec.compensate)
             default:
-                if outputScratch.count != expectedCount {
-                    outputScratch = [Float](repeating: 0, count: expectedCount)
+                if workspace.outputScratch.count != expectedCount {
+                    workspace.outputScratch = [Float](repeating: 0, count: expectedCount)
                 }
                 for i in 0..<expectedCount {
-                    outputScratch[i] = outArray[i].floatValue
+                    workspace.outputScratch[i] = outArray[i].floatValue
                 }
-                return proc.istftStereo(from: outputScratch, compensate: spec.compensate)
+                return proc.istftStereo(from: workspace.outputScratch, compensate: spec.compensate)
             }
         }
     }

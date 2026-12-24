@@ -15,6 +15,7 @@ struct NowPlayingPortraitArtwork: View {
     @State private var bounceScale: CGFloat = 1
 
     var body: some View {
+        let cornerRadius: CGFloat = isArtworkPage ? 12 : 5
         // The rectangle sets the (square) bounds; the cover fills it from an
         // overlay so non-square artwork is center-cropped instead of growing
         // the view past the frame the parent assigned.
@@ -31,10 +32,16 @@ struct NowPlayingPortraitArtwork: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: isArtworkPage ? 12 : 5, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .background {
+                // Cast shadow from a solid vector shape instead of the clipped
+                // 1536px image so CoreAnimation skips per-frame offscreen alpha shadow passes.
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(.black.opacity(image != nil && shadowOpacity > 0 ? 1 : 0))
+                    .padding(0.5)
+                    .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
+            }
         .scaleEffect(bounceScale)
-        .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
         .task(id: shouldBounce) { await animateBounce() }
         .onChange(of: reduceMotion) { reduced in

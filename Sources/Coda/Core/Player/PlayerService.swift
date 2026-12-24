@@ -83,6 +83,20 @@ final class PlaybackClock: ObservableObject {
     @Published var progress: TimeInterval = 0
 }
 
+/// Isolated volume level so dragging or trackpad-scrolling volume only
+/// invalidates the volume slider leaf instead of every `PlayerService` observer.
+@MainActor
+final class PlayerVolumeState: ObservableObject {
+    @Published var level: Float = 1
+}
+
+/// Isolated streaming cache download progress (0...1) so chunk updates only
+/// invalidate the scrubber rail instead of the entire player tree.
+@MainActor
+final class StreamingCacheProgressState: ObservableObject {
+    @Published var progress: Double?
+}
+
 /// A running AutoMix hand-over, for the quality badge (MeloX's 混音中 pill).
 /// Isolated like `PlaybackClock`: the engine reports progress about every
 /// 80 ms, and only whole-percent changes are published, so the transition
@@ -190,7 +204,15 @@ final class PlayerService: ObservableObject {
     /// Non-nil when the active track is playing from a local download or audio cache file.
     @Published private(set) var localAudioPlaybackKind: LocalAudioPlaybackKind?
     /// Live streaming cache progress (0...1) for the current track while downloading to cache.
-    @Published private(set) var currentTrackCacheProgress: Double?
+    /// Stored on `cacheProgress` so chunk updates do not invalidate `PlayerService` observers.
+    var currentTrackCacheProgress: Double? {
+        get { cacheProgress.progress }
+        set {
+            if cacheProgress.progress != newValue {
+                cacheProgress.progress = newValue
+            }
+        }
+    }
     @Published private(set) var servedQuality: String? {
         didSet {
             // A third-party stream keeps its "external source" badge; the
@@ -218,6 +240,8 @@ final class PlayerService: ObservableObject {
     }
     @Published private(set) var isTrial = false
     let clock = PlaybackClock()
+    let volumeState = PlayerVolumeState()
+    let cacheProgress = StreamingCacheProgressState()
     let lyricsCursor = LyricsCursor()
     let sleepTimer = SleepTimer()
     /// Passthrough to the clock so existing `progress` reads/writes keep working.
@@ -241,11 +265,47 @@ final class PlayerService: ObservableObject {
         guard (order == .shuffled) != shuffleEnabled else { return }
         toggleShuffle()
     }
-    @Published var volume: Float = 1 {
-        didSet {
-            engine.volume = volume
-            UserDefaults.standard.set(volume, forKey: "player.volume")
+    private var volumePersistTask: Task<Void, Never>?
+    private var hasPendingVolumePersist = false
+
+    var volume: Float {
+        get { volumeState.level }
+        set { setVolume(newValue, persist: true) }
+    }
+
+    /// Updates output volume immediately without firing `PlayerService.objectWillChange`.
+    /// Pass `persist: false` during high-frequency drags/trackpad scrolls to avoid
+    /// hammering `UserDefaults` on the main thread; persistence is debounced automatically.
+    func setVolume(_ value: Float, persist: Bool = true) {
+        let clamped = value.isFinite ? min(1, max(0, value)) : volumeState.level
+        let changed = abs(clamped - volumeState.level) > 0.0001
+            || (clamped == 0 && volumeState.level != 0)
+            || (clamped == 1 && volumeState.level != 1)
+        if changed {
+            volumeState.level = clamped
+            engine.volume = clamped
         }
+        if persist {
+            volumePersistTask?.cancel()
+            volumePersistTask = nil
+            hasPendingVolumePersist = false
+            UserDefaults.standard.set(clamped, forKey: "player.volume")
+        } else if changed {
+            hasPendingVolumePersist = true
+            volumePersistTask?.cancel()
+            volumePersistTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                self?.flushPendingVolumePersistence()
+            }
+        }
+    }
+
+    func flushPendingVolumePersistence() {
+        volumePersistTask?.cancel()
+        volumePersistTask = nil
+        guard hasPendingVolumePersist else { return }
+        hasPendingVolumePersist = false
+        UserDefaults.standard.set(volumeState.level, forKey: "player.volume")
     }
 
     @Published private(set) var isFMMode = false
@@ -448,12 +508,14 @@ final class PlayerService: ObservableObject {
         // The iPad uses the system volume control; avoid a second persisted
         // gain underneath it. Other layouts retain their in-app volume control.
         #if os(iOS)
-        volume = UIDevice.current.userInterfaceIdiom == .pad
+        let initialVolume: Float = UIDevice.current.userInterfaceIdiom == .pad
             ? 1 : (UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8)
         #else
-        volume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
+        let initialVolume: Float = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
         #endif
-        engine.volume = volume
+        let clampedInitialVolume = initialVolume.isFinite ? min(1, max(0, initialVolume)) : 0.8
+        volumeState.level = clampedInitialVolume
+        engine.volume = clampedInitialVolume
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
 
@@ -1418,6 +1480,7 @@ final class PlayerService: ObservableObject {
         engine.onStateChanged = nil
         engine.onSeekCompleted = nil
         engine.onEnded = nil
+        engine.onBufferingFinished = nil
         engine.onFailure = nil
         pendingSeek = nil
         let completion = seekCompletion
@@ -1470,7 +1533,10 @@ final class PlayerService: ObservableObject {
         }
         let showsLyrics = showNowPlaying || activePanel == .lyrics
         #else
-        let showsLyrics = showNowPlaying || activePanel == .lyrics || SettingsManager.shared.showDesktopLyrics
+        let showsLyrics = showNowPlaying
+            || DesktopFullScreenPlayerWindowController.shared.isOpen
+            || activePanel == .lyrics
+            || SettingsManager.shared.showDesktopLyrics
         if !MainWindowVisibility.shared.isVisible && !SettingsManager.shared.showDesktopLyrics {
             return .milliseconds(500)
         }
@@ -1487,7 +1553,7 @@ final class PlayerService: ObservableObject {
         if AudioSpectrum.isSamplingEnabled != visible {
             AudioSpectrum.isSamplingEnabled = visible
         }
-        engine.setSpectrumTapEnabled(visible)
+        engine.setSpectrumTapEnabled(visible && AudioSpectrum.hasActiveConsumers)
     }
 
     private func superviseSoundGap() {
@@ -1743,7 +1809,7 @@ final class PlayerService: ObservableObject {
 
     private func advanceToNext(userInitiated: Bool) {
         if pendingQishuiScene != nil { cancelQishuiFeedLoad() }
-        if userInitiated, isPlaying, SettingsManager.shared.gaplessPlaybackEnabled,
+        if userInitiated, isPlaying, !SettingsManager.shared.automixEnabled,
            let target = autoMixTarget() {
             isManualGaplessPromote = true
             let promoted = autoMix.promotePreparedIfReady(for: target.id, wantsPlayback: true)
@@ -1981,12 +2047,10 @@ final class PlayerService: ObservableObject {
         // for the goal; one found after a source failed may not be.
         streamOrigin = AudioCacheOrigin(bestFor: attempts.excluded.isEmpty ? goal : nil)
 
-        #if os(iOS)
         if let localURL = LocalImportedMusic.shared.fileURL(for: track.id) {
             await playLocalImportedFile(localURL, for: track, generation: generation, resumeAt: resumeAt)
             return
         }
-        #endif
 
         // A downloaded copy beats the network, and is all there is without one.
         if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease, goal: goal) {
@@ -2355,6 +2419,11 @@ final class PlayerService: ObservableObject {
                     if let localURL = self.currentCompleteLocalAudioURL {
                         SingModeController.shared.handleLocalCacheCompleted(fileURL: localURL)
                     }
+                },
+                onFailed: { [weak self] in
+                    guard let self, self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
                 })
             guard generation == resolveGeneration, installationID == engineInstallationID else {
                 writer?.cancel()
@@ -2427,6 +2496,10 @@ final class PlayerService: ObservableObject {
             guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
             self.progress = self.engine.currentPlaybackTime ?? self.duration
             self.handleItemEnded()
+        }
+        engine.onBufferingFinished = { [weak self] in
+            guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
+            self.streamCache?.fillMissingRangesIfNeeded()
         }
         engine.onFailure = { [weak self] error in
             guard let self else { return }
@@ -2637,7 +2710,6 @@ final class PlayerService: ObservableObject {
         let offline = usesOfflineQueue
         let activeProviders = LyricsSource.activeProviders
         var showedStored = false
-        #if os(iOS)
         if !userInitiated, let localLRC = await LocalImportedMusic.shared.localLyrics(for: track.id) {
             guard !Task.isCancelled, isCurrent() else { return }
             let response = LyricResponse(
@@ -2651,7 +2723,6 @@ final class PlayerService: ObservableObject {
             updateLyricsCursor(at: livePlaybackTime)
             return
         }
-        #endif
         if offline || !userInitiated, let stored = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
            offline || stored.requested == source.rawValue {
             guard !Task.isCancelled, isCurrent() else { return }
@@ -2775,17 +2846,13 @@ final class PlayerService: ObservableObject {
             self.autoMixStatus.end()
             self.releaseOutgoingResources()
         }
-        autoMixSettingObservation = Publishers.CombineLatest(
-            SettingsManager.shared.$automixEnabled.removeDuplicates(),
-            SettingsManager.shared.$gaplessPlaybackEnabled.removeDuplicates()
-        )
-        .dropFirst()
-        .sink { [weak self] automixOn, gaplessOn in
-            self?.cancelAutoMixPreparation()
-            if automixOn || gaplessOn {
+        autoMixSettingObservation = SettingsManager.shared.$automixEnabled
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.cancelAutoMixPreparation()
                 self?.prepareAutoMixIfNeeded()
             }
-        }
     }
 
     /// The song the player would move to on its own, when a hand-over into it
@@ -2804,12 +2871,16 @@ final class PlayerService: ObservableObject {
     private func prepareAutoMixIfNeeded() {
         guard let track = currentTrack, let url = currentAudioURL else { return }
         guard !SingModeController.shared.isSingModeEnabled else {
-            cancelAutoMixPreparation()
+            if autoMixStatus.isActive {
+                cancelAutoMix()
+            } else {
+                cancelAutoMixPreparation()
+            }
             return
         }
         let automixOn = SettingsManager.shared.automixEnabled
-        let gaplessOn = !automixOn && SettingsManager.shared.gaplessPlaybackEnabled
-        let enabled = (automixOn || gaplessOn) && !isSwitchingAudioQuality && pendingSeek == nil
+        let gaplessOn = !automixOn
+        let enabled = !isSwitchingAudioQuality && pendingSeek == nil
         let target = enabled ? autoMixTarget() : nil
         guard let target else {
             cancelAutoMixPreparation()
@@ -2930,6 +3001,11 @@ final class PlayerService: ObservableObject {
                     if let localURL = self.currentCompleteLocalAudioURL {
                         SingModeController.shared.handleLocalCacheCompleted(fileURL: localURL)
                     }
+                },
+                onFailed: { [weak self] in
+                    guard let self, self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
                 })
         }
         return incoming
@@ -3173,8 +3249,7 @@ final class PlayerService: ObservableObject {
         return lease
     }
 
-    #if os(iOS)
-    /// Plays an audio file imported directly into the iOS Files `Coda` folder.
+    /// Plays an audio file imported directly into the local music folder.
     private func playLocalImportedFile(_ url: URL, for track: Track, generation: Int, resumeAt: TimeInterval) async {
         guard FileManager.default.fileExists(atPath: url.path) else {
             handleUnplayable(track)
@@ -3255,7 +3330,6 @@ final class PlayerService: ObservableObject {
             currentTrack = fresh
         }
     }
-    #endif
 
     private func playOfflineFile(_ lease: OfflinePlaybackLease, for track: Track, generation: Int,
                                  resumeAt: TimeInterval = 0) async {
@@ -3541,7 +3615,7 @@ final class PlayerService: ObservableObject {
         for reporter in platformReporters { reporter.skipCurrent() }
     }
 
-    func checkpointPlayback() { samplePlaybackReporting(); localHistory.checkpoint(); persistState() }
+    func checkpointPlayback() { flushPendingVolumePersistence(); samplePlaybackReporting(); localHistory.checkpoint(); persistState() }
 
     func finishPlaybackReporting() async {
         pause()
@@ -3606,9 +3680,7 @@ final class PlayerService: ObservableObject {
             do {
                 try session.validate()
                 applyPlaybackSession(session)
-                #if os(iOS)
                 rehydrateRestoredLocalImportedTracks()
-                #endif
                 audioQualityBadgeState = state.audioQualityBadge
                 NowPlayingManager.shared.updateMetadata(for: currentTrack ?? session.currentTrack, duration: duration)
                 let savedQueue = session.queue

@@ -47,6 +47,7 @@ struct CoverCard: View {
                             .font(Theme.Typography.secondary)
                             .lineLimit(1)
                             .foregroundStyle(.secondary)
+                            .detailVibrantSecondary()
                     }
                 }
             }

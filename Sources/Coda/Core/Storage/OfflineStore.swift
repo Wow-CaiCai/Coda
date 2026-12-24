@@ -12,7 +12,18 @@ actor OfflineStore {
     nonisolated let directory: URL
     /// Verified songs go here under readable names when set; the index,
     /// staging files and everything else stay in `directory`.
-    nonisolated let publicDirectory: URL?
+    private let publicDirectoryLock = NSLock()
+    nonisolated(unsafe) private var _publicDirectory: URL?
+    nonisolated var publicDirectory: URL? {
+        publicDirectoryLock.lock()
+        defer { publicDirectoryLock.unlock() }
+        return _publicDirectory
+    }
+    private func setPublicDirectoryValue(_ url: URL?) {
+        publicDirectoryLock.lock()
+        _publicDirectory = url
+        publicDirectoryLock.unlock()
+    }
     private let minimumFreeBytes: Int64
     private var database: OfflineAudioDatabase?
     /// Assets whose file is being moved into place, so two transfers of the
@@ -34,7 +45,7 @@ actor OfflineStore {
              return free.int64Value
          }) {
         self.directory = directory
-        self.publicDirectory = publicDirectory
+        self._publicDirectory = publicDirectory
         self.validateAudio = validateAudio
         self.freeSpace = freeSpace
         #if os(macOS)
@@ -160,7 +171,7 @@ actor OfflineStore {
             if let name {
                 record.fileName = try availableFileName(name, format: record.descriptor.identity.format, for: record.id, database: db)
             } else {
-                try makeDirectory(publicDirectory)
+                try makeDirectory(publicDirectory, isPublic: true)
                 record.fileName = uniquePublicFileName(
                     preferredBaseName: nil,
                     descriptor: descriptor,
@@ -171,7 +182,8 @@ actor OfflineStore {
             }
         }
         try makeDirectory(stagingURL(record).deletingLastPathComponent())
-        try makeDirectory(audioURL(record).deletingLastPathComponent())
+        let destinationFolder = audioURL(record).deletingLastPathComponent()
+        try makeDirectory(destinationFolder, isPublic: isInsidePublicDirectory(destinationFolder))
         guard try url.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) == descriptor.byteCount else {
             throw OfflineAudioError.incomplete
         }
@@ -212,10 +224,17 @@ actor OfflineStore {
                 record.storedByteCount = taggedByteCount
                 record.isTagged = true
             }
-            try FileManager.default.moveItem(at: staging, to: audioURL(record))
-            try protect(audioURL(record))
+            let finalURL = audioURL(record)
+            try moveAudioFile(from: staging, to: finalURL)
+            if isInsidePublicDirectory(finalURL) {
+                #if os(iOS)
+                try protect(finalURL)
+                #endif
+            } else {
+                try protect(finalURL)
+            }
             record.state = .complete
-            record.verifiedModificationDate = try audioURL(record).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            record.verifiedModificationDate = try finalURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
             try db.save(record)
         } catch {
             try removeFiles(record)
@@ -457,13 +476,15 @@ actor OfflineStore {
         guard FileManager.default.fileExists(atPath: source.path) else { return }
         record.fileName = try availableFileName(name, format: record.descriptor.identity.format, for: id, database: db)
         let destination = audioURL(record)
-        try makeDirectory(destination.deletingLastPathComponent())
-        try FileManager.default.moveItem(at: source, to: destination)
+        try makeDirectory(destination.deletingLastPathComponent(), isPublic: isInsidePublicDirectory(destination))
+        try moveAudioFile(from: source, to: destination)
         do {
+            #if os(iOS)
             try protect(destination)
+            #endif
             try db.save(record)
         } catch {
-            try? FileManager.default.moveItem(at: destination, to: source)
+            try? moveAudioFile(from: destination, to: source)
             throw error
         }
     }
@@ -510,17 +531,19 @@ actor OfflineStore {
         if let database { return database }
         try makeDirectory(directory)
         if let publicDirectory {
-            try? makeDirectory(publicDirectory)
+            try? makeDirectory(publicDirectory, isPublic: true)
         }
         let db = try OfflineAudioDatabase(url: directory.appendingPathComponent("index.sqlite"))
         // Recover interrupted verifications, discard deletion tombstones, and
         // on iOS clear legacy private-directory downloads so Files app storage starts fresh.
         for var record in try db.allRecords() {
+            #if os(iOS)
             if publicDirectory != nil, record.fileName == nil {
                 try removeFiles(record)
                 try db.remove(id: record.id)
                 continue
             }
+            #endif
             switch record.state {
             case .deleting:
                 try removeFiles(record)
@@ -578,9 +601,97 @@ actor OfflineStore {
     }
 
     private func audioURL(_ record: OfflineAudioRecord) -> URL {
-        if let fileName = record.fileName, let publicDirectory { return publicDirectory.appendingPathComponent(fileName) }
+        if let fileName = record.fileName {
+            if fileName.hasPrefix("/") { return URL(fileURLWithPath: fileName) }
+            if let publicDirectory { return publicDirectory.appendingPathComponent(fileName) }
+        }
         return privateAudioURL(record)
     }
+
+    #if os(macOS)
+    /// Updates the download folder at runtime.
+    /// - When `migrateExisting` is `false`, existing downloaded files remain at their
+    ///   previous location and stay playable (their record paths are pinned as absolute paths).
+    /// - When `migrateExisting` is `true`, existing ready files are moved into the new folder
+    ///   (or back into the private store when `newDirectory` is `nil`).
+    @discardableResult
+    func updatePublicDirectory(
+        _ newDirectory: URL?,
+        migrateExisting: Bool,
+        preferredNames: [Int: String] = [:]
+    ) throws -> Int {
+        let oldDirectory = publicDirectory
+        let standardizedOld = oldDirectory?.standardizedFileURL
+        let standardizedNew = newDirectory?.standardizedFileURL
+        guard standardizedOld != standardizedNew else { return 0 }
+
+        let db = try preparedDatabase()
+        if let standardizedNew {
+            try makeDirectory(standardizedNew, isPublic: true)
+        }
+        let fm = FileManager.default
+        var moved = 0
+
+        for var record in try db.allRecords() where record.state == .complete {
+            let currentURL = audioURL(record)
+            guard fm.fileExists(atPath: currentURL.path) else { continue }
+
+            if migrateExisting {
+                let targetURL: URL
+                let newFileName: String?
+                if let standardizedNew {
+                    let existingBase = record.fileName.map {
+                        URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
+                    }
+                    let usableExisting = existingBase.flatMap { name in
+                        name.isEmpty || name == record.id ? nil : name
+                    }
+                    let baseName = usableExisting ?? preferredNames[record.descriptor.identity.trackID]
+                    let candidate = uniquePublicFileName(
+                        preferredBaseName: baseName,
+                        descriptor: record.descriptor,
+                        excludingID: record.id,
+                        database: db,
+                        in: standardizedNew
+                    )
+                    targetURL = standardizedNew.appendingPathComponent(candidate)
+                    newFileName = candidate
+                } else {
+                    targetURL = privateAudioURL(record)
+                    try makeDirectory(targetURL.deletingLastPathComponent())
+                    newFileName = nil
+                }
+                if currentURL.standardizedFileURL != targetURL.standardizedFileURL {
+                    if fm.fileExists(atPath: targetURL.path) {
+                        try fm.removeItem(at: targetURL)
+                    }
+                    try moveAudioFile(from: currentURL, to: targetURL)
+                    if standardizedNew == nil {
+                        try? protect(targetURL)
+                    }
+                    record.fileName = newFileName
+                    try db.save(record)
+                    moved += 1
+                }
+            } else {
+                // Pin existing files to their current absolute paths so they stay playable
+                // and are not silently moved into the new folder on subsequent launches.
+                if let fileName = record.fileName {
+                    if !fileName.hasPrefix("/"), let oldDirectory {
+                        record.fileName = oldDirectory.appendingPathComponent(fileName).path
+                        try db.save(record)
+                    }
+                } else {
+                    record.fileName = privateAudioURL(record).path
+                    try db.save(record)
+                }
+            }
+        }
+
+        setPublicDirectoryValue(standardizedNew)
+        return moved
+    }
+    #endif
 
     private func privateAudioURL(_ record: OfflineAudioRecord) -> URL {
         directory.appendingPathComponent(record.descriptor.identity.scopeDirectory)
@@ -643,9 +754,35 @@ actor OfflineStore {
         }
     }
 
-    private func makeDirectory(_ url: URL) throws {
+    private func makeDirectory(_ url: URL, isPublic: Bool = false) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        #if os(macOS)
+        if !isPublic {
+            try protect(url)
+        }
+        #else
         try protect(url)
+        #endif
+    }
+
+    private func isInsidePublicDirectory(_ url: URL) -> Bool {
+        guard let publicDir = publicDirectory?.standardizedFileURL.path else { return false }
+        let path = url.standardizedFileURL.path
+        return path == publicDir || path.hasPrefix(publicDir + "/")
+    }
+
+    private func moveAudioFile(from source: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        do {
+            try fm.moveItem(at: source, to: destination)
+        } catch {
+            // Cross-volume fallback (e.g. moving from boot disk to external drive on macOS).
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.copyItem(at: source, to: destination)
+            try? fm.removeItem(at: source)
+        }
     }
 
     private func protect(_ url: URL) throws {

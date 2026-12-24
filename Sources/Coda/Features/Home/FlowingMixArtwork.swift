@@ -8,9 +8,48 @@ import SwiftUI
 @MainActor
 final class TabVisibility {
     let isVisible = CurrentValueSubject<Bool, Never>(true)
+    #if os(macOS)
+    static let neverPublisher: AnyPublisher<Void, Never> = Empty<Void, Never>().eraseToAnyPublisher()
+    private let purgeIdleSubject = PassthroughSubject<Void, Never>()
+    private let restoreSubject = PassthroughSubject<Void, Never>()
+    /// Emitted once after a tab has remained hidden continuously for the idle window,
+    /// allowing heavy child views (like `CachedAsyncImage`) to drop strong pixel
+    /// references while preserving the view hierarchy, navigation stack, and scroll state.
+    let purgeIdleContent: AnyPublisher<Void, Never>
+    /// Emitted only when a previously purged tab becomes visible again.
+    let restoreContent: AnyPublisher<Void, Never>
+    private var purgeWorkItem: DispatchWorkItem?
+    private var didPurgeWhileHidden = false
+
+    init() {
+        purgeIdleContent = purgeIdleSubject.eraseToAnyPublisher()
+        restoreContent = restoreSubject.eraseToAnyPublisher()
+    }
+    #endif
 
     func set(_ visible: Bool) {
-        if isVisible.value != visible { isVisible.send(visible) }
+        guard isVisible.value != visible else { return }
+        isVisible.send(visible)
+        #if os(macOS)
+        purgeWorkItem?.cancel()
+        purgeWorkItem = nil
+        if visible {
+            if didPurgeWhileHidden {
+                didPurgeWhileHidden = false
+                restoreSubject.send()
+            }
+        } else {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isVisible.value, !self.didPurgeWhileHidden else { return }
+                self.didPurgeWhileHidden = true
+                self.purgeIdleSubject.send()
+            }
+            purgeWorkItem = work
+            // Wait past rapid back-and-forth tab switches so frequent switching
+            // triggers zero image reloads while idle background tabs shed memory.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: work)
+        }
+        #endif
     }
 }
 
@@ -266,6 +305,8 @@ private final class MixCloudsView: PlatformView {
         }
     }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); windowChanged() }
+    override func viewDidHide() { super.viewDidHide(); updateFlow() }
+    override func viewDidUnhide() { super.viewDidUnhide(); updateFlow() }
     #else
     override func layoutSubviews() { super.layoutSubviews(); placeClouds() }
     override func didMoveToWindow() { super.didMoveToWindow(); windowChanged() }
@@ -328,7 +369,18 @@ private final class MixCloudsView: PlatformView {
         macScrollSettle = nil
         scrolling = false
         offscreen = window != nil && !bounds.isEmpty && visibleRect.isEmpty
-        guard window != nil else { return }
+        guard let window else { return }
+        for name in [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification
+        ] {
+            macScrollObservers.append(center.addObserver(
+                forName: name, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateFlow() }
+            })
+        }
         var ancestor = superview
         while let view = ancestor {
             if let scroll = view as? NSScrollView {
@@ -415,7 +467,11 @@ private final class MixCloudsView: PlatformView {
             return
         }
         #if os(macOS)
-        let still = scrolling || offscreen || !isTabVisible || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
+        let windowVisible = window?.isVisible == true
+            && window?.isMiniaturized == false
+            && window?.occlusionState.contains(.visible) == true
+        let still = scrolling || offscreen || !isTabVisible || !windowVisible
+            || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
         #else
         let still = scrolling || !isTabVisible || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
         #endif

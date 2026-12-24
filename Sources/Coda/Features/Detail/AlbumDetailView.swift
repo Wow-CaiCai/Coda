@@ -202,11 +202,19 @@ struct AlbumDetailView: View {
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, usesPlaylistStyle)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPlaylistStyle)
         .ignoresSafeArea(edges: usesPlaylistStyle ? .top : [])
         #endif
         .loadingCrossfade(album == nil && isLoading)
+        #if os(iOS)
+        .musicLibraryArtworkBackground(album?.picUrl, motionCoverURL: motionCoverEnabled ? motionCoverURL : nil)
+        #else
         .musicLibraryArtworkBackground(album?.picUrl)
+        #endif
         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
+        #if os(macOS)
+        .preference(key: AppWindowTitleKey.self, value: album?.name)
+        #endif
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
@@ -322,7 +330,8 @@ struct AlbumDetailView: View {
                 return nil
                 #endif
             }(),
-            showsInlineSearch: !usesPlaylistStyle
+            showsInlineSearch: !usesPlaylistStyle,
+            scrollBlurStyle: .album
         ) {
             PlaylistPrimaryActions(
                 isSaved: isSubscribed, canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,

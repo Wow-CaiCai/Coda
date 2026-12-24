@@ -317,22 +317,33 @@ struct PlayerSliderRail: View {
             let bufferedLength = length * bufferedValue
             let thickness = trackHeight
             ZStack(alignment: horizontal ? .leading : .bottom) {
-                ZStack(alignment: horizontal ? .leading : .bottom) {
-                    trackColor
-                    (bufferedColor ?? fillColor.opacity(0.32))
-                        .frame(width: horizontal ? bufferedLength : thickness,
-                               height: horizontal ? thickness : bufferedLength)
-                        .opacity(showsBuffer ? 1 : 0)
-                        .animation(.linear(duration: 0.16), value: bufferedValue)
-                        .animation(.easeOut(duration: 0.28), value: showsBuffer)
-                    fillColor
+                if showsBuffer {
+                    ZStack(alignment: horizontal ? .leading : .bottom) {
+                        trackColor
+                        (bufferedColor ?? fillColor.opacity(0.32))
+                            .frame(width: horizontal ? bufferedLength : thickness,
+                                   height: horizontal ? thickness : bufferedLength)
+                            .animation(.linear(duration: 0.16), value: bufferedValue)
+                        fillColor
+                            .frame(width: horizontal ? filledLength : thickness,
+                                   height: horizontal ? thickness : filledLength)
+                            .animation(animatesValue && !reduceMotion ? .easeOut(duration: 0.16) : nil, value: value)
+                    }
+                    .frame(width: horizontal ? length : thickness,
+                           height: horizontal ? thickness : length)
+                    .clipShape(Capsule())
+                } else {
+                    Capsule()
+                        .fill(trackColor)
+                        .frame(width: horizontal ? length : thickness,
+                               height: horizontal ? thickness : length)
+                    Capsule()
+                        .fill(fillColor)
                         .frame(width: horizontal ? filledLength : thickness,
                                height: horizontal ? thickness : filledLength)
+                        .opacity(value > 0 ? 1 : 0)
                         .animation(animatesValue && !reduceMotion ? .easeOut(duration: 0.16) : nil, value: value)
                 }
-                .frame(width: horizontal ? length : thickness,
-                       height: horizontal ? thickness : length)
-                .clipShape(Capsule())
                 Circle()
                     .fill(.white)
                     .frame(width: thumbDiameter, height: thumbDiameter)

@@ -20,6 +20,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
     var spacing: CGFloat = 1
     var alignment: HorizontalAlignment = .leading
     var showsSecondary: Bool = true
+    var isActive: Bool = true
     var pauseDuration: Double = 3.0
     var speed: CGFloat = 28
     var gap: CGFloat = 40
@@ -150,7 +151,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                     }
             }
             .overlay(alignment: frameAlignment) {
-                if overflows && !reduceMotion && containerWidth > 1 && totalCycleDuration > 0 {
+                if isActive && overflows && !reduceMotion && containerWidth > 1 && totalCycleDuration > 0 {
                     let rowHeight = max(measuredSize.height, 16)
                     let spec = MarqueeAnimationSpec(
                         resetKey: resetKey,
@@ -339,13 +340,18 @@ private struct MarqueeStripHost<Content: View>: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> ClipView {
-        ClipView(rootView: AnyView(content.environment(\.colorScheme, colorScheme)))
+        ClipView(
+            rootView: AnyView(content.environment(\.colorScheme, colorScheme)),
+            resetKey: spec.resetKey,
+            colorScheme: colorScheme
+        )
     }
 
     func updateUIView(_ uiView: ClipView, context: Context) {
         uiView.update(
             spec: spec,
-            rootView: AnyView(content.environment(\.colorScheme, colorScheme))
+            colorScheme: colorScheme,
+            rootView: { AnyView(content.environment(\.colorScheme, colorScheme)) }
         )
     }
 
@@ -354,10 +360,14 @@ private struct MarqueeStripHost<Content: View>: UIViewRepresentable {
         private let hosting: UIHostingController<AnyView>
         private let maskLayer = CAGradientLayer()
         private var appliedSpec: MarqueeAnimationSpec?
+        private var appliedResetKey: String?
+        private var appliedColorScheme: ColorScheme?
         private var foregroundObserver: NSObjectProtocol?
 
-        init(rootView: AnyView) {
+        init(rootView: AnyView, resetKey: String, colorScheme: ColorScheme) {
             self.hosting = UIHostingController(rootView: rootView)
+            self.appliedResetKey = resetKey
+            self.appliedColorScheme = colorScheme
             super.init(frame: .zero)
             backgroundColor = .clear
             clipsToBounds = true
@@ -429,8 +439,12 @@ private struct MarqueeStripHost<Content: View>: UIViewRepresentable {
             }
         }
 
-        func update(spec: MarqueeAnimationSpec, rootView: AnyView) {
-            hosting.rootView = rootView
+        func update(spec: MarqueeAnimationSpec, colorScheme: ColorScheme, rootView: () -> AnyView) {
+            if appliedResetKey != spec.resetKey || appliedColorScheme != colorScheme {
+                appliedResetKey = spec.resetKey
+                appliedColorScheme = colorScheme
+                hosting.rootView = rootView()
+            }
             let timelineChanged = appliedSpec.map { !$0.matchesTimeline(of: spec) } ?? true
             let layoutChanged = timelineChanged
                 || (appliedSpec.map { Int($0.rowHeight.rounded()) != Int(spec.rowHeight.rounded()) } ?? true)
@@ -465,13 +479,18 @@ private struct MarqueeStripHost<Content: View>: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> ClipNSView {
-        ClipNSView(rootView: AnyView(content.environment(\.colorScheme, colorScheme)))
+        ClipNSView(
+            rootView: AnyView(content.environment(\.colorScheme, colorScheme)),
+            resetKey: spec.resetKey,
+            colorScheme: colorScheme
+        )
     }
 
     func updateNSView(_ nsView: ClipNSView, context: Context) {
         nsView.update(
             spec: spec,
-            rootView: AnyView(content.environment(\.colorScheme, colorScheme))
+            colorScheme: colorScheme,
+            rootView: { AnyView(content.environment(\.colorScheme, colorScheme)) }
         )
     }
 
@@ -480,11 +499,15 @@ private struct MarqueeStripHost<Content: View>: NSViewRepresentable {
         private let hosting: NSHostingView<AnyView>
         private let maskLayer = CAGradientLayer()
         private var appliedSpec: MarqueeAnimationSpec?
+        private var appliedResetKey: String?
+        private var appliedColorScheme: ColorScheme?
 
         override var isFlipped: Bool { true }
 
-        init(rootView: AnyView) {
+        init(rootView: AnyView, resetKey: String, colorScheme: ColorScheme) {
             self.hosting = NSHostingView(rootView: rootView)
+            self.appliedResetKey = resetKey
+            self.appliedColorScheme = colorScheme
             super.init(frame: .zero)
             wantsLayer = true
             layer?.masksToBounds = true
@@ -531,8 +554,12 @@ private struct MarqueeStripHost<Content: View>: NSViewRepresentable {
             }
         }
 
-        func update(spec: MarqueeAnimationSpec, rootView: AnyView) {
-            hosting.rootView = rootView
+        func update(spec: MarqueeAnimationSpec, colorScheme: ColorScheme, rootView: () -> AnyView) {
+            if appliedResetKey != spec.resetKey || appliedColorScheme != colorScheme {
+                appliedResetKey = spec.resetKey
+                appliedColorScheme = colorScheme
+                hosting.rootView = rootView()
+            }
             let timelineChanged = appliedSpec.map { !$0.matchesTimeline(of: spec) } ?? true
             let layoutChanged = timelineChanged
                 || (appliedSpec.map { Int($0.rowHeight.rounded()) != Int(spec.rowHeight.rounded()) } ?? true)

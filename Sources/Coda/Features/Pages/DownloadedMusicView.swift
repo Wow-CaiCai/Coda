@@ -18,9 +18,10 @@ struct DownloadedMusicView: View {
     @State private var confirmRemoval = false
     @State private var pendingRemoval: Set<Int> = []
     @State private var isRemoving = false
-    #if os(iOS)
     @State private var isScanningLocal = false
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @StateObject private var directoryController = MacDownloadDirectoryController()
     #endif
 
     init(collectionID: String? = nil) {
@@ -54,6 +55,9 @@ struct DownloadedMusicView: View {
                                            selectedIDs = []
                                            isSelecting = true
                                        }, scanLocal: localScanAction, isScanningLocal: localScanningState,
+                                       openDownloadDirectory: openDownloadDirectoryAction,
+                                       changeDownloadDirectory: changeDownloadDirectoryAction,
+                                       isChangingDownloadDirectory: isChangingDownloadDirectoryState,
                                        downloadTaskCount: pendingCount, openDownloadTasks: {
                                            openDestination(.downloadTasks)
                                        }, showSearch: $showSearch) {
@@ -102,6 +106,7 @@ struct DownloadedMusicView: View {
             }
         }
         .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, trackLayout.phoneLayout.isEnabled && !isSelecting)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled && !isSelecting ? .top : [])
         #endif
         .loadingCrossfade(!downloads.isReady && downloads.errorMessage == nil)
@@ -119,23 +124,20 @@ struct DownloadedMusicView: View {
         #endif
         .panelRefresh(key: "downloads") { force in
             await downloads.start()
-            #if os(iOS)
             if force, collectionID == nil, SettingsManager.shared.autoScanLocalMusic {
                 await runLocalScan(automatic: true)
             }
-            #endif
             guard let ticket = refreshGate.begin(key: "downloads", lifetime: 60, force: force) else { return }
             await downloads.refreshLibrary()
             refreshGate.finish(ticket, success: true)
         }
-        #if os(iOS)
         .task(id: "\(collectionID ?? "all")|\(scenePhase == .active)") {
             guard scenePhase == .active, collectionID == nil,
                   SettingsManager.shared.autoScanLocalMusic else { return }
             await downloads.start()
             await runLocalScan(automatic: true)
         }
-        #endif
+        #if os(iOS)
         .toolbar {
             if !trackLayout.usesPanel || isSelecting {
                 ToolbarItem(placement: .primaryAction) {
@@ -148,6 +150,20 @@ struct DownloadedMusicView: View {
                 }
             }
         }
+        #else
+        .toolbar {
+            if phoneLayout.isEnabled && (!trackLayout.usesPanel || isSelecting) {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(isSelecting ? String(localized: "完成") : String(localized: "选择")) {
+                        selectedIDs = []
+                        isSelecting.toggle()
+                    }
+                    .disabled(isRemoving || (!isSelecting && displayed.isEmpty))
+                    .accessibilityIdentifier("select-downloads")
+                }
+            }
+        }
+        #endif
         .onChange(of: displayed.map(\.id)) { ids in
             selectedIDs.formIntersection(ids)
             if ids.isEmpty { isSelecting = false }
@@ -156,6 +172,9 @@ struct DownloadedMusicView: View {
             Button("移除下载", role: .destructive) { removeSelection() }
             Button("取消", role: .cancel) {}
         } message: { Text("歌曲仍会保留在歌单中。") }
+        #if os(macOS)
+        .modifier(MacDownloadDirectoryAlertModifier(controller: directoryController))
+        #endif
     }
 
     private func selectionHeader(tracks: [Track]) -> some View {
@@ -194,29 +213,52 @@ struct DownloadedMusicView: View {
     }
 
     private var localScanAction: (() -> Void)? {
-        #if os(iOS)
         guard collectionID == nil else { return nil }
         return { startLocalScan() }
+    }
+
+    private var localScanningState: Bool { isScanningLocal }
+
+    private var openDownloadDirectoryAction: (() -> Void)? {
+        #if os(macOS)
+        guard collectionID == nil else { return nil }
+        return { directoryController.openCurrentDirectory() }
         #else
         return nil
         #endif
     }
 
-    private var localScanningState: Bool {
-        #if os(iOS)
-        isScanningLocal
+    private var changeDownloadDirectoryAction: (() -> Void)? {
+        #if os(macOS)
+        guard collectionID == nil else { return nil }
+        return { directoryController.chooseDirectory() }
+        #else
+        return nil
+        #endif
+    }
+
+    private var isChangingDownloadDirectoryState: Bool {
+        #if os(macOS)
+        directoryController.isMigrating
         #else
         false
         #endif
     }
 
-    #if os(iOS)
     private func startLocalScan() {
         Task { await runLocalScan(automatic: false) }
     }
 
     private func runLocalScan(automatic: Bool) async {
         guard !isScanningLocal else { return }
+        #if os(macOS)
+        guard CodaPaths.publicDownloads != nil else {
+            if !automatic {
+                ToastCenter.shared.show(String(localized: "请先在「更改下载目录…」中选择自定义目录后再扫描本地音频"))
+            }
+            return
+        }
+        #endif
         isScanningLocal = true
         defer { isScanningLocal = false }
         let result = await downloads.scanLocalImportedMusic()
@@ -228,11 +270,14 @@ struct DownloadedMusicView: View {
             if result.total > 0 {
                 ToastCenter.shared.show(String(localized: "已扫描本地，新增 \(result.added) 首，共 \(result.total) 首"))
             } else {
+                #if os(iOS)
                 ToastCenter.shared.show(String(localized: "未在“文件 - Coda”中发现本地音频"))
+                #else
+                ToastCenter.shared.show(String(localized: "未在自定义下载目录中发现本地音频"))
+                #endif
             }
         }
     }
-    #endif
 
     private func removeSelection() {
         let ids = pendingRemoval
@@ -452,15 +497,11 @@ struct TrackDownloadActions: View {
     }
 
     var body: some View {
-        #if os(iOS)
         if LocalImportedMusic.shared.isLocalImport(track.id) {
             EmptyView()
         } else if track.platformSong?.kugou?.cloud == nil {
             downloadBody
         }
-        #else
-        if track.platformSong?.kugou?.cloud == nil { downloadBody }
-        #endif
     }
 
     @ViewBuilder private var downloadBody: some View {

@@ -246,48 +246,6 @@ struct CustomSourcesSection: View {
         #endif
     }
 
-    #if os(macOS)
-    /// The ≡ grip, like the play queue's: drag it up or down and the row
-    /// trades places with each row the pointer passes.
-    private func dragHandle(_ source: CustomSource) -> some View {
-        Image(systemName: "line.3.horizontal")
-            .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(dragging == source.id ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.tertiary))
-            .frame(width: 28, height: 36)
-            .contentShape(Rectangle())
-            #if os(macOS)
-            .onHover { inside in
-                if inside { NSCursor.openHand.push() } else { NSCursor.pop() }
-            }
-            #endif
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                    .onChanged { value in reorder(source.id, by: value.translation.height) }
-                    .onEnded { _ in
-                        dragging = nil
-                        dragStart = nil
-                    }
-            )
-            .accessibilityLabel("拖动以调整「\(source.name)」的顺序")
-    }
-
-    /// Moves the row one place per row height dragged, counted from where
-    /// the drag began, so it does not depend on other rows' frames updating.
-    private func reorder(_ id: String, by translation: CGFloat) {
-        guard let current = store.sources.firstIndex(where: { $0.id == id }) else { return }
-        if dragging != id || dragStart == nil {
-            dragging = id
-            dragStart = (current, max(rowFrames[id]?.height ?? 60, 30))
-        }
-        guard let start = dragStart else { return }
-        let target = min(max(start.index + Int((translation / start.height).rounded()), 0), store.sources.count - 1)
-        guard target != current else { return }
-        withAnimation(.easeInOut(duration: 0.15)) {
-            store.move(fromOffsets: [current], toOffset: target > current ? target + 1 : target)
-        }
-    }
-    #endif
-
     /// Green when the script loaded and declared platforms, red when it failed,
     /// gray (breathing while loading) when it is off or not loaded yet.
     private func availabilityDot(_ source: CustomSource) -> some View {

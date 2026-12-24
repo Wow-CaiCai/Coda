@@ -839,6 +839,9 @@ struct AccountDetailsView: View {
 struct AccountSwitcherPopover: View {
     @ObservedObject private var accountManager = MusicAccountManager.shared
     @ObservedObject private var aggregateMode = AggregateMode.shared
+    @State private var contentHeight: CGFloat = 0
+
+    private static let maxPopoverHeight: CGFloat = 480
 
     private var popoverWidth: CGFloat {
         #if os(iOS)
@@ -885,17 +888,27 @@ struct AccountSwitcherPopover: View {
         }
         .padding(popoverPadding)
 
-        // Use a direct VStack when the accounts fit within the max height so UIKit's
-        // popover sizing keeps the full top/bottom padding instead of clipping inside a ScrollView.
-        ViewThatFits(in: .vertical) {
-            cards
-            ScrollView {
+        // Keep the popover tightly sized to its cards; only switch to a capped
+        // ScrollView when the list actually exceeds maxPopoverHeight.
+        Group {
+            if contentHeight > Self.maxPopoverHeight {
+                ScrollView {
+                    cards
+                }
+                .frame(height: Self.maxPopoverHeight)
+            } else {
                 cards
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(height: 480)
+        }
+        .background {
+            cards
+                .hidden()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
         }
         .frame(width: popoverWidth)
-        .frame(maxHeight: 480)
         .tint(Theme.accent)
         .task { await accountManager.refreshMemberships() }
         .modifier(PopoverOnCompact())

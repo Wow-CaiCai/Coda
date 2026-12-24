@@ -35,6 +35,10 @@ struct ByteRangePlanner {
         cachedRanges.first { $0.lowerBound <= offset && offset < $0.upperBound }
     }
 
+    func missingRanges(in requestedRange: Range<Int64>) -> [Range<Int64>] {
+        subtract(cachedRanges, from: requestedRange)
+    }
+
     func isComplete(contentLength: Int64) -> Bool {
         cachedRanges.count == 1
             && cachedRanges[0].lowerBound == 0

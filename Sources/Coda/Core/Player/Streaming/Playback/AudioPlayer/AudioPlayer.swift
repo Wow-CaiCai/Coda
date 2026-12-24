@@ -146,6 +146,10 @@ open class AudioPlayer {
         playerRenderProcessor.attachVocalRingBuffer(pointer)
     }
 
+    func applyUserEqualizer(_ state: EqualizerOutputState) {
+        playerRenderProcessor.applyUserEqualizer(state)
+    }
+
     public private(set) var customAttachedNodes = [AVAudioNode]()
 
     /// The current configuration of the player.

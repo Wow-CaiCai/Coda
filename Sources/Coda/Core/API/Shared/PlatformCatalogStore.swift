@@ -117,10 +117,12 @@ final class PlatformCatalogStore {
         let url = self.url
         let snapshot = self.catalog
         catalogWriter.async { [weak self] in
-            do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
-            } catch { /* Metadata can be rehydrated from a Track or the next service response. */ }
+            autoreleasepool {
+                do {
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                } catch { /* Metadata can be rehydrated from a Track or the next service response. */ }
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isWriting = false

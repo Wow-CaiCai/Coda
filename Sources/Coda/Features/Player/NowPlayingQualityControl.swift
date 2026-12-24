@@ -8,11 +8,11 @@ struct NowPlayingQualityControl: View {
     /// The overlay slot the badge is centred in at the row's bottom edge.
     static let slotSize = CGSize(width: 148, height: 24)
     private static let openPopoverNotification = Notification.Name("NowPlayingQualityControl.openPopover")
+    static let popoverPresentationChangedNotification = Notification.Name("NowPlayingQualityControl.popoverPresentationChanged")
 
     /// The drawn capsule's frame in `rowSpace`, so the scrubber row's finger
     /// fallback can match the visible badge exactly.
     var visibleFrame: Binding<CGRect>? = nil
-    var onPopoverPresentationChanged: ((Bool) -> Void)? = nil
 
     /// Opens the quality popover for the current track; shared with the scrubber
     /// row's finger fallback (see `NowPlayingScrubber`).
@@ -44,6 +44,17 @@ struct NowPlayingQualityControl: View {
     @State private var qualityLoadTask: Task<Void, Never>?
     @State private var capProbeTask: Task<Void, Never>?
     @State private var probedCapKey: String?
+    #if os(macOS)
+    @State private var macPopoverMaxHeight: CGFloat = 360
+    #endif
+
+    private static var popoverArrowEdge: Edge {
+        #if os(macOS)
+        return .top
+        #else
+        return .bottom
+        #endif
+    }
 
     private var currentQuality: AudioQuality? {
         player.servedQuality.flatMap(AudioQuality.init(rawValue:))
@@ -237,6 +248,15 @@ struct NowPlayingQualityControl: View {
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.rowSpace)) } action: { frame in
                 visibleFrame?.wrappedValue = frame
             }
+            #if os(macOS)
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { minY in
+                guard minY.isFinite, minY > 0 else { return }
+                let available = max(140, min(420, floor(minY - 36)))
+                if abs(available - macPopoverMaxHeight) > 1 {
+                    macPopoverMaxHeight = available
+                }
+            }
+            #endif
             .frame(maxWidth: .infinity, minHeight: 24)
         }
         .buttonStyle(.plain)
@@ -245,20 +265,35 @@ struct NowPlayingQualityControl: View {
         .accessibilityValue(title)
         .accessibilityHint("选择当前歌曲音质")
         .accessibilityIdentifier("nowPlayingAudioQuality")
-        .popover(isPresented: $showQualityPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+        .popover(isPresented: $showQualityPopover, attachmentAnchor: .rect(.bounds), arrowEdge: Self.popoverArrowEdge) {
             Group {
+                #if os(macOS)
+                MacUpwardPopoverScrollContainer(maxHeight: macPopoverMaxHeight) {
+                    switch popoverPage {
+                    case .quality:
+                        qualityPopoverContent
+                    case .sources:
+                        sourceSwitchPopoverContent
+                    }
+                }
+                #else
                 switch popoverPage {
                 case .quality:
                     qualityPopoverContent
                 case .sources:
                     sourceSwitchPopoverContent
                 }
+                #endif
             }
             .preferredColorScheme(.dark)
             .modifier(CompactQualityPopoverPresentation())
         }
         .onChange(of: showQualityPopover) { presented in
-            onPopoverPresentationChanged?(presented)
+            NotificationCenter.default.post(
+                name: Self.popoverPresentationChangedNotification,
+                object: nil,
+                userInfo: ["presented": presented]
+            )
             if presented {
                 Task { await loadCachedQualities() }
                 if let track = player.currentTrack, let sourceID = activeCustomSourceID {
@@ -283,7 +318,11 @@ struct NowPlayingQualityControl: View {
         .onDisappear {
             qualityLoadTask?.cancel()
             capProbeTask?.cancel()
-            onPopoverPresentationChanged?(false)
+            NotificationCenter.default.post(
+                name: Self.popoverPresentationChangedNotification,
+                object: nil,
+                userInfo: ["presented": false]
+            )
             sourceProbe.reset()
         }
     }
@@ -559,6 +598,9 @@ struct NowPlayingQualityControl: View {
 
             if let track = player.currentTrack {
                 let entries = sourceProbe.sortedEntries(for: settings.playbackSourceMode)
+                #if os(macOS)
+                sourceEntriesList(entries, track: track)
+                #else
                 if entries.count > 6 {
                     ScrollView {
                         sourceEntriesList(entries, track: track)
@@ -567,6 +609,7 @@ struct NowPlayingQualityControl: View {
                 } else {
                     sourceEntriesList(entries, track: track)
                 }
+                #endif
             }
         }
         .padding(.vertical, 10)
@@ -952,6 +995,39 @@ private struct CompactQualityPopoverPresentation: ViewModifier {
         }
     }
 }
+
+#if os(macOS)
+/// Keeps macOS popovers strictly within the space above the anchor pill so
+/// AppKit never auto-flips downward, shrinking to natural height when content
+/// fits and scrolling smoothly only when it overflows.
+private struct MacUpwardPopoverScrollContainer<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+    @State private var measuredHeight: CGFloat = 0
+
+    var body: some View {
+        let measuredContent = content()
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                guard height.isFinite, height > 0 else { return }
+                if abs(height - measuredHeight) > 0.5 {
+                    measuredHeight = height
+                }
+            }
+
+        if measuredHeight > maxHeight + 1 {
+            ScrollView(.vertical) {
+                measuredContent
+            }
+            .frame(height: maxHeight)
+        } else {
+            measuredContent
+                .frame(maxHeight: maxHeight, alignment: .top)
+                .clipped()
+        }
+    }
+}
+#endif
 
 /// disclosure arrow. The mark remains crisp at the compact badge size.
 private struct QualityWaveMark: Shape {

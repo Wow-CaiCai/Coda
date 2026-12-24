@@ -282,6 +282,16 @@ struct HomeView: View {
 /// be `width`, not `maxWidth`: a horizontal shelf measures its height with no
 /// proposed width, where `maxWidth` reports a wrapping title as one line. The
 /// shelf then came out one line short and clipped cards with two-line titles.
+private struct CoverCardRasterization: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content.drawingGroup()
+        #else
+        content
+        #endif
+    }
+}
+
 private struct CoverCardWidth: ViewModifier {
     let size: CGFloat?
 
@@ -381,9 +391,10 @@ struct CoverCardBody: View {
                         CoverPlatformMarks(providers: [badge])
                     }
                 }
-                // One bitmap per cover instead of a masked layer stack; the
-                // play control stays outside so it remains a live control.
-                .drawingGroup()
+                // One bitmap per cover on iOS instead of a masked layer stack.
+                // On macOS, `.drawingGroup()` promotes every kept-alive card into a
+                // dedicated 384×384 (592 KB) dirty IOSurface (~88 MB across 150+ cards).
+                .modifier(CoverCardRasterization())
                 .overlay(alignment: .bottomLeading) {
                     if let onPlay, isHovering {
                         PlayOverlayButton(visible: true, action: onPlay)
@@ -407,6 +418,7 @@ struct CoverCardBody: View {
                         .font(Theme.Typography.caption)
                         .lineLimit(1)
                         .foregroundStyle(.secondary)
+                        .detailVibrantSecondary()
                         .modifier(CoverCardWidth(size: flexibleWidth ? nil : effectiveSize))
                 }
             }

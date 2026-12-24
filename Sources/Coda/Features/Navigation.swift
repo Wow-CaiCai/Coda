@@ -652,6 +652,7 @@ private extension UIResponder {
 final class PlayerChromeState: ObservableObject {
     static let shared = PlayerChromeState()
     @Published private(set) var hasCurrentTrack: Bool
+    @Published private(set) var isPlaying: Bool
     /// Settable so presentations bind to `$playerChrome.showNowPlaying`: a real
     /// `ObservedObject` projection keeps the transaction of a system dismissal
     /// (zoom swipe, cover close), which a hand-written `Binding(get:set:)` drops,
@@ -670,9 +671,12 @@ final class PlayerChromeState: ObservableObject {
     private init() {
         let player = PlayerService.shared
         hasCurrentTrack = player.hasCurrentTrack
+        isPlaying = player.isPlaying
         showNowPlaying = player.showNowPlaying
         player.$currentTrack.map { $0 != nil }.removeDuplicates()
             .assign(to: &$hasCurrentTrack)
+        player.$isPlaying.removeDuplicates()
+            .assign(to: &$isPlaying)
         player.$showNowPlaying.removeDuplicates()
             .sink { [weak self] value in
                 guard let self, self.showNowPlaying != value else { return }
@@ -689,8 +693,14 @@ final class PlayerChromeState: ObservableObject {
 struct PlayerClearanceSpacer: View {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
     @ObservedObject private var player = PlayerChromeState.shared
+    @Environment(\.detailPageTint) private var pageTint
 
     var body: some View {
+        spacer
+    }
+
+    @ViewBuilder
+    private var spacer: some View {
         if compactWindowLayout {
             Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
         } else {
@@ -699,8 +709,10 @@ struct PlayerClearanceSpacer: View {
             Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
         } else if #available(iOS 26.0, *) {
             // On iOS 26+, the native TabView bottom accessory automatically
-            // expands the content safe area insets; keep only the breathing margin.
-            Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
+            // expands the content safe area insets. Artwork-tinted detail pages
+            // get a bit more breathing room so bottom cover shelves clear the
+            // dark bottom-edge fade cleanly.
+            Color.clear.frame(height: pageTint != nil ? 24 : Theme.Layout.scrollBreathingMargin)
         } else {
             // On iOS < 26, customTabInterface floats above content and requires
             // explicit bottom clearance.

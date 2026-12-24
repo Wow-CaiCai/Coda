@@ -10,11 +10,14 @@ cd "$ROOT"
 CONF="${1:-debug}"
 source "$ROOT/Scripts/app-identity.sh"
 BUNDLE_ID="${CODA_BUILD_BUNDLE_ID:-$BUNDLE_ID}"
-# Version resolution: environment > version.env > defaults.
+# Version resolution: environment > version.env > git commit count (matches release.yml) > defaults.
 ENV_MARKETING_VERSION="${MARKETING_VERSION:-}"
 ENV_BUILD_NUMBER="${BUILD_NUMBER:-}"
 MARKETING_VERSION="0.1.702"
 BUILD_NUMBER="1"
+if GIT_COMMIT_COUNT="$(git rev-list --count HEAD 2>/dev/null)" && [ -n "$GIT_COMMIT_COUNT" ]; then
+  BUILD_NUMBER="$((100 + GIT_COMMIT_COUNT))"
+fi
 [ -f "$ROOT/version.env" ] && source "$ROOT/version.env"
 [ -n "$ENV_MARKETING_VERSION" ] && MARKETING_VERSION="$ENV_MARKETING_VERSION"
 [ -n "$ENV_BUILD_NUMBER" ] && BUILD_NUMBER="$ENV_BUILD_NUMBER"
@@ -150,6 +153,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
         <string>en</string>
     </array>
     <key>CFBundleExecutable</key><string>$APP_NAME</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundleIcons</key>
     <dict>

@@ -842,9 +842,6 @@ public struct IOSMainWindow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showLogin = false
-    /// Resolved foreground scheme of the active page (e.g. `.dark` over a dark
-    /// artwork detail view in Light Mode) so pre-iOS 26 floating bars adapt.
-    @State private var activePageColorScheme: ColorScheme?
     @State private var homePath: [Destination] = []
     @State private var explorePath: [Destination] = []
     @State private var libraryPath: [Destination] = []
@@ -1086,19 +1083,9 @@ public struct IOSMainWindow: View {
             iOS26TabInterface
         } else {
             customTabInterface
-                .modifier(MiniPlayerAccessoryModifier(
-                    transitionNamespace: nowPlayingTransition,
-                    isEnabled: !isPhoneLandscape,
-                    legacyColorScheme: activePageColorScheme
-                ))
         }
         #else
         customTabInterface
-            .modifier(MiniPlayerAccessoryModifier(
-                transitionNamespace: nowPlayingTransition,
-                isEnabled: !isPhoneLandscape,
-                legacyColorScheme: activePageColorScheme
-            ))
         #endif
     }
 
@@ -1119,10 +1106,8 @@ public struct IOSMainWindow: View {
             // Pass `nil` in portrait so SwiftUI keeps automatic scroll margins for
             // `.tabBarMinimizeBehavior(.onScrollDown)` instead of overriding them with 0.
             .contentMargins(.bottom, isPhoneLandscape ? LandscapeChromeBar.height : nil)
-            .onPreferenceChange(AppPageColorSchemeKey.self) { activePageColorScheme = $0 }
-            .background(NativeTabBarVisibility(
+            .modifier(IOS26TabChromeSchemeSync(
                 hidesBar: isPhoneLandscape,
-                pageColorScheme: activePageColorScheme,
                 windowColorScheme: resolvedColorScheme
             ))
     }
@@ -1134,18 +1119,22 @@ public struct IOSMainWindow: View {
             Tab("推荐", systemImage: "house", value: .home) {
                 tabStack(.home) { HomeView() }
                     .environment(\.isMainTabVisible, nativeTab == .home && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
+                    .transformPreference(AppPageColorSchemeKey.self) { if nativeTab != .home { $0 = .none } }
             }
             Tab("探索", systemImage: "safari", value: .explore) {
                 tabStack(.explore) { ExploreView().id(account.sessionRevision) }
                     .environment(\.isMainTabVisible, nativeTab == .explore && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
+                    .transformPreference(AppPageColorSchemeKey.self) { if nativeTab != .explore { $0 = .none } }
             }
             Tab("搜索", systemImage: "magnifyingglass", value: .search) {
                 tabStack(.search) { SearchView(query: "").id(account.sessionRevision) }
                     .environment(\.isMainTabVisible, nativeTab == .search && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
+                    .transformPreference(AppPageColorSchemeKey.self) { if nativeTab != .search { $0 = .none } }
             }
             Tab(value: .library, role: .search) {
                 tabStack(.library) { LibraryView(showLogin: $showLogin) }
                     .environment(\.isMainTabVisible, nativeTab == .library && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
+                    .transformPreference(AppPageColorSchemeKey.self) { if nativeTab != .library { $0 = .none } }
             } label: {
                 Label {
                     Text("音乐库")
@@ -1169,31 +1158,27 @@ public struct IOSMainWindow: View {
     #endif
 
     private var customTabInterface: some View {
-        ZStack(alignment: .bottom) {
-            GeometryReader { proxy in
-                // Far enough that a page pushed aside shows nothing, safe areas included.
-                let width = proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing
-                ZStack {
-                    page(.home, width: width) { tabStack(.home) { HomeView() } }
-                    page(.explore, width: width) { tabStack(.explore) { ExploreView().id(account.sessionRevision) } }
-                    page(.library, width: width) { tabStack(.library) { LibraryView(showLogin: $showLogin) } }
-                    page(.search, width: width) { tabStack(.search) { SearchView(query: "").id(account.sessionRevision) } }
-                }
-            }
-            // Changes made under Cover Flow's own row push follow at once.
-            .onChange(of: selectedTab) { tab in
-                if pagerTab != tab { pagerTab = tab }
-            }
-            .onPreferenceChange(AppPageColorSchemeKey.self) { activePageColorScheme = $0 }
-
-            if !isPhoneLandscape {
-                GlassTabBar(items: IOSTab.barItems, selection: tabSelection, onReselect: popToRoot)
-                    .environment(\.colorScheme, activePageColorScheme ?? resolvedColorScheme)
-                    .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
-                    .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
-                    .padding(.bottom, Theme.Layout.FloatingChrome.bottomMargin)
+        GeometryReader { proxy in
+            // Far enough that a page pushed aside shows nothing, safe areas included.
+            let width = proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing
+            ZStack {
+                page(.home, width: width) { tabStack(.home) { HomeView() } }
+                page(.explore, width: width) { tabStack(.explore) { ExploreView().id(account.sessionRevision) } }
+                page(.library, width: width) { tabStack(.library) { LibraryView(showLogin: $showLogin) } }
+                page(.search, width: width) { tabStack(.search) { SearchView(query: "").id(account.sessionRevision) } }
             }
         }
+        // Changes made under Cover Flow's own row push follow at once.
+        .onChange(of: selectedTab) { tab in
+            if pagerTab != tab { pagerTab = tab }
+        }
+        .modifier(LegacyTabChromeModifier(
+            transitionNamespace: nowPlayingTransition,
+            isPhoneLandscape: isPhoneLandscape,
+            resolvedColorScheme: resolvedColorScheme,
+            selection: tabSelection,
+            onReselect: popToRoot
+        ))
     }
 
     /// With the title bar hidden in landscape, pages below the root still need a way back.
@@ -1441,7 +1426,7 @@ public struct IOSMainWindow: View {
             .opacity(isTabOnScreen ? 1 : 0)
             .animation(nil, value: isTabOnScreen)
             .allowsHitTesting(selectedTab == tab)
-            .transformPreference(AppPageColorSchemeKey.self) { if !isShown { $0 = nil } }
+            .transformPreference(AppPageColorSchemeKey.self) { if !isShown { $0 = .none } }
             .zIndex(isShown ? 1 : 0)
     }
 
@@ -1454,6 +1439,64 @@ public struct IOSMainWindow: View {
         }
     }
 }
+
+/// Hosts pre-iOS 26 floating tab bar & mini player color-scheme state locally
+/// so page scheme flips never re-diff the entire `IOSMainWindow` tree.
+private struct LegacyTabChromeModifier: ViewModifier {
+    let transitionNamespace: Namespace.ID
+    let isPhoneLandscape: Bool
+    let resolvedColorScheme: ColorScheme
+    let selection: Binding<IOSTab>
+    let onReselect: (IOSTab) -> Void
+
+    @State private var activePageColorScheme: ColorScheme?
+
+    func body(content: Content) -> some View {
+        ZStack(alignment: .bottom) {
+            content
+                .onPreferenceChange(AppPageColorSchemeKey.self) { chrome in
+                    if !chrome.isPending { activePageColorScheme = chrome.scheme }
+                }
+
+            if !isPhoneLandscape {
+                GlassTabBar(items: IOSTab.barItems, selection: selection, onReselect: onReselect)
+                    .environment(\.colorScheme, activePageColorScheme ?? resolvedColorScheme)
+                    .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
+                    .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
+                    .padding(.bottom, Theme.Layout.FloatingChrome.bottomMargin)
+            }
+        }
+        .modifier(MiniPlayerAccessoryModifier(
+            transitionNamespace: transitionNamespace,
+            isEnabled: !isPhoneLandscape,
+            legacyColorScheme: activePageColorScheme
+        ))
+    }
+}
+
+#if compiler(>=6.2)
+/// Isolates iOS 26 page-scheme preference updates outside `IOSMainWindow.body`
+/// so navigating into/out of artwork pages does not re-evaluate the root window.
+@available(iOS 26.0, *)
+private struct IOS26TabChromeSchemeSync: ViewModifier {
+    let hidesBar: Bool
+    let windowColorScheme: ColorScheme
+
+    @State private var activePageColorScheme: ColorScheme?
+
+    func body(content: Content) -> some View {
+        content
+            .onPreferenceChange(AppPageColorSchemeKey.self) { chrome in
+                if !chrome.isPending { activePageColorScheme = chrome.scheme }
+            }
+            .background(NativeTabBarVisibility(
+                hidesBar: hidesBar,
+                pageColorScheme: activePageColorScheme,
+                windowColorScheme: windowColorScheme
+            ))
+    }
+}
+#endif
 
 /// The native tab view (iOS 26) swaps its pages with no motion. A system push
 /// transition on the view holding the pages slides the next one in over the same
@@ -1836,11 +1879,10 @@ private final class TabBarInk: ObservableObject {
     var color: Color? { isLight.map { $0 ? .white : .black } }
 }
 
-/// Over dark content iOS gives the container holding both the tab bar and the
-/// accessory a dark style. The bar keeps its own titles out of that until its glass
-/// really is dark; the accessory has no such exception, so its content turned white
-/// beside black titles. This copies the bar's title color to `TabBarInk` for the mini
-/// player's content, and gives the accessory's glass the matching style.
+/// Follows iOS 26 Liquid Glass's real rendered tab bar label color without
+/// overriding `tabBar.overrideUserInterfaceStyle`, keeping the mini player's
+/// text and glass in sync across push transitions, interactive swipe-back,
+/// and dark mode.
 @available(iOS 26.0, *)
 @MainActor
 private final class TabAccessoryGlassSync {
@@ -1849,10 +1891,11 @@ private final class TabAccessoryGlassSync {
     private weak var label: UILabel?
     private var registration: (any UITraitChangeRegistration)?
     private var timer: Timer?
-    private var observers: [NSObjectProtocol] = []
     private var pendingSwitchTask: Task<Void, Never>?
     private var pendingIsLight: Bool?
-    private var lightHoldTask: Task<Void, Never>?
+    private var activePageColorScheme: ColorScheme?
+    private var activeWindowColorScheme: ColorScheme = .light
+    private var observers: [NSObjectProtocol] = []
 
     func start(locating locate: @escaping () -> UITabBarController?) {
         self.locate = locate
@@ -1873,7 +1916,6 @@ private final class TabAccessoryGlassSync {
     deinit {
         timer?.invalidate()
         pendingSwitchTask?.cancel()
-        lightHoldTask?.cancel()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -1899,65 +1941,43 @@ private final class TabAccessoryGlassSync {
         pendingSwitchTask?.cancel()
         pendingSwitchTask = nil
         pendingIsLight = nil
-        lightHoldTask?.cancel()
-        lightHoldTask = nil
-        tabs?.tabBar.overrideUserInterfaceStyle = .unspecified
     }
 
-    /// When popping from a dark cover detail page back to a light page in light mode,
-    /// briefly nudge the native Liquid Glass tab bar back to `.light` instead of waiting
-    /// for iOS 26's slow dark -> light hysteresis, then hand control back to Liquid Glass.
     func pageColorSchemeChanged(from previous: ColorScheme?, to next: ColorScheme?, windowScheme: ColorScheme) {
-        if tabs == nil { tabs = locate?() }
-        guard let tabs, !tabs.isTabBarHidden, tabs.tabBar.window != nil else { return }
-
-        if next == .dark {
-            lightHoldTask?.cancel()
-            lightHoldTask = nil
-            if tabs.tabBar.overrideUserInterfaceStyle != .unspecified {
-                tabs.tabBar.overrideUserInterfaceStyle = .unspecified
-            }
-            return
-        }
-
-        guard previous == .dark, next != .dark, windowScheme == .light else { return }
-
-        pendingSwitchTask?.cancel()
-        pendingSwitchTask = nil
-        pendingIsLight = nil
-        lightHoldTask?.cancel()
-
-        UIView.animate(withDuration: 0.22, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
-            tabs.tabBar.overrideUserInterfaceStyle = .light
-        }
-        applyStyle(isLight: false)
-
-        lightHoldTask = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            guard let self, !Task.isCancelled else { return }
-            self.lightHoldTask = nil
-            if let tabBar = self.tabs?.tabBar, tabBar.overrideUserInterfaceStyle != .unspecified {
-                tabBar.overrideUserInterfaceStyle = .unspecified
-            }
-            self.refresh()
-        }
+        activePageColorScheme = next
+        activeWindowColorScheme = windowScheme
+        refresh()
     }
 
     private func refresh() {
         // Off screen (turned, or under a full-screen player) the last color stands.
         if tabs == nil { tabs = locate?() }
         guard let tabs, !tabs.isTabBarHidden, tabs.tabBar.window != nil else { return }
-        if lightHoldTask != nil { return }
-        if label.map({ !Self.isPlainTitle($0) }) ?? true {
-            guard let found = Self.plainTitle(in: tabs.tabBar) else { return }
-            if let label, let registration { label.unregisterForTraitChanges(registration) }
-            label = found
-            registration = found.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UILabel, _) in
-                self?.refresh()
+
+        let isLight: Bool
+        if tabs.traitCollection.userInterfaceStyle == .dark || activeWindowColorScheme == .dark {
+            // In Dark Mode the tab bar and accessory are always dark glass with white ink.
+            isLight = true
+        } else {
+            if label.map({ !Self.isPlainTitle($0) }) ?? true {
+                if let found = Self.plainTitle(in: tabs.tabBar) {
+                    if let label, let registration { label.unregisterForTraitChanges(registration) }
+                    label = found
+                    registration = found.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UILabel, _) in
+                        self?.refresh()
+                    }
+                } else {
+                    label = nil
+                }
+            }
+            if let label, let white = Self.gray(of: label) {
+                isLight = white > 0.5
+            } else {
+                // Collapsed inline pill hides tab titles: follow the active page scheme.
+                isLight = activePageColorScheme == .dark
             }
         }
-        guard let label, let white = Self.gray(of: label) else { return }
-        let isLight = white > 0.5
+
         let ink = TabBarInk.shared
         let style: UIUserInterfaceStyle = isLight ? .dark : .light
         let needsChange = ink.isLight != isLight || (accessoryGlass?.overrideUserInterfaceStyle != style)
@@ -1989,18 +2009,27 @@ private final class TabAccessoryGlassSync {
     }
 
     private func applyStyle(isLight: Bool) {
-        guard let tabs = locate?(), !tabs.isTabBarHidden, tabs.tabBar.window != nil else { return }
+        guard let tabs = tabs ?? locate?(), !tabs.isTabBarHidden, tabs.tabBar.window != nil else { return }
         self.tabs = tabs
         let ink = TabBarInk.shared
+        let hadInitialInk = ink.isLight != nil
         if ink.isLight != isLight {
             #if DEBUG
             RunLog.info(.app, "[玻璃] 播放条文字改为\(isLight ? "白" : "黑")，播放条玻璃\(accessoryGlass.map { String(describing: type(of: $0)) } ?? "未找到")")
             #endif
-            withAnimation(.easeInOut(duration: 0.25)) { ink.isLight = isLight }
+            if hadInitialInk {
+                withAnimation(.easeInOut(duration: 0.2)) { ink.isLight = isLight }
+            } else {
+                ink.isLight = isLight
+            }
         }
         let style: UIUserInterfaceStyle = isLight ? .dark : .light
         if let glass = accessoryGlass, glass.overrideUserInterfaceStyle != style {
-            UIView.animate(withDuration: 0.25, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+            if hadInitialInk {
+                UIView.animate(withDuration: 0.2, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                    glass.overrideUserInterfaceStyle = style
+                }
+            } else {
                 glass.overrideUserInterfaceStyle = style
             }
         }
@@ -2019,7 +2048,7 @@ private final class TabAccessoryGlassSync {
     }
 
     private static func plainTitle(in view: UIView) -> UILabel? {
-        for child in view.subviews where !child.isHidden {
+        for child in view.subviews where !child.isHidden && child.alpha > 0.9 {
             if let label = child as? UILabel, isPlainTitle(label) { return label }
             if let label = plainTitle(in: child) { return label }
         }
@@ -2027,7 +2056,8 @@ private final class TabAccessoryGlassSync {
     }
 
     private static func isPlainTitle(_ label: UILabel) -> Bool {
-        label.window != nil && !label.isHidden && label.text?.isEmpty == false && gray(of: label) != nil
+        label.window != nil && !label.isHidden && label.alpha > 0.9
+            && !label.bounds.isEmpty && label.text?.isEmpty == false && gray(of: label) != nil
     }
 
     /// How light the title is drawn, or nil for the selected one in the accent color.

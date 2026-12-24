@@ -10,10 +10,11 @@ description: >-
 
 ## Steps
 
-1. Remove stale `Coda_CodaCore.bundle` caches before building (macOS periodically deletes old files inside `/tmp` while leaving empty directories behind, which can break `BeatNetBDA.mlmodelc` on incremental builds), then build `CodaIOS` in Release mode without Xcode signing, overriding the bundle identifier to `com.iwrpu.bssh` by default unless the user specifies another one (do not modify project config files; try sandbox first, and if blocked by `CoreSimulatorService` or workspace error, retry with `BypassSandbox: true` keeping the same `toolSummary`):
+1. Remove stale `Coda_CodaCore.bundle` caches before building (macOS periodically deletes old files inside `/tmp` while leaving empty directories behind, which can break `BeatNetBDA.mlmodelc` on incremental builds), compute the build number as `100 + git rev-list --count HEAD` (matching `.github/workflows/release.yml`), then build `CodaIOS` in Release mode without Xcode signing, overriding the bundle identifier to `com.iwrpu.bssh` by default unless the user specifies another one (do not modify project config files; try sandbox first, and if blocked by `CoreSimulatorService` or workspace error, retry with `BypassSandbox: true` keeping the same `toolSummary`):
    ```sh
    rm -rf /tmp/coda-ios-ipa-dd/Build/Products/Release-iphoneos/Coda_CodaCore.bundle /tmp/coda-ios-ipa-dd/Build/Products/Release-iphoneos/CodaIOS.app/Coda_CodaCore.bundle
-   xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS -configuration Release -destination generic/platform=iOS -derivedDataPath /tmp/coda-ios-ipa-dd PRODUCT_BUNDLE_IDENTIFIER=com.iwrpu.bssh CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+   BUILD_NUMBER=$((100 + $(git rev-list --count HEAD)))
+   xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS -configuration Release -destination generic/platform=iOS -derivedDataPath /tmp/coda-ios-ipa-dd PRODUCT_BUNDLE_IDENTIFIER=com.iwrpu.bssh CURRENT_PROJECT_VERSION="$BUILD_NUMBER" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
    ```
 
 2. Stage `Payload/CodaIOS.app` inside the sandbox:

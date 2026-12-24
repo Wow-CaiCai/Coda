@@ -54,6 +54,8 @@ struct LabsSettingsPage: View {
                     }
                     #endif
 
+                    equalizerSection
+
                     vocalSeparationSection
                 }
                 .pageFormRows()
@@ -75,7 +77,7 @@ struct LabsSettingsPage: View {
                 modelManager.removeInstalledModel()
             }
         } message: {
-            Text("删除后播放页将隐藏唱歌模式入口，需要重新导入或下载模型后才能使用。")
+            Text("删除后需要重新导入或下载模型才能开启人声分离，且下次开启将重新提醒内存占用。")
         }
         .alert("无法读取文件", isPresented: Binding(
             get: { pickerErrorMessage != nil },
@@ -88,57 +90,75 @@ struct LabsSettingsPage: View {
     }
 
     @ViewBuilder
-    private var vocalSeparationSection: some View {
+    private var equalizerSection: some View {
         Section {
-            Toggle(isOn: $settings.vocalSeparationEnabled) {
+            Toggle(isOn: $settings.equalizerFeatureEnabled) {
                 VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                    Text("实时人声分离")
-                    Text("在歌词页实时调节人声音量，体验跟唱与伴奏模式（仅已下载或已缓存的歌曲可用）")
+                    Text("音效均衡器")
+                    Text("在播放页底部显示音效入口")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
                 }
             }
-            .accessibilityIdentifier("vocalSeparationToggle")
+            .accessibilityLabel("音效均衡器")
+            .accessibilityIdentifier("equalizerFeatureToggle")
+        } header: {
+            Text("音效")
+        } footer: {
+            Text("关闭后还原原声，保留已有预设。")
+        }
+    }
 
-            if settings.vocalSeparationEnabled {
-                modelStatusRow
+    @ViewBuilder
+    private var vocalSeparationSection: some View {
+        Section {
+            modelStatusRow
 
-                if modelManager.state.isBusy {
-                    Button("取消", role: .destructive) {
-                        modelManager.cancelOngoingOperation()
-                    }
-                } else {
-                    Button {
-                        presentLocalModelPicker()
+            if modelManager.state.isBusy {
+                Button("取消", role: .destructive) {
+                    modelManager.cancelOngoingOperation()
+                }
+            } else {
+                Button {
+                    modelManager.downloadDefaultModel()
+                } label: {
+                    Label(
+                        modelManager.isReady ? "重新下载默认模型" : "下载默认模型",
+                        systemImage: "arrow.down.circle"
+                    )
+                }
+                .accessibilityIdentifier("downloadDefaultVocalModelButton")
+
+                Button {
+                    presentLocalModelPicker()
+                } label: {
+                    Label(
+                        modelManager.isReady ? "重新从本地导入模型" : "从本地导入模型",
+                        systemImage: "square.and.arrow.down"
+                    )
+                }
+                .accessibilityIdentifier("importVocalModelButton")
+
+                Button {
+                    showingDownloadSheet = true
+                } label: {
+                    Label("从直链下载模型", systemImage: "icloud.and.arrow.down")
+                }
+                .accessibilityIdentifier("downloadVocalModelButton")
+
+                if modelManager.isReady {
+                    Button(role: .destructive) {
+                        showingDeleteConfirm = true
                     } label: {
-                        Label(
-                            modelManager.isReady ? "重新从本地导入模型" : "从本地导入模型",
-                            systemImage: "square.and.arrow.down"
-                        )
+                        Label("删除已导入模型", systemImage: "trash")
                     }
-                    .accessibilityIdentifier("importVocalModelButton")
-
-                    Button {
-                        showingDownloadSheet = true
-                    } label: {
-                        Label("从直链下载模型", systemImage: "icloud.and.arrow.down")
-                    }
-                    .accessibilityIdentifier("downloadVocalModelButton")
-
-                    if modelManager.isReady {
-                        Button(role: .destructive) {
-                            showingDeleteConfirm = true
-                        } label: {
-                            Label("删除已导入模型", systemImage: "trash")
-                        }
-                        .accessibilityIdentifier("removeVocalModelButton")
-                    }
+                    .accessibilityIdentifier("removeVocalModelButton")
                 }
             }
         } header: {
-            Text("音频实验")
+            Text("实时人声分离")
         } footer: {
-            Text("支持 .zip / .aar / .mlpackage 模型文件，仅在本机离线运行。")
+            Text("默认模型来自 GitHub Releases，支持 .zip / .aar / .mlpackage 模型文件，仅在本机离线运行。在歌词页点击麦克风即可随时开启或关闭，关闭后将自动释放模型内存。")
         }
     }
 
@@ -151,7 +171,7 @@ struct LabsSettingsPage: View {
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("尚未导入模型")
-                    Text("导入模型后，歌词页右下角将显示唱歌按钮")
+                    Text("导入模型后，在歌词页点击麦克风即可开启跟唱与伴奏模式（仅已下载或已缓存歌曲可用）")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
                 }

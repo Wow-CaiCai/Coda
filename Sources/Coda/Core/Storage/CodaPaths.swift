@@ -51,8 +51,8 @@ enum CodaPaths {
     }
 
     /// Where downloaded songs live under readable names: on iOS a folder in
-    /// Documents, which the Files app shows under On My iPhone ▸ Coda. The
-    /// Mac keeps them in the private store.
+    /// Documents, which the Files app shows under On My iPhone ▸ Coda. On macOS,
+    /// returns the user-chosen folder if configured, otherwise nil (private store).
     static var publicDownloads: URL? {
         #if os(iOS)
         if isOfflineUITest { return nil }
@@ -64,7 +64,10 @@ enum CodaPaths {
         }
         return documents.appendingPathComponent(String(localized: "下载"), isDirectory: true)
         #else
-        return nil
+        if isOfflineUITest { return nil }
+        guard let path = UserDefaults.standard.string(forKey: "settings.customDownloadDirectory"),
+              !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
         #endif
     }
 

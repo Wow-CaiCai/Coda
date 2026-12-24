@@ -25,6 +25,7 @@ struct DesktopNavigationTransition<Content: View>: NSViewRepresentable {
         view.safeAreaRegions = []
         view.wantsLayer = true
         view.layer?.masksToBounds = true
+        view.layerContentsRedrawPolicy = .onSetNeedsDisplay
         return view
     }
 
@@ -62,15 +63,36 @@ struct DesktopNavigationTransition<Content: View>: NSViewRepresentable {
 
     final class NavigationHost: NSHostingView<AnyView> {
         private var pendingContent: AnyView?
+        private var zoomEndObserver: NSObjectProtocol?
+
+        deinit {
+            if let zoomEndObserver { NotificationCenter.default.removeObserver(zoomEndObserver) }
+        }
 
         func updateContent(_ content: AnyView) {
             // AppKit already proposes the changing frame to the existing tree.
             // Replacing its root as well performs a second reconciliation for
             // every drag event. Retain the latest environment/actions for release.
-            if inLiveResize { pendingContent = content }
+            if isInDesktopWindowResize { pendingContent = content }
             else {
                 pendingContent = nil
                 rootView = content
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let zoomEndObserver {
+                NotificationCenter.default.removeObserver(zoomEndObserver)
+                self.zoomEndObserver = nil
+            }
+            guard let window else { return }
+            zoomEndObserver = NotificationCenter.default.addObserver(
+                forName: .desktopWindowResizeDidEnd,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.flushPendingContent() }
             }
         }
 
@@ -81,6 +103,10 @@ struct DesktopNavigationTransition<Content: View>: NSViewRepresentable {
 
         override func viewDidEndLiveResize() {
             super.viewDidEndLiveResize()
+            flushPendingContent()
+        }
+
+        private func flushPendingContent() {
             if let pendingContent {
                 self.pendingContent = nil
                 rootView = pendingContent

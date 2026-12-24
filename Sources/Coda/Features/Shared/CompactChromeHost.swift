@@ -20,7 +20,9 @@ struct CompactChromeHost<Content: View, Chrome: View>: UIViewControllerRepresent
         controller.update(
             content: AnyView(content().environment(\.self, environment)
                 .onPreferenceChange(AppPageBackgroundKey.self, perform: onPageBackgroundChange)
-                .onPreferenceChange(AppPageColorSchemeKey.self, perform: onPageColorSchemeChange)),
+                .onPreferenceChange(AppPageColorSchemeKey.self) { chrome in
+                    if !chrome.isPending { onPageColorSchemeChange(chrome.scheme) }
+                }),
             chrome: AnyView(chrome().environment(\.self, environment).ignoresSafeArea()),
             height: chromeHeight
         )
@@ -113,7 +115,9 @@ struct WideChromeHost<Content: View, TopLeading: View, TopTrailing: View, Bottom
         controller.update(
             content: AnyView(content().environment(\.self, environment)
                 .onPreferenceChange(AppPageBackgroundKey.self, perform: onPageBackgroundChange)
-                .onPreferenceChange(AppPageColorSchemeKey.self, perform: onPageColorSchemeChange)),
+                .onPreferenceChange(AppPageColorSchemeKey.self) { chrome in
+                    if !chrome.isPending { onPageColorSchemeChange(chrome.scheme) }
+                }),
             topLeading: AnyView(topLeading().environment(\.self, environment)),
             topTrailing: AnyView(topTrailing().environment(\.self, environment)),
             bottom: AnyView(bottom().environment(\.self, environment).ignoresSafeArea()),

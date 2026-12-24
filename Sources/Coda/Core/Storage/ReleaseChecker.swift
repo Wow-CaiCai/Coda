@@ -5,7 +5,15 @@ import Foundation
 enum ReleaseChecker {
     enum UpdateError: LocalizedError {
         case noRelease
-        var errorDescription: String? { "Coda 暂无已发布版本，请稍后再检查更新。" }
+        case rateLimited
+        case server(Int)
+        var errorDescription: String? {
+            switch self {
+            case .noRelease: "Coda 暂无已发布版本，请稍后再检查更新。"
+            case .rateLimited: "GitHub 访问过于频繁，请稍后再检查更新。"
+            case .server(let code): "检查更新失败（GitHub 返回 \(code)），请稍后重试。"
+            }
+        }
     }
 
     struct Release {
@@ -31,7 +39,8 @@ enum ReleaseChecker {
     static func parseLatest(data: Data, response: URLResponse) throws -> Release {
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         if http.statusCode == 404 { throw UpdateError.noRelease }
-        guard (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+        if http.statusCode == 403 || http.statusCode == 429 { throw UpdateError.rateLimited }
+        guard (200..<300).contains(http.statusCode) else { throw UpdateError.server(http.statusCode) }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tag = obj["tag_name"] as? String,
               let html = obj["html_url"] as? String, let url = URL(string: html)

@@ -10,6 +10,9 @@ final class VocalModelManager: ObservableObject {
     /// Minimum free disk space required before importing or downloading (200 MB).
     nonisolated static let minimumFreeDiskBytes: Int64 = 200 * 1024 * 1024
 
+    /// Fixed GitHub release archive URL for the default vocal-separation model.
+    nonisolated static let defaultModelDownloadURLString = "https://github.com/zhay1/Coda-Public/releases/download/sing-model/Coda-Sing-Model.zip"
+
     enum State: Equatable {
         case notInstalled
         case downloading(progress: Double)
@@ -174,6 +177,11 @@ final class VocalModelManager: ObservableObject {
         }
     }
 
+    /// Downloads and installs the default vocal-separation model from the fixed GitHub release URL.
+    func downloadDefaultModel() {
+        downloadModel(from: Self.defaultModelDownloadURLString)
+    }
+
     /// Downloads a model archive (`.zip` / `.aar`) from a user-provided direct URL,
     /// optionally verifies SHA-256, extracts, compiles, and caches it.
     func downloadModel(from urlString: String, expectedSHA256: String? = nil) {
@@ -251,6 +259,7 @@ final class VocalModelManager: ObservableObject {
         SingModeController.shared.disableForModelRemoval()
         try? FileManager.default.removeItem(at: rootDirectory)
         VocalStemCache.clearAll()
+        SettingsManager.shared.vocalSeparationMemoryWarningDismissed = false
         state = .notInstalled
         SingModeController.shared.handleModelAvailabilityChanged()
     }

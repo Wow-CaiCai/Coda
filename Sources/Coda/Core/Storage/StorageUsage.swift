@@ -156,6 +156,12 @@ actor StorageUsageReader {
                 count(url)
             }
         }
+        // Account for downloaded or locally imported audio stored outside the
+        // app's default roots (e.g. a user-chosen macOS download directory or
+        // pinned non-migrated files) without scanning unrelated user files.
+        for file in audioFiles where FileManager.default.fileExists(atPath: file.url.path) {
+            count(file.url)
+        }
         snapshot.measuredAt = Date()
         return snapshot
     }

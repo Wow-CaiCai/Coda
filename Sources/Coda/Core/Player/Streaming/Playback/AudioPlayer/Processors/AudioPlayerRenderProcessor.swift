@@ -28,6 +28,13 @@ final class AudioPlayerRenderProcessor: NSObject {
     // Lock-free C11 atomic render slot bridging the real-time audio thread and VocalRingBuffer.
     private let vocalRenderSlot: OpaquePointer?
 
+    // Per-deck 10-band peaking biquad equalizer (Moumusic port).
+    private let userEqualizer: EqualizerBiquadProcessor
+
+    func applyUserEqualizer(_ state: EqualizerOutputState) {
+        userEqualizer.apply(state)
+    }
+
     func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
         if let slot = vocalRenderSlot {
             vocal_render_slot_set_buffer(slot, pointer)
@@ -55,6 +62,7 @@ final class AudioPlayerRenderProcessor: NSObject {
         self.rendererContext = rendererContext
         self.outputAudioFormat = outputAudioFormat
         self.vocalRenderSlot = vocal_render_slot_create()
+        self.userEqualizer = EqualizerBiquadProcessor(format: outputAudioFormat)
         let preallocChannels = max(Int(outputAudioFormat.mChannelsPerFrame), 2)
         self.seamLastSampleA = Array(repeating: 0, count: preallocChannels)
         self.seamDeclickOffset = Array(repeating: 0, count: preallocChannels)
@@ -539,6 +547,7 @@ final class AudioPlayerRenderProcessor: NSObject {
                 return 0
             }
         }
+        userEqualizer.process(bufferList: rendererContext.inOutAudioBufferList, frameCount: Int(inNumberFrames))
         applyGainRamp(to: rendererContext.inOutAudioBufferList[0].mBuffers, frameCount: Int(inNumberFrames))
         return status
     }

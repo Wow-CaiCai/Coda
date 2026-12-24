@@ -31,7 +31,7 @@ struct AggregateHomeView: View {
                     } else {
                         AggregateFeaturedRow(slots: slots, resetKey: providerKey)
                             .equatable()
-                            .pageSection(kind: "home-featured", estimatedHeight: 380)
+                            .pageSection(kind: "home-featured", estimatedHeight: 428)
                             .pageHeaderTopPadding(8)
                         // One flat list, one view per section: platforms that expand into a
                         // changing number of rows make the lazy stack lose track of its rows.
@@ -87,7 +87,11 @@ private struct AggregateFeaturedRow: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+        VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+            SectionHeader(title: "专属精选推荐")
+                .frame(maxWidth: .infinity, minHeight: HomeLayout.songHeaderHeight, alignment: .leading)
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .aboveHorizontalScroller()
             HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
                                        pageSize: 10, horizontalInset: phoneLayout.contentInset,
                                        spacing: Theme.Spacing.control,
@@ -606,11 +610,12 @@ private struct AggregateSongsPage: View {
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
         .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         #endif
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: page.title, tracks: tracks, isLoading: isLoading && error == nil, cover: nil, source: .none, context: nil)
-        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
+        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
         .musicLibraryNavigationTitle(page.title, enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -630,7 +635,8 @@ private struct AggregateSongsPage: View {
             filter: $filter, searchFocused: $searchFocused,
             searchPlaceholder: String(localized: "在推荐中搜索"),
             fullBleedArtwork: true,
-            showsInlineSearch: false
+            showsInlineSearch: false,
+            scrollBlurStyle: .album
         ) {
             PlaylistPrimaryActions(
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty, isSaving: false,

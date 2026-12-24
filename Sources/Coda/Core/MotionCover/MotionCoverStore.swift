@@ -31,6 +31,8 @@ final class MotionCoverStore {
     /// Network failures are only held for a while, and never saved.
     private var failures: [String: Date] = [:]
     private var inflight: [String: Task<URL?, Error>] = [:]
+    private var artistLogos: [String: URL?] = [:]
+    private var inflightArtistLogos: [String: Task<URL?, Never>] = [:]
     private var generation = 0
 
     init(
@@ -103,6 +105,27 @@ final class MotionCoverStore {
     func cached(forArtist name: String) -> URL? {
         guard let key = Self.artistKey(name: name) else { return nil }
         return cachedFile(forKey: key)
+    }
+
+    func cachedLogo(forArtist name: String) -> URL? {
+        guard let key = Self.artistKey(name: name), let stored = artistLogos[key] else { return nil }
+        return stored
+    }
+
+    /// Official Apple Music artist wordmark logo URL, cached in memory for the session.
+    func logo(forArtist name: String, aliases: [String] = []) async -> URL? {
+        guard let key = Self.artistKey(name: name) else { return nil }
+        if let stored = artistLogos[key] { return stored }
+        let allowsCellular = allowsCellularDownloads()
+        if !allowsCellular && isOnCellularNetwork() { return nil }
+        let task = inflightArtistLogos[key] ?? Task { [fetcher] in
+            try? await fetcher.findArtistLogo(name: name, aliases: aliases, allowsCellular: allowsCellular)
+        }
+        inflightArtistLogos[key] = task
+        defer { if inflightArtistLogos[key] == task { inflightArtistLogos[key] = nil } }
+        let result = await task.value
+        artistLogos[key] = result
+        return result
     }
 
     private func cachedFile(forKey key: String) -> URL? {
@@ -238,6 +261,9 @@ final class MotionCoverStore {
         generation += 1
         entries = [:]
         failures = [:]
+        artistLogos = [:]
+        inflightArtistLogos.values.forEach { $0.cancel() }
+        inflightArtistLogos = [:]
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -302,6 +328,10 @@ struct MotionCoverFetcher: Sendable {
 
     func findArtist(name: String, aliases: [String], allowsCellular: Bool = true) async throws -> MotionCoverMatcher.Outcome {
         try await matcher(allowsCellular: allowsCellular).findArtist(name: name, aliases: aliases)
+    }
+
+    func findArtistLogo(name: String, aliases: [String], allowsCellular: Bool = true) async throws -> URL? {
+        try await matcher(allowsCellular: allowsCellular).findArtistLogo(name: name, aliases: aliases)
     }
 
     private func matcher(allowsCellular: Bool) -> MotionCoverMatcher {

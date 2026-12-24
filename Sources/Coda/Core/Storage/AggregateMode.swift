@@ -71,21 +71,23 @@ final class AggregateMode: ObservableObject {
     }
 
     /// Moves `provider` to the top of the platform order and persists it.
-    func pinToTop(_ provider: MusicProvider) {
+    func pinToTop(_ provider: MusicProvider, notifyAccount: Bool = true) {
         guard order.first != provider else { return }
-        setOrder([provider] + order.filter { $0 != provider })
+        setOrder([provider] + order.filter { $0 != provider }, notifyAccount: notifyAccount)
     }
 
     /// Saves a new order. The default request context follows it on the next
     /// `adoptBase()`, so a drag does not switch sessions at every step.
-    func setOrder(_ providers: [MusicProvider]) {
+    func setOrder(_ providers: [MusicProvider], notifyAccount: Bool = true) {
         let next = Self.normalized(providers.map(\.rawValue))
         guard next != order else { return }
         order = next
         // Platforms not served now keep their saved place at the end.
         let absent = (defaults.stringArray(forKey: Self.orderKey) ?? []).filter { raw in !next.contains { $0.rawValue == raw } }
         defaults.set(next.map(\.rawValue) + absent, forKey: Self.orderKey)
-        account.objectWillChange.send()
+        if notifyAccount {
+            account.objectWillChange.send()
+        }
     }
 
     /// Sorts platforms by the user's order.

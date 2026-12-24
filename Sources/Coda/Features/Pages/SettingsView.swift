@@ -137,7 +137,7 @@ private struct AutoMixSettingsLink: View {
 
     var body: some View {
         SettingsPageLink(page: .autoMix, title: "歌曲过渡", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
-            Text(settings.gaplessPlaybackEnabled ? "无缝播放" : (settings.automixEnabled ? "AutoMix" : "已关闭"))
+            Text(settings.automixEnabled ? "AutoMix" : "已关闭")
         }
     }
 }
@@ -211,9 +211,10 @@ private struct GeneralSettingsPage: View {
                 Toggle("桌面歌词", isOn: $settings.showDesktopLyrics)
                 if settings.showDesktopLyrics {
                     Toggle("桌面歌词水平居中", isOn: $settings.desktopLyricsCentered)
+                    Toggle("锁定桌面歌词", isOn: $settings.desktopLyricsLocked)
                 }
             } footer: {
-                Text("在屏幕上悬浮显示当前歌词，可拖动调整位置")
+                Text("在屏幕上悬浮显示当前歌词，可拖动调整位置；锁定后鼠标将直接穿透，可在菜单栏、播放栏右键或此处解锁")
             }
         }
         .settingsPageTitle("外观")
@@ -267,6 +268,13 @@ private struct AudioAndCacheSettingsPage: View {
             PlaybackSourceModeSection()
 
             Section {
+                #if os(macOS)
+                Picker("默认播放音质", selection: $settings.wifiPlaybackQuality) {
+                    ForEach(PlaybackQualityLevel.allCases) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                #else
                 Picker("Wi-Fi 播放音质", selection: $settings.wifiPlaybackQuality) {
                     ForEach(PlaybackQualityLevel.allCases) { level in
                         Text(level.title).tag(level)
@@ -277,6 +285,7 @@ private struct AudioAndCacheSettingsPage: View {
                         Text(level.title).tag(level)
                     }
                 }
+                #endif
                 Toggle(isOn: $settings.preferSpatialAudio) {
                     Label("优先全景声", systemImage: "headphones")
                 }
@@ -284,11 +293,22 @@ private struct AudioAndCacheSettingsPage: View {
             } header: {
                 Text("播放音质")
             } footer: {
+                #if os(macOS)
+                Text("音源达不到期望音质时，自动选用可播放的最高音质。")
+                #else
                 Text("按当前网络环境自动选择期望音质；音源达不到期望音质时，自动选用可播放的最高音质。")
+                #endif
             }
 
-            #if os(iOS)
             Section {
+                #if os(macOS)
+                Picker("默认预缓存", selection: $settings.wifiPrefetchCount) {
+                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                    }
+                }
+                .disabled(!settings.enableAudioCache)
+                #else
                 Picker("Wi-Fi 预缓存", selection: $settings.wifiPrefetchCount) {
                     ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
                         Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
@@ -301,12 +321,16 @@ private struct AudioAndCacheSettingsPage: View {
                     }
                 }
                 .disabled(!settings.enableAudioCache)
+                #endif
             } header: {
                 Text("自动预缓存")
             } footer: {
+                #if os(macOS)
+                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存时不触发。")
+                #else
                 Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存或低电量模式下不触发。")
+                #endif
             }
-            #endif
         }
         .navigationTitle("音质与缓存")
     }
@@ -338,17 +362,35 @@ private struct StorageSettingsPage: View {
     @StateObject private var model = StorageSpaceModel()
     @State private var pendingDeletion: StorageItem?
     @State private var automaticLimitMB: Int?
+    #if os(macOS)
+    @StateObject private var directoryController = MacDownloadDirectoryController()
+    #endif
     @Environment(\.openDestination) private var openDestination
 
     var body: some View {
         SettingsPageForm {
             // On iPhone the sheet's openDestination closes settings first.
+            #if os(macOS)
+            StorageSpaceSections(model: model, pendingDeletion: $pendingDeletion,
+                                 automaticLimitMB: automaticLimitMB,
+                                 directoryController: directoryController) {
+                openDestination(.downloaded)
+            }
+            #else
             StorageSpaceSections(model: model, pendingDeletion: $pendingDeletion,
                                  automaticLimitMB: automaticLimitMB) {
                 openDestination(.downloaded)
             }
+            #endif
         }
-        .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion, automaticLimitMB: $automaticLimitMB)
+        #if os(macOS)
+        .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion,
+                          automaticLimitMB: $automaticLimitMB,
+                          directoryController: directoryController)
+        #else
+        .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion,
+                          automaticLimitMB: $automaticLimitMB)
+        #endif
         .settingsPageTitle("存储空间")
     }
 }

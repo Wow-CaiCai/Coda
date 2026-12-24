@@ -60,6 +60,7 @@ struct DailySongsView: View {
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
         .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         #endif
         .loadingCrossfade(isLoading)
@@ -67,7 +68,7 @@ struct DailySongsView: View {
                         cover: nil, source: .daily, context: .daily)
         // Applied to the content (not inside `.background`) so the artwork's
         // light/dark verdict also drives the foreground color scheme.
-        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
+        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
         .musicLibraryNavigationTitle(pageTitle,
                                      enabled: trackLayout.usesPanel)
         #if os(iOS)
@@ -93,7 +94,8 @@ struct DailySongsView: View {
             filter: $filter, searchFocused: $searchFocused,
             searchPlaceholder: String(localized: "在推荐中搜索"),
             fullBleedArtwork: true,
-            showsInlineSearch: false
+            showsInlineSearch: false,
+            scrollBlurStyle: .album
         ) {
             PlaylistPrimaryActions(
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty,

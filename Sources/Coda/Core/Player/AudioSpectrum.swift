@@ -369,6 +369,7 @@ private final class SpectrumStore: @unchecked Sendable {
             levels[i] = 0
         }
         _ = onsets.take(now: ProcessInfo.processInfo.systemUptime)
+        liveFlag.pointee = 0
     }
 
     // MARK: PCM input

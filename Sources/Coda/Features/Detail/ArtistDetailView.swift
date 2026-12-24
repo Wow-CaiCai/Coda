@@ -18,6 +18,7 @@ struct ArtistDetailView: View {
     @State private var authentication: String?
     #if os(iOS)
     @State private var motionCoverURL: URL?
+    @State private var artistLogoURL: URL?
     @ObservedObject private var settings = SettingsManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #endif
@@ -83,13 +84,21 @@ struct ArtistDetailView: View {
                 }
             }
         }
-        .modifier(DetailArtworkBackground(artworkURL: artist?.picUrl))
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
         #endif
         .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         .loadingCrossfade(artist == nil && isLoading)
+        #if os(iOS)
+        .musicLibraryArtworkBackground(artist?.picUrl, motionCoverURL: motionCoverEnabled ? motionCoverURL : nil)
+        #else
+        .musicLibraryArtworkBackground(artist?.picUrl)
+        #endif
         .musicLibraryNavigationTitle(artist?.name ?? String(localized: "歌手"), enabled: true)
+        #if os(macOS)
+        .preference(key: AppWindowTitleKey.self, value: artist?.name)
+        #endif
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -128,6 +137,20 @@ struct ArtistDetailView: View {
             let url = await MotionCoverStore.shared.video(forArtist: artist.name, aliases: artist.alias)
             guard !Task.isCancelled else { return }
             motionCoverURL = url
+        }
+        .task(id: "logo:\(artistID):\(artist?.name ?? "")") {
+            guard UIDevice.current.userInterfaceIdiom == .phone, usesPhoneHeader, let artist else {
+                artistLogoURL = nil
+                return
+            }
+            if let cached = MotionCoverStore.shared.cachedLogo(forArtist: artist.name) {
+                artistLogoURL = cached
+                return
+            }
+            artistLogoURL = nil
+            let url = await MotionCoverStore.shared.logo(forArtist: artist.name, aliases: artist.alias)
+            guard !Task.isCancelled else { return }
+            artistLogoURL = url
         }
         #endif
         .safeAreaInset(edge: .top) {
@@ -259,7 +282,7 @@ struct ArtistDetailView: View {
         PlaylistDetailHero(
             artworkURL: artist.picUrl,
             title: artist.name,
-            subtitle: artist.alias.isEmpty ? String(localized: "歌手") : artist.alias.joined(separator: " / "),
+            subtitle: String(localized: "歌手"),
             avatarURL: nil,
             metadataText: catalogText(artist),
             circularArtwork: true, showsAvatar: false, fullBleedArtwork: true,
@@ -269,7 +292,16 @@ struct ArtistDetailView: View {
                 #else
                 return nil
                 #endif
-            }()
+            }(),
+            titleLogoURL: {
+                #if os(iOS)
+                return usesPhoneHeader ? artistLogoURL : nil
+                #else
+                return nil
+                #endif
+            }(),
+            showsSubtitle: false,
+            scrollBlurStyle: .artist
         ) {
             detailActions(artist)
         }

@@ -3,20 +3,15 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Reserves the 44×44 horizontal slot beside Romaji / Translation buttons when the
-/// Sing control is enabled in Labs, without making `NowPlayingView` observe high-frequency
+/// Reserves the 44×44 horizontal slot beside Romaji / Translation buttons for the
+/// always-visible Sing control, without making `NowPlayingView` observe high-frequency
 /// slider updates.
 struct SingControlLayoutSpacer: View {
-    @ObservedObject private var settings = SettingsManager.shared
-    @ObservedObject private var modelManager = VocalModelManager.shared
-
     var body: some View {
-        if settings.vocalSeparationEnabled && modelManager.isReady {
-            Color.clear
-                .frame(width: 44, height: 44)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
+        Color.clear
+            .frame(width: 44, height: 44)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -43,6 +38,25 @@ struct AppleMusicSingControl: View {
     var controlsAnimation: Animation? = nil
     /// Reports active slider drag only when controls are expanded so auto-hide pauses while dragging.
     var onInteractionActiveChange: ((Bool) -> Void)? = nil
+    /// Navigates to Settings → Labs so the user can download or import the vocal-separation model.
+    var onOpenLabsSettings: (() -> Void)? = nil
+
+    private enum SingAlertKind {
+        case modelRequired
+        case memoryWarning
+        case trackNotCached
+
+        var title: String {
+            switch self {
+            case .modelRequired:
+                return String(localized: "需要导入人声分离模型")
+            case .memoryWarning:
+                return String(localized: "开启实时人声分离")
+            case .trackNotCached:
+                return String(localized: "暂不可用")
+            }
+        }
+    }
 
     @ObservedObject private var controller = SingModeController.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -54,6 +68,7 @@ struct AppleMusicSingControl: View {
     @State private var sparklePulse: Bool = false
     @State private var micMotionTask: Task<Void, Never>?
     @State private var exitedWhileDocked: Bool = false
+    @State private var activeAlert: SingAlertKind?
 
     private let buttonSize: CGFloat = 44
     /// Visual bottom inset matching `iPadPanelButton`'s `Circle().padding(3)` baseline.
@@ -63,65 +78,102 @@ struct AppleMusicSingControl: View {
     private let capsuleHeight: CGFloat = 114
 
     var body: some View {
-        if controller.isControlVisible {
-            let isExpanded = controller.isSliderVisible
-            let staysDockedAtBottom = controlsCollapsed && isExpanded
-            let hiddenWithControls = controlsCollapsed && !isExpanded
-            let containerOffsetY: CGFloat = {
-                if staysDockedAtBottom { return dockedOffsetY }
-                if hiddenWithControls {
-                    return exitedWhileDocked ? dockedOffsetY + 8 : 64
-                }
-                return expandedOffsetY
-            }()
-            let containerScale: CGFloat = hiddenWithControls
-                ? (exitedWhileDocked ? 0.94 : 0.82)
-                : 1.0
-
-            ZStack(alignment: .bottom) {
-                morphingCapsuleVisual(isExpanded: isExpanded)
-                    .allowsHitTesting(false)
-
-                if isExpanded {
-                    expandedSliderHitLayer
-                } else {
-                    collapsedButtonHitLayer
-                }
+        let isExpanded = controller.isSliderVisible
+        let staysDockedAtBottom = controlsCollapsed && isExpanded
+        let hiddenWithControls = controlsCollapsed && !isExpanded
+        let containerOffsetY: CGFloat = {
+            if staysDockedAtBottom { return dockedOffsetY }
+            if hiddenWithControls {
+                return exitedWhileDocked ? dockedOffsetY + 8 : 64
             }
-            .frame(width: buttonSize, height: buttonSize, alignment: .bottom)
-            .offset(y: containerOffsetY)
-            .scaleEffect(containerScale)
-            .opacity(hiddenWithControls ? 0 : 1)
-            .allowsHitTesting(!hiddenWithControls)
-            .accessibilityHidden(hiddenWithControls)
-            .animation(
-                reduceMotion
-                    ? nil
-                    : (isExpanded
-                        ? .spring(response: 0.34, dampingFraction: 0.78)
-                        : .spring(response: 0.26, dampingFraction: 0.94)),
-                value: isExpanded
-            )
-            .animation(controlsAnimation, value: controlsCollapsed)
-            .onChange(of: controlsCollapsed) { collapsed in
-                if !collapsed {
-                    exitedWhileDocked = false
-                }
-            }
-            .onChange(of: isExpanded) { expanded in
-                if expanded {
-                    exitedWhileDocked = false
-                } else if controlsCollapsed {
-                    exitedWhileDocked = true
-                }
+            return expandedOffsetY
+        }()
+        let containerScale: CGFloat = hiddenWithControls
+            ? (exitedWhileDocked ? 0.94 : 0.82)
+            : 1.0
+
+        ZStack(alignment: .bottom) {
+            morphingCapsuleVisual(isExpanded: isExpanded)
+                .allowsHitTesting(false)
+
+            if isExpanded {
+                expandedSliderHitLayer
+            } else {
+                collapsedButtonHitLayer
             }
         }
+        .frame(width: buttonSize, height: buttonSize, alignment: .bottom)
+        .offset(y: containerOffsetY)
+        .scaleEffect(containerScale)
+        .opacity(hiddenWithControls ? 0 : 1)
+        .allowsHitTesting(!hiddenWithControls)
+        .accessibilityHidden(hiddenWithControls)
+        .animation(
+            reduceMotion
+                ? nil
+                : (isExpanded
+                    ? .spring(response: 0.34, dampingFraction: 0.78)
+                    : .spring(response: 0.26, dampingFraction: 0.94)),
+            value: isExpanded
+        )
+        .animation(controlsAnimation, value: controlsCollapsed)
+        .onChange(of: controlsCollapsed) { collapsed in
+            if !collapsed, exitedWhileDocked {
+                exitedWhileDocked = false
+            }
+        }
+        .onChange(of: isExpanded) { expanded in
+            if expanded {
+                if exitedWhileDocked { exitedWhileDocked = false }
+            } else if controlsCollapsed, !exitedWhileDocked {
+                exitedWhileDocked = true
+            }
+        }
+        .alert(
+            activeAlert?.title ?? "",
+            isPresented: Binding(
+                get: { activeAlert != nil },
+                set: { if !$0 { activeAlert = nil } }
+            ),
+            presenting: activeAlert
+        ) { kind in
+            switch kind {
+            case .modelRequired:
+                Button("去导入模型") {
+                    onOpenLabsSettings?()
+                }
+                Button("取消", role: .cancel) {}
+
+            case .memoryWarning:
+                Button("开启") {
+                    activateSingMode()
+                }
+                Button("取消") {}
+                Button("不再提示") {
+                    SettingsManager.shared.vocalSeparationMemoryWarningDismissed = true
+                    activateSingMode()
+                }
+
+            case .trackNotCached:
+                Button("好", role: .cancel) {}
+            }
+        } message: { kind in
+            switch kind {
+            case .modelRequired:
+                Text("使用人声分离需要先导入模型。开启该功能会增加运行内存占用，关闭 K 歌后将自动释放。")
+            case .memoryWarning:
+                Text("开启人声分离会加载本地模型并增加运行内存占用，关闭 K 歌后将自动释放。")
+            case .trackNotCached:
+                Text("仅支持已下载或已缓存歌曲")
+            }
+        }
+        .tint(.primary)
     }
 
     // MARK: - Persistent Morphing Capsule Visual (38 × 38 ↔ 38 × 114)
 
     private func morphingCapsuleVisual(isExpanded: Bool) -> some View {
-        let isCached = controller.isCurrentTrackCached
+        let isAvailable = controller.isModelReady && controller.isCurrentTrackCached
         let isDragging = controller.isDraggingSlider
         let fillFraction = CGFloat(min(max(controller.sliderValue, 0), 1))
         let currentHeight = isExpanded ? capsuleHeight : capsuleWidth
@@ -129,7 +181,7 @@ struct AppleMusicSingControl: View {
         let micOnWhite = isExpanded && fillFraction > 0.18
         let micColor: Color = isExpanded
             ? (micOnWhite ? Color.black.opacity(0.86) : Color.white)
-            : Color.white.opacity(isCached ? 0.72 : 0.28)
+            : Color.white.opacity(isAvailable ? 0.72 : 0.28)
         let micScale: CGFloat = isExpanded
             ? (isDragging ? (0.94 + 0.12 * fillFraction) : (sparklePulse ? 1.06 : 1.0))
             : 1.0
@@ -189,12 +241,12 @@ struct AppleMusicSingControl: View {
     // MARK: - Interactive Hit Layers (iOS 16 Finger-Safe)
 
     private var collapsedButtonHitLayer: some View {
+        let isModelReady = controller.isModelReady
         let isCached = controller.isCurrentTrackCached
 
         return Button {
             triggerLightHaptic()
-            controller.toggleSingMode()
-            playOpenMicMotion()
+            handleCollapsedMicTap()
             if !controlsCollapsed {
                 onInteractionActiveChange?(false)
             }
@@ -205,11 +257,31 @@ struct AppleMusicSingControl: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .disabled(!isCached)
         .accessibilityLabel("人声调节")
-        .accessibilityValue(isCached ? "已关闭" : "未缓存不可用")
-        .accessibilityHint(isCached ? "点按开启唱歌模式并展开人声音量条" : "仅支持已下载或已缓存歌曲")
+        .accessibilityValue(!isModelReady ? "未导入模型" : (isCached ? "已关闭" : "未缓存不可用"))
+        .accessibilityHint(!isModelReady ? "点按查看导入人声分离模型提示" : (isCached ? "点按开启唱歌模式并展开人声音量条" : "仅支持已下载或已缓存歌曲"))
         .accessibilityIdentifier("appleMusicSingButton")
+    }
+
+    private func handleCollapsedMicTap() {
+        guard controller.isModelReady else {
+            activeAlert = .modelRequired
+            return
+        }
+        guard controller.isCurrentTrackCached else {
+            activeAlert = .trackNotCached
+            return
+        }
+        if !controller.isSingModeEnabled && !SettingsManager.shared.vocalSeparationMemoryWarningDismissed {
+            activeAlert = .memoryWarning
+            return
+        }
+        activateSingMode()
+    }
+
+    private func activateSingMode() {
+        controller.toggleSingMode()
+        playOpenMicMotion()
     }
 
     private var expandedSliderHitLayer: some View {
@@ -261,6 +333,13 @@ struct AppleMusicSingControl: View {
                     }
             )
             .padding(.bottom, visualBottomInset)
+            .trackpadScrollAdjust { delta in
+                // Clamp just under the drag-to-exit threshold so scrolling never
+                // accidentally dismisses Sing mode while fine-tuning vocals.
+                let next = min(0.95, max(0, controller.sliderValue + Double(delta)))
+                controller.sliderValue = next
+                return true
+            }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("人声音量")
             .accessibilityValue("\(Int((controller.sliderValue * 100).rounded()))%")

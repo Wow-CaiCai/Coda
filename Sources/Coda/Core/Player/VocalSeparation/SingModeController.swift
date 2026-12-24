@@ -6,6 +6,61 @@ import Foundation
 import UIKit
 #endif
 
+/// Serializes `MLModel` loading and holds at most one compiled vocal-separation
+/// model instance process-wide so rapid track skips never load duplicate 350–500 MB
+/// CoreML/ANE workspaces in parallel.
+private actor VocalModelStore {
+    private var loadedURL: URL?
+    private var loadedModel: MLModel?
+    private var inflightURL: URL?
+    private var inflightTask: Task<MLModel, Error>?
+
+    func model(for compiledURL: URL) async throws -> MLModel {
+        if loadedURL == compiledURL, let loadedModel {
+            return loadedModel
+        }
+        if inflightURL == compiledURL, let inflightTask {
+            return try await inflightTask.value
+        }
+        // Release any previous model before loading a different URL.
+        loadedModel = nil
+        loadedURL = nil
+        let previousTask = inflightTask
+        inflightURL = compiledURL
+        let task = Task.detached(priority: .userInitiated) { () throws -> MLModel in
+            _ = try? await previousTask?.value
+            // Strictly CPU + Neural Engine: NEVER GPU (prevents iOS background crash
+            // kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted).
+            let config = MLModelConfiguration()
+            config.computeUnits = .cpuAndNeuralEngine
+            return try MLModel(contentsOf: compiledURL, configuration: config)
+        }
+        inflightTask = task
+        do {
+            let model = try await task.value
+            if inflightURL == compiledURL {
+                loadedURL = compiledURL
+                loadedModel = model
+                inflightTask = nil
+                inflightURL = nil
+            }
+            return model
+        } catch {
+            if inflightURL == compiledURL {
+                inflightTask = nil
+                inflightURL = nil
+            }
+            throw error
+        }
+    }
+
+    func evict(unlessMatching url: URL? = nil) {
+        if let url, loadedURL == url { return }
+        loadedModel = nil
+        loadedURL = nil
+    }
+}
+
 /// Coordinates Apple Music Sing-style vocal separation state across the UI,
 /// `VocalModelManager`, `VocalSeparationPipeline`, and `PlayerService`.
 /// Compatible with iOS 16+ / macOS 15+ via `ObservableObject`.
@@ -25,9 +80,11 @@ final class SingModeController: ObservableObject {
     }
 
     /// Whether the user has toggled Apple Music Sing mode ON. Persists across cached track changes.
+    /// Turning Sing mode ON/OFF directly controls the real-time vocal separation feature lifecycle.
     @Published var isSingModeEnabled: Bool = false {
         didSet {
             guard oldValue != isSingModeEnabled else { return }
+            RunLog.setting("实时人声分离", oldValue, isSingModeEnabled)
             if isSingModeEnabled {
                 activateForCurrentTrack(isColdStart: true)
             } else {
@@ -59,15 +116,15 @@ final class SingModeController: ObservableObject {
     /// True only when the current track has a complete local downloaded or cached file on disk.
     @Published private(set) var isCurrentTrackCached: Bool = false
 
-    /// Visible in Now Playing lyrics view only when the Labs toggle is enabled AND a model is ready.
-    var isControlVisible: Bool {
-        SettingsManager.shared.vocalSeparationEnabled && VocalModelManager.shared.isReady
+    /// Whether an on-device vocal-separation model is installed and compiled.
+    var isModelReady: Bool {
+        VocalModelManager.shared.isReady
     }
 
     /// In Apple Music Sing, the vertical slider is visible directly above the mic button whenever
-    /// Sing mode is ON and the current track is locally cached/downloaded.
+    /// Sing mode is ON, a model is installed, and the current track is locally cached/downloaded.
     var isSliderVisible: Bool {
-        isSingModeEnabled && isCurrentTrackCached
+        isSingModeEnabled && isModelReady && isCurrentTrackCached
     }
 
     /// URL of the currently playing song's active stem cache file (spared when clearing temporary files).
@@ -81,13 +138,15 @@ final class SingModeController: ObservableObject {
     private var activationToken: UInt64 = 0
     private var activationTask: Task<Void, Never>?
 
-    /// Cached compiled CoreML model reused across track changes and quick ON/OFF toggles
-    /// to avoid paying repeated ANE weight-mapping overhead (~200-500ms).
-    private var cachedModelURL: URL?
-    private var cachedModel: MLModel?
+    /// Serialized, single-instance CoreML model cache reused across track changes so
+    /// rapid skips never overlap multiple `MLModel` loads or thrash ANE workspaces.
+    private let modelStore = VocalModelStore()
+    private var idleEvictionTask: Task<Void, Never>?
     #if os(iOS)
     private var memoryWarningObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
+    #else
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     #endif
 
     private init() {
@@ -116,6 +175,18 @@ final class SingModeController: ObservableObject {
                 }
             }
         }
+        #else
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if !self.isSingModeEnabled || self.pipeline == nil || self.pipeline?.isUsingCompletedCache == true {
+                    self.evictCachedModel()
+                }
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
         #endif
     }
 
@@ -139,7 +210,7 @@ final class SingModeController: ObservableObject {
     /// Apple Music Sing mic button action: toggles ON/OFF (only enabled on cached/downloaded tracks).
     /// Resets vocal level to the default karaoke balance (`0.25`) if it was previously dragged to 100% to exit.
     func toggleSingMode() {
-        guard isControlVisible, isCurrentTrackCached else { return }
+        guard isModelReady, isCurrentTrackCached else { return }
         if !isSingModeEnabled {
             if sliderValue >= 0.90 {
                 sliderValue = 0.25
@@ -158,13 +229,12 @@ final class SingModeController: ObservableObject {
         isSingModeEnabled = false
     }
 
-    /// Called by `SettingsManager` when the Labs toggle changes or by `VocalModelManager` when model state changes.
+    /// Called by `VocalModelManager` when model state changes.
     func handleModelAvailabilityChanged() {
-        if cachedModelURL != VocalModelManager.shared.compiledModelURL {
-            evictCachedModel()
-        }
+        let currentURL = VocalModelManager.shared.compiledModelURL
+        Task { await modelStore.evict(unlessMatching: currentURL) }
         objectWillChange.send()
-        if !isControlVisible {
+        if !isModelReady {
             if isSingModeEnabled {
                 isSingModeEnabled = false
             } else {
@@ -181,8 +251,23 @@ final class SingModeController: ObservableObject {
     }
 
     private func evictCachedModel() {
-        cachedModel = nil
-        cachedModelURL = nil
+        idleEvictionTask?.cancel()
+        idleEvictionTask = nil
+        let store = modelStore
+        Task { await store.evict() }
+    }
+
+    /// Releases the CoreML model + ANE/Espresso workspace once Sing mode is turned off,
+    /// playback stops, or a completed-cache track finishes precomputing.
+    private func scheduleIdleModelEviction(after delay: Duration = .seconds(5)) {
+        idleEvictionTask?.cancel()
+        idleEvictionTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            if !self.isSingModeEnabled || self.pipeline == nil || self.pipeline?.isUsingCompletedCache == true {
+                self.evictCachedModel()
+            }
+        }
     }
 
     // MARK: - PlayerService Lifecycle Hooks
@@ -190,18 +275,19 @@ final class SingModeController: ObservableObject {
     func handleTrackChanged() {
         teardownPipeline(clearUserIntent: false)
         refreshCurrentTrackAvailability()
-        guard isSingModeEnabled, isControlVisible else { return }
+        guard isSingModeEnabled, isModelReady else { return }
         activateForCurrentTrack(isColdStart: false)
     }
 
     func handlePlaybackStoppedOrCleared() {
         teardownPipeline(clearUserIntent: false)
         refreshCurrentTrackAvailability()
+        scheduleIdleModelEviction()
     }
 
     func handleLocalCacheCompleted(fileURL: URL) {
         refreshCurrentTrackAvailability()
-        guard isSingModeEnabled, isControlVisible else { return }
+        guard isSingModeEnabled, isModelReady else { return }
         guard pipeline == nil || activeSourceURL != fileURL else { return }
         activate(withLocalFileURL: fileURL, isColdStart: true)
     }
@@ -237,7 +323,7 @@ final class SingModeController: ObservableObject {
 
     private func activateForCurrentTrack(isColdStart: Bool) {
         refreshCurrentTrackAvailability()
-        guard isControlVisible, let player = playerService else {
+        guard isModelReady, let player = playerService else {
             teardownPipeline(clearUserIntent: false)
             return
         }
@@ -262,6 +348,8 @@ final class SingModeController: ObservableObject {
         player.cancelAutoMixForVocalSeparation()
         AudioOutputLatency.refreshAsync()
 
+        idleEvictionTask?.cancel()
+        idleEvictionTask = nil
         teardownPipeline(clearUserIntent: false)
         status = .preparing
 
@@ -270,7 +358,7 @@ final class SingModeController: ObservableObject {
         let outputRate = player.activeOutputSampleRate
         let currentFrame = player.activePlayedFrames
         let initialGain = Self.linearGain(forSliderValue: sliderValue)
-        let reusableModel: MLModel? = (cachedModelURL == compiledURL) ? cachedModel : nil
+        let store = modelStore
 
         activationTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -283,14 +371,8 @@ final class SingModeController: ObservableObject {
                 if hasCompletedCache {
                     // Whole-track stem cache already exists on disk: skip loading CoreML weights.
                     modelToUse = nil
-                } else if let reusableModel {
-                    modelToUse = reusableModel
                 } else {
-                    // Strictly CPU + Neural Engine: NEVER GPU (prevents iOS background crash
-                    // kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted).
-                    let config = MLModelConfiguration()
-                    config.computeUnits = .cpuAndNeuralEngine
-                    modelToUse = try MLModel(contentsOf: compiledURL, configuration: config)
+                    modelToUse = try await store.model(for: compiledURL)
                 }
 
                 try Task.checkCancellation()
@@ -308,14 +390,7 @@ final class SingModeController: ObservableObject {
                 } catch VocalSeparationPipeline.PipelineError.failedToLoadModel(_) where hasCompletedCache && resolvedModel == nil {
                     try Task.checkCancellation()
                     // Rare fallback if header check passed but totalFrames changed on disk.
-                    let fallbackModel: MLModel
-                    if let reusableModel {
-                        fallbackModel = reusableModel
-                    } else {
-                        let config = MLModelConfiguration()
-                        config.computeUnits = .cpuAndNeuralEngine
-                        fallbackModel = try MLModel(contentsOf: compiledURL, configuration: config)
-                    }
+                    let fallbackModel = try await store.model(for: compiledURL)
                     try Task.checkCancellation()
                     resolvedModel = fallbackModel
                     newPipeline = try VocalSeparationPipeline(
@@ -327,21 +402,17 @@ final class SingModeController: ObservableObject {
                     )
                 }
 
-                let modelToCache = resolvedModel
+                let hadLoadedModel = resolvedModel != nil
                 await MainActor.run { [weak self] in
                     guard let self,
                           self.activationToken == token,
                           self.isSingModeEnabled,
-                          self.isControlVisible,
+                          self.isModelReady,
                           self.playerService?.currentCompleteLocalAudioURL == fileURL else {
                         newPipeline.stop()
                         return
                     }
 
-                    if let modelToCache {
-                        self.cachedModelURL = compiledURL
-                        self.cachedModel = modelToCache
-                    }
                     self.activationTask = nil
 
                     newPipeline.onStatusChange = { [weak self] isActive, errorMessage in
@@ -354,12 +425,24 @@ final class SingModeController: ObservableObject {
                             }
                         }
                     }
+                    newPipeline.onModelReleased = { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.pipeline === newPipeline else { return }
+                            // Keep a short window to reuse the model across rapid track skips,
+                            // then release the ~300 MB CoreML/ANE workspace while the rest of
+                            // the song streams from its completed disk stem cache.
+                            self.scheduleIdleModelEviction(after: self.isSingModeEnabled ? .seconds(8) : .seconds(3))
+                        }
+                    }
                     self.pipeline = newPipeline
                     self.activeSourceURL = fileURL
                     self.playerService?.attachVocalRingBuffer(newPipeline.rawRingBufferPointer)
                     let liveFrame = self.playerService?.activePlayedFrames ?? currentFrame
                     // Always calibrate encoder delay on mid-song start so AudioPlayer & AVAudioFile align 0-sample.
                     newPipeline.start(fromStreamFrame: liveFrame, isColdStart: isColdStart || liveFrame > 0)
+                    if !hadLoadedModel, newPipeline.isUsingCompletedCache {
+                        self.scheduleIdleModelEviction(after: self.isSingModeEnabled ? .seconds(8) : .seconds(3))
+                    }
                 }
             } catch is CancellationError {
                 return
@@ -394,6 +477,9 @@ final class SingModeController: ObservableObject {
         activeSourceURL = nil
         if clearUserIntent || !isSingModeEnabled {
             status = .inactive
+        }
+        if !isSingModeEnabled {
+            scheduleIdleModelEviction(after: .seconds(3))
         }
     }
 }

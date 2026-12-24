@@ -206,6 +206,9 @@ private struct ExploreCategoryShelf: View {
                 Text("暂无歌单")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 120)
+            } else if model.items.isEmpty {
+                HorizontalCardLoadingColumn(rows: rows, width: cardWidth, cornerRadius: cornerRadius)
+                    .padding(.horizontal, phoneLayout.contentInset)
             } else {
                 HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth, rows: rows) { item in
                     NavigationLink(value: Destination.playlist(item.playlist.id)) {

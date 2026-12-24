@@ -8,14 +8,43 @@ struct AppPageBackgroundKey: PreferenceKey {
     }
 }
 
+/// Atomic page chrome color scheme reported by the active page.
+/// Keeping `scheme` and `isPending` in one preference avoids SwiftUI
+/// callback-order races between separate `.onPreferenceChange` modifiers.
+struct AppPageChromeScheme: Equatable {
+    var scheme: ColorScheme?
+    var isPending: Bool = false
+
+    static let none = AppPageChromeScheme(scheme: nil, isPending: false)
+}
+
 /// The active page's resolved foreground color scheme (e.g. `.dark` over a dark
-/// artwork backdrop in Light Mode) so floating pre-iOS 26 chrome matches it.
+/// artwork backdrop in Light Mode) together with whether sampling is still in flight.
 struct AppPageColorSchemeKey: PreferenceKey {
-    static var defaultValue: ColorScheme?
-    static func reduce(value: inout ColorScheme?, nextValue: () -> ColorScheme?) {
-        value = nextValue() ?? value
+    static var defaultValue: AppPageChromeScheme = .none
+    static func reduce(value: inout AppPageChromeScheme, nextValue: () -> AppPageChromeScheme) {
+        let next = nextValue()
+        if next.isPending {
+            value.isPending = true
+        }
+        if let scheme = next.scheme {
+            value.scheme = scheme
+        }
     }
 }
+
+#if os(macOS)
+/// Live detail title (playlist / album / artist name once loaded) reported from
+/// the active navigation stack so `NSWindow.title` and Dock minimized tooltips stay in sync.
+struct AppWindowTitleKey: PreferenceKey {
+    static var defaultValue: String?
+    static func reduce(value: inout String?, nextValue: () -> String?) {
+        if let next = nextValue(), !next.isEmpty {
+            value = next
+        }
+    }
+}
+#endif
 
 private struct AppMainTitleBoundsKey: PreferenceKey {
     static var defaultValue: Anchor<CGRect>?
@@ -210,11 +239,14 @@ private struct AppNavigationBarBackground: ViewModifier {
     @State private var mainTitleHidden: Bool?
     @State private var pageBackground: Color?
     @State private var pageColorScheme: ColorScheme?
+    @State private var latestPageBackground: Color?
+    @State private var pagePalettePending = false
     var phoneLayout = PhonePageLayout()
     @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
     #if os(macOS)
     @ObservedObject private var player = PlayerChromeState.shared
     #endif
+
     func body(content: Content) -> some View {
         titleTracking(content)
             #if os(iOS)
@@ -235,11 +267,34 @@ private struct AppNavigationBarBackground: ViewModifier {
                 }
             }
             #endif
-            .onPreferenceChange(AppPageBackgroundKey.self) { pageBackground = $0 }
-            .onPreferenceChange(AppPageColorSchemeKey.self) { pageColorScheme = $0 }
+            .onPreferenceChange(AppPageBackgroundKey.self) { background in
+                latestPageBackground = background
+                if !pagePalettePending { pageBackground = background }
+            }
+            .onPreferenceChange(AppPageColorSchemeKey.self) { chrome in
+                pagePalettePending = chrome.isPending
+                if !chrome.isPending {
+                    pageBackground = latestPageBackground
+                    pageColorScheme = chrome.scheme
+                }
+            }
     }
 
+    @ViewBuilder
     private func titleTracking(_ content: Content) -> some View {
+        #if os(macOS)
+        if !phoneLayout.isEnabled {
+            content
+                .environment(\.appMainTitleHidden, false)
+        } else {
+            trackedTitleContent(content)
+        }
+        #else
+        trackedTitleContent(content)
+        #endif
+    }
+
+    private func trackedTitleContent(_ content: Content) -> some View {
         content
             .environment(\.appMainTitleHidden, mainTitleHidden ?? false)
             .backgroundPreferenceValue(AppMainTitleBoundsKey.self) { anchor in
@@ -308,6 +363,18 @@ private final class NavigationGlassController: UIViewController {
     var dark = false
     var reduceTransparency = false
 
+    private struct AppliedState: Equatable {
+        let dark: Bool
+        let reduceTransparency: Bool
+        let userInterfaceStyle: UIUserInterfaceStyle
+        let backgroundRGBA: String?
+        let targetID: ObjectIdentifier
+    }
+
+    private static var lightHighlightImage: UIImage?
+    private static var darkHighlightImage: UIImage?
+    private var lastApplied: AppliedState?
+
     override func loadView() {
         view = UIView()
         view.isUserInteractionEnabled = false
@@ -340,6 +407,21 @@ private final class NavigationGlassController: UIViewController {
         // appearance will apply its own environment without recoloring another tab.
         guard isViewLoaded, view.window != nil,
               let bar = navigationController?.navigationBar else { return }
+
+        let targetObject: AnyObject = navigationOwner?.navigationItem ?? bar
+        let rgbaKey: String? = reduceTransparency
+            ? Self.rgbaSignature(of: pageBackground, traitCollection: traitCollection)
+            : nil
+        let nextState = AppliedState(
+            dark: dark,
+            reduceTransparency: reduceTransparency,
+            userInterfaceStyle: traitCollection.userInterfaceStyle,
+            backgroundRGBA: rgbaKey,
+            targetID: ObjectIdentifier(targetObject)
+        )
+        guard nextState != lastApplied else { return }
+        lastApplied = nextState
+
         let appearance = UINavigationBarAppearance()
         appearance.configureWithTransparentBackground()
         if reduceTransparency {
@@ -349,7 +431,7 @@ private final class NavigationGlassController: UIViewController {
                 ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight)
             appearance.backgroundColor = (dark ? UIColor.black : .white)
                 .withAlphaComponent(GlassSurfaceStyle.faceOpacity(dark: dark))
-            appearance.backgroundImage = faceHighlight()
+            appearance.backgroundImage = Self.cachedFaceHighlight(dark: dark)
             appearance.shadowColor = UIColor.white.withAlphaComponent(
                 GlassSurfaceStyle.highlightOpacity(dark: dark) * 0.35)
         }
@@ -374,11 +456,21 @@ private final class NavigationGlassController: UIViewController {
         }
     }
 
-    private func faceHighlight() -> UIImage {
+    private static func rgbaSignature(of color: UIColor?, traitCollection: UITraitCollection) -> String? {
+        guard let color else { return nil }
+        let resolved = color.resolvedColor(with: traitCollection)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard resolved.getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
+        return "\(Int((r * 255).rounded())):\(Int((g * 255).rounded())):\(Int((b * 255).rounded())):\(Int((a * 255).rounded()))"
+    }
+
+    private static func cachedFaceHighlight(dark: Bool) -> UIImage {
+        if dark, let cached = darkHighlightImage { return cached }
+        if !dark, let cached = lightHighlightImage { return cached }
         let size = CGSize(width: 2, height: 128)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        return UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { renderer in
             let colors = [UIColor.white.withAlphaComponent(dark ? 0.07 : 0.18).cgColor,
                           UIColor.white.withAlphaComponent(0.01).cgColor,
                           UIColor.black.withAlphaComponent(dark ? 0.06 : 0.02).cgColor]
@@ -388,6 +480,8 @@ private final class NavigationGlassController: UIViewController {
                     end: CGPoint(x: 0, y: size.height), options: [])
             }
         }.resizableImage(withCapInsets: .zero, resizingMode: .stretch)
+        if dark { darkHighlightImage = image } else { lightHighlightImage = image }
+        return image
     }
 }
 

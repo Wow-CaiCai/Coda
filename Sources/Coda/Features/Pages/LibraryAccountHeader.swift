@@ -21,25 +21,36 @@ extension LibraryAccountEntry {
         }
     }
 
-    #if os(iOS)
     /// Returns the active primary platform's avatar URL, falling back to the first signed-in entry.
     static func activeAvatarURL(in entries: [LibraryAccountEntry], activeProvider: MusicProvider) -> String? {
         entries.first(where: { $0.provider == activeProvider })?.avatarURL ?? entries.first?.avatarURL
     }
 
+    @MainActor private static var pendingSwitchTask: Task<Void, Never>?
+
     /// Switches the global primary platform to `provider` and pins it to the top
     /// of the platform order (matching Settings' account order).
+    /// Deferred past the avatar spring animation so local UI glides at 60/120 fps
+    /// before Keychain I/O, session switching, and multi-tab invalidation run.
     @MainActor static func switchPrimaryProvider(_ provider: MusicProvider) {
-        let mode = AggregateMode.shared
-        mode.pinToTop(provider)
-        let account = AccountStore.shared
-        guard provider != account.provider, let item = mode.account(of: provider) else { return }
-        Task {
+        pendingSwitchTask?.cancel()
+        pendingSwitchTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(280))
+            guard !Task.isCancelled else { return }
+            let mode = AggregateMode.shared
+            let account = AccountStore.shared
+            let needsPin = mode.providers.first != provider
+            let item = provider != account.provider ? mode.account(of: provider) : nil
+            if needsPin {
+                // Skip the intermediate account notification when `makeBase` is
+                // immediately going to publish the session switch anyway.
+                mode.pinToTop(provider, notifyAccount: item == nil)
+            }
+            guard let item else { return }
             do { try await MusicAccountManager.shared.makeBase(item) }
             catch { ToastCenter.shared.show(error.localizedDescription) }
         }
     }
-    #endif
 }
 
 /// A shortcut beyond the primary buttons: a labeled capsule where the
@@ -68,7 +79,6 @@ struct LibraryAccountHeader: View {
     /// Shortcuts that sit behind "more" where the row is narrow.
     let extras: [LibraryShortcut]
 
-    #if os(iOS)
     /// Current global primary platform, kept front-and-center in the avatar stack.
     var activeProvider: MusicProvider? = nil
     /// Switches the global primary platform when the user picks an avatar.
@@ -76,22 +86,19 @@ struct LibraryAccountHeader: View {
     /// Opens the aggregated 「我喜欢的音乐」 page.
     var onLiked: (() -> Void)? = nil
     var hasLiked: Bool = true
-    /// Shortcuts that always stay inside the trailing `...` menu on iPad wide (e.g. 排行).
+    /// Shortcuts that always stay inside the trailing `...` menu on wide layouts (e.g. 排行).
     var menuExtras: [LibraryShortcut] = []
-    #endif
 
     @State private var width: CGFloat = 0
     @State private var shortcutsWidth: CGFloat = 0
     /// The labeled rows' natural widths, read off `shortcutRulers`.
     @State private var fullRowWidth: CGFloat = .infinity
     @State private var mainRowWidth: CGFloat = .infinity
-    #if os(iOS)
     @ObservedObject private var accountManager = MusicAccountManager.shared
     @State private var isAvatarExpanded = false
     @State private var optimisticProvider: MusicProvider?
     @State private var stableEntries: [Entry] = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #endif
 
     /// The avatar's side, which is also the right column's height on wide layouts.
     static var height: CGFloat { 100 }
@@ -100,19 +107,38 @@ struct LibraryAccountHeader: View {
 
     private var isWide: Bool { width >= Self.wideWidth }
 
-    #if os(iOS)
-    /// Compact iPhone / iPad split-view uses the centered vertical layout.
+    /// Compact iPhone / split-view / narrow window uses the centered vertical layout.
     private var usesCenteredLayout: Bool {
-        width > 0 ? width < Self.wideWidth : UIDevice.current.userInterfaceIdiom == .phone
+        if width > 0 { return width < Self.wideWidth }
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        return false
+        #endif
     }
 
-    /// Keep the avatar list stable while `makeBase` briefly transitions the active
-    /// session, so `ForEach` never drops and re-inserts an avatar mid-animation.
+    /// Keep the avatar list stable while the optimistic spring or `makeBase`
+    /// transitions the active session, so `ForEach` never jumps mid-animation.
     private var displayedEntries: [Entry] {
-        if accountManager.isSwitching, !stableEntries.isEmpty {
+        if (accountManager.isSwitching || optimisticProvider != nil), !stableEntries.isEmpty {
             return stableEntries
         }
         return entries
+    }
+
+    /// Wide fanned avatars glide the chosen platform straight to index 0 using
+    /// local state first, matching the persisted `pinToTop` order once committed.
+    private var wideDisplayedEntries: [Entry] {
+        let base = displayedEntries
+        guard let target = optimisticProvider,
+              let index = base.firstIndex(where: { $0.provider == target }),
+              index > 0 else {
+            return base
+        }
+        var reordered = base
+        let picked = reordered.remove(at: index)
+        reordered.insert(picked, at: 0)
+        return reordered
     }
 
     private var activeEntry: Entry? {
@@ -129,8 +155,8 @@ struct LibraryAccountHeader: View {
         return displayedEntries.firstIndex(of: activeEntry) ?? 0
     }
 
-    /// All 6 iOS top-level shortcuts in the confirmed order:
-    /// 喜欢 · 历史 · 下载 · 收藏 · 云盘 · 报告
+    /// All 6 top-level shortcuts in the confirmed order:
+    /// 喜欢 · 历史 · 本地 · 收藏 · 云盘 · 报告
     private var iosSixShortcuts: [LibraryShortcut] {
         var items: [LibraryShortcut] = []
         if let onLiked {
@@ -142,27 +168,27 @@ struct LibraryAccountHeader: View {
         items.append(contentsOf: extras)
         return items
     }
-    #endif
 
     var body: some View {
         Group {
-            #if os(iOS)
             if usesCenteredLayout {
                 centeredBody
             } else {
                 wideBody
             }
-            #else
-            wideBody
-            #endif
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-        #if os(iOS)
         .onAppear {
             if !entries.isEmpty { stableEntries = entries }
         }
         .onChange(of: entries) { updated in
-            if !accountManager.isSwitching, !updated.isEmpty {
+            if !accountManager.isSwitching,
+               let optimistic = optimisticProvider,
+               updated.first?.provider == optimistic,
+               activeProvider == optimistic {
+                optimisticProvider = nil
+            }
+            if !accountManager.isSwitching, optimisticProvider == nil, !updated.isEmpty {
                 stableEntries = updated
             }
             if updated.count <= 5 && isAvatarExpanded { isAvatarExpanded = false }
@@ -170,6 +196,7 @@ struct LibraryAccountHeader: View {
         .onChange(of: activeProvider) { updated in
             if optimisticProvider == nil || updated == optimisticProvider {
                 optimisticProvider = nil
+                if !entries.isEmpty { stableEntries = entries }
             }
         }
         .onChange(of: accountManager.isSwitching) { switching in
@@ -178,24 +205,27 @@ struct LibraryAccountHeader: View {
                 optimisticProvider = nil
             }
         }
-        #endif
     }
 
-    // MARK: - Wide / macOS horizontal layout
+    // MARK: - Wide horizontal layout
 
     private var wideBody: some View {
         HStack(alignment: .center, spacing: Theme.Spacing.component) {
-            #if os(iOS)
             LibraryAvatarStack(
-                entries: entries,
+                entries: wideDisplayedEntries,
                 side: Self.height,
                 fansOut: isWide,
                 activeProvider: activeEntry?.provider,
-                onSelectProvider: onSelectProvider
+                onSelectProvider: { provider in
+                    guard provider != activeEntry?.provider else { return }
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.84)) {
+                        optimisticProvider = provider
+                    }
+                    if provider != activeProvider || entries.first?.provider != provider {
+                        onSelectProvider?(provider)
+                    }
+                }
             )
-            #else
-            LibraryAvatarStack(entries: entries, side: Self.height, fansOut: isWide)
-            #endif
             VStack(alignment: .leading, spacing: 0) {
                 platformLine
                 Spacer(minLength: 2)
@@ -208,9 +238,8 @@ struct LibraryAccountHeader: View {
         .frame(height: Self.height)
     }
 
-    // MARK: - iOS centered compact layout
+    // MARK: - Centered compact layout
 
-    #if os(iOS)
     private var centeredBody: some View {
         VStack(spacing: 2) {
             CenteredCircularAvatarPicker(
@@ -283,14 +312,12 @@ struct LibraryAccountHeader: View {
         default: return "profileShortcut-\(icon)"
         }
     }
-    #endif
 
-    // MARK: - Platform & Name lines (wide / macOS)
+    // MARK: - Platform & Name lines (wide)
 
     @ViewBuilder
     private var platformLine: some View {
         Group {
-            #if os(iOS)
             if let active = activeEntry {
                 HStack(spacing: 6) {
                     PlatformMark(provider: active.provider, size: 16)
@@ -310,33 +337,6 @@ struct LibraryAccountHeader: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            #else
-            if entries.count > 1 {
-                HStack(spacing: 6) {
-                    ForEach(entries) { PlatformMark(provider: $0.provider, size: 16) }
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(entries.map(\.provider.name).joined(separator: "、"))
-            } else if let provider = entries.first?.provider {
-                HStack(spacing: 6) {
-                    PlatformMark(provider: provider, size: 16)
-                    Text(provider.name)
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                }
-                .accessibilityElement(children: .combine)
-            } else {
-                HStack(spacing: 6) {
-                    AppIconImage(cornerRadius: 4)
-                        .frame(width: 16, height: 16)
-                        .accessibilityHidden(true)
-                    Text(verbatim: "Coda")
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                }
-                .accessibilityElement(children: .combine)
-            }
-            #endif
         }
         .frame(height: 16)
         .foregroundStyle(.secondary)
@@ -344,12 +344,7 @@ struct LibraryAccountHeader: View {
 
     @ViewBuilder
     private var nameLine: some View {
-        #if os(iOS)
-        let displayed = activeEntry
-        #else
-        let displayed = entries.first
-        #endif
-        if let first = displayed {
+        if let first = activeEntry {
             Text(first.nickname)
                 .font(.system(size: 22, weight: .bold))
                 .lineLimit(1)
@@ -410,7 +405,6 @@ struct LibraryAccountHeader: View {
     /// `labeledRow`'s size without its buttons, menu and glass.
     private func labeledRowRuler(includingExtras: Bool) -> some View {
         HStack(spacing: Self.labeledRowSpacing) {
-            #if os(iOS)
             let items = iosSixShortcuts
             let primary = Array(items.prefix(4))
             let secondary = Array(items.dropFirst(4))
@@ -423,16 +417,6 @@ struct LibraryAccountHeader: View {
             } else if !secondary.isEmpty || !menuExtras.isEmpty {
                 Color.clear.frame(width: LibraryShortcutCapsule.height, height: LibraryShortcutCapsule.height)
             }
-            #else
-            LibraryShortcutCapsuleLabel(title: String(localized: "历史"), icon: "clock")
-            LibraryShortcutCapsuleLabel(title: String(localized: "本地"), icon: "arrow.down")
-            LibraryShortcutCapsuleLabel(title: String(localized: "收藏"), icon: "star")
-            if includingExtras {
-                ForEach(extras) { LibraryShortcutCapsuleLabel(title: $0.title, icon: $0.icon) }
-            } else if !extras.isEmpty {
-                Color.clear.frame(width: LibraryShortcutCapsule.height, height: LibraryShortcutCapsule.height)
-            }
-            #endif
         }
         .fixedSize()
     }
@@ -443,7 +427,6 @@ struct LibraryAccountHeader: View {
     // keeps animating its touch response under the push on iOS 26.
     private func labeledRow(includingExtras: Bool) -> some View {
         HStack(spacing: Self.labeledRowSpacing) {
-            #if os(iOS)
             let items = iosSixShortcuts
             let primary = Array(items.prefix(4))
             let secondary = Array(items.dropFirst(4))
@@ -471,23 +454,6 @@ struct LibraryAccountHeader: View {
                     moreMenu(items: overflow, side: LibraryShortcutCapsule.height)
                 }
             }
-            #else
-            Button(action: onRecents) { LibraryShortcutCapsule(title: String(localized: "历史"), icon: "clock") }
-                .buttonStyle(.pressable)
-            Button(action: onDownloads) { LibraryShortcutCapsule(title: String(localized: "本地"), icon: "arrow.down") }
-                .buttonStyle(.pressable)
-            collectionsButton { LibraryShortcutCapsule(title: String(localized: "收藏"), icon: "star") }
-            if includingExtras {
-                ForEach(extras) { extra in
-                    Button(action: extra.action) { LibraryShortcutCapsule(title: extra.title, icon: extra.icon) }
-                        .buttonStyle(.pressable)
-                        .disabled(extra.isDisabled)
-                        .opacity(extra.isDisabled ? 0.4 : 1)
-                }
-            } else if !extras.isEmpty {
-                moreMenu(items: extras, side: LibraryShortcutCapsule.height)
-            }
-            #endif
         }
         .fixedSize()
     }
@@ -495,7 +461,6 @@ struct LibraryAccountHeader: View {
     private var circleRow: some View {
         // Equal gaps between the circles, so the row fills the column's width.
         HStack(spacing: 0) {
-            #if os(iOS)
             let items = iosSixShortcuts
             let primary = Array(items.prefix(4))
             let overflow = Array(items.dropFirst(4)) + menuExtras
@@ -512,34 +477,8 @@ struct LibraryAccountHeader: View {
                 Spacer(minLength: 8)
                 moreMenu(items: overflow, side: 48)
             }
-            #else
-            Button(action: onRecents) { LibraryShortcutCircle(icon: "clock") }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("历史")
-            Spacer(minLength: 8)
-            Button(action: onDownloads) { LibraryShortcutCircle(icon: "arrow.down") }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("本地")
-            Spacer(minLength: 8)
-            collectionsButton { LibraryShortcutCircle(icon: "star") }
-            if !extras.isEmpty {
-                Spacer(minLength: 8)
-                moreMenu(items: extras, side: 48)
-            }
-            #endif
         }
     }
-
-    #if os(macOS)
-    private func collectionsButton(@ViewBuilder label: () -> some View) -> some View {
-        Button(action: onCollections, label: label)
-            .buttonStyle(.pressable)
-            .disabled(!hasCollections)
-            .opacity(hasCollections ? 1 : 0.4)
-            .accessibilityLabel("收藏")
-            .accessibilityIdentifier("profileCollections")
-    }
-    #endif
 
     private func moreMenu(items: [LibraryShortcut], side: CGFloat, title: String? = nil) -> some View {
         Menu {
@@ -564,6 +503,7 @@ struct LibraryAccountHeader: View {
         }
         #if os(macOS)
         .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         #else
@@ -573,9 +513,8 @@ struct LibraryAccountHeader: View {
     }
 }
 
-// MARK: - Centered Circular Avatar Picker (iOS compact)
+// MARK: - Centered Circular Avatar Picker
 
-#if os(iOS)
 /// Centered avatar stack with symmetric circular stacking around the active platform.
 /// Tapping expands a horizontally scrollable platform picker; choosing a platform
 /// switches the global primary platform and returns that avatar to center front.
@@ -783,7 +722,6 @@ private struct CenteredCircularAvatarPicker: View {
         .clipShape(Circle())
     }
 }
-#endif
 
 // MARK: - Shortcut surfaces
 
@@ -837,7 +775,7 @@ extension View {
     /// the glass does not take taps, so the shape does (see AGENTS.md).
     func libraryGlass(in shape: some Shape, interactive: Bool = false) -> some View {
         #if os(macOS)
-        compatGlass(in: shape)
+        compatGlass(interactive: interactive, in: shape)
             .contentShape(Rectangle())
         #else
         compatGlass(interactive: interactive, in: shape)
@@ -854,10 +792,8 @@ private struct LibraryAvatarStack: View {
     let entries: [Entry]
     let side: CGFloat
     let fansOut: Bool
-    #if os(iOS)
     var activeProvider: MusicProvider? = nil
     var onSelectProvider: ((MusicProvider) -> Void)? = nil
-    #endif
 
     private var step: CGFloat { fansOut ? side * 0.42 : 14 }
     private var shownBehind: Int { min(max(entries.count - 1, 0), fansOut ? entries.count : 2) }
@@ -871,7 +807,6 @@ private struct LibraryAvatarStack: View {
                     .clipShape(Circle())
             }
             ForEach(Array(entries.prefix(behind + 1).enumerated()), id: \.element.id) { depth, entry in
-                #if os(iOS)
                 let isActive = activeProvider == nil ? depth == 0 : entry.provider == activeProvider
                 let dimAmount: Double = isActive
                     ? 0
@@ -914,34 +849,12 @@ private struct LibraryAvatarStack: View {
                         .offset(x: CGFloat(depth) * step)
                         .zIndex(isActive ? Double(entries.count + 2) : Double(entries.count - depth))
                 }
-                #else
-                let dimAmount: Double = fansOut || depth == 0 ? 0 : min(0.45, Double(depth) * 0.20)
-                let saturationAmount: Double = fansOut || depth == 0 ? 1.0 : max(0.55, 1.0 - Double(depth) * 0.20)
-                avatar(entry)
-                    .frame(width: side, height: side)
-                    .background(.background)
-                    .saturation(saturationAmount)
-                    .overlay {
-                        if dimAmount > 0 {
-                            Circle().fill(.background).opacity(dimAmount)
-                        }
-                    }
-                    .clipShape(Circle())
-                    .overlay(Circle().strokeBorder(.background, lineWidth: depth == 0 ? 0 : 2))
-                    .scaleEffect(fansOut ? 1 : 1 - CGFloat(depth) * 0.12, anchor: .trailing)
-                    .offset(x: CGFloat(depth) * step)
-                    .zIndex(Double(entries.count - depth))
-                #endif
             }
         }
         .frame(width: side + CGFloat(behind) * step, height: side, alignment: .leading)
         .animation(.spring(response: 0.38, dampingFraction: 0.82), value: fansOut)
-        #if os(iOS)
-        .animation(.spring(response: 0.36, dampingFraction: 0.82), value: activeProvider)
-        #else
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(entries.isEmpty ? String(localized: "未登录") : entries.map(\.nickname).joined(separator: "、"))
-        #endif
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: activeProvider)
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: entries.map(\.id))
     }
 
     @ViewBuilder

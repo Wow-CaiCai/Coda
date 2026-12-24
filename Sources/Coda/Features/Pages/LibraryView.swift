@@ -69,11 +69,7 @@ struct LibraryView: View {
 
     private var libraryPage: some View {
         let entries = LibraryAccountEntry.enabled
-        #if os(iOS)
         let activeAvatar = LibraryAccountEntry.activeAvatarURL(in: entries, activeProvider: account.provider)
-        #else
-        let activeAvatar = entries.first?.avatarURL
-        #endif
         return ProfileDetailPage(artworkBackdropURL: isPhone ? nil : activeAvatar,
                                  usesArtworkBackdrop: !isPhone) {
             // Its own stack, so the title can lift it on phone/compact; same spacing as the page's.
@@ -91,7 +87,6 @@ struct LibraryView: View {
     }
 
     private var accountHeader: some View {
-        #if os(iOS)
         LibraryAccountHeader(
             entries: LibraryAccountEntry.enabled,
             hasCollections: !aggregate.providers.isEmpty,
@@ -106,20 +101,8 @@ struct LibraryView: View {
             hasLiked: !aggregate.providers.isEmpty,
             menuExtras: profileMenuExtras
         )
-        #else
-        LibraryAccountHeader(
-            entries: LibraryAccountEntry.enabled,
-            hasCollections: !aggregate.providers.isEmpty,
-            onLogin: { showLogin = true },
-            onRecents: { openPhoneShortcut(.recents, requiresLogin: false) },
-            onDownloads: { openPhoneShortcut(.downloaded, requiresLogin: false) },
-            onCollections: { openPhoneShortcut(.collections, requiresLogin: false) },
-            extras: profileExtras
-        )
-        #endif
     }
 
-    #if os(iOS)
     private var profileMenuExtras: [LibraryShortcut] {
         guard aggregate.providers.contains(where: { $0.supports(.playRanking) }) else { return [] }
         return [
@@ -128,7 +111,6 @@ struct LibraryView: View {
             }
         ]
     }
-    #endif
 
     private func openPhoneShortcut(_ destination: Destination, requiresLogin: Bool = true) {
         if requiresLogin && !account.hasAuthCookie {

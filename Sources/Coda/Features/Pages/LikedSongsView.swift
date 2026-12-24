@@ -10,11 +10,32 @@ extension AggregateMode {
     }
 }
 
-/// Keeps one loader per 「我喜欢」 list, so switching platforms keeps what loaded.
+/// Keeps one loader per 「我喜欢」 list, so switching platforms keeps what loaded,
+/// and memoizes the merged/sorted/filtered arrays so tab switches never rebuild
+/// thousands of rows or trigger a fresh `trackVersions` environment dictionary.
 @MainActor
 private final class LikedSongsSources: ObservableObject {
+    struct DerivedKey: Equatable {
+        let sourceIDs: [Int]
+        let counts: [Int]
+        let firstIDs: [Int?]
+        let lastIDs: [Int?]
+        let sort: MusicLibrarySort
+        let filter: String
+        let includesPlatformBadges: Bool
+    }
+
+    struct Derived {
+        let tracks: [Track]
+        let queue: [Track]
+        let displayed: [Track]
+        let versions: [Int: [AggregateSearch.Hit<Track>]]
+    }
+
     private var contents: [Int: PlaylistContent] = [:]
     private var subscriptions: [Int: AnyCancellable] = [:]
+    private var cachedKey: DerivedKey?
+    private var cachedDerived: Derived?
 
     func content(for id: Int) -> PlaylistContent {
         if let content = contents[id] { return content }
@@ -22,6 +43,35 @@ private final class LikedSongsSources: ObservableObject {
         contents[id] = content
         subscriptions[id] = content.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         return content
+    }
+
+    func derived(
+        sourceIDs: [Int],
+        trackLists: [[Track]],
+        sort: MusicLibrarySort,
+        filter: String,
+        includesPlatformBadges: Bool
+    ) -> Derived {
+        let key = DerivedKey(
+            sourceIDs: sourceIDs,
+            counts: trackLists.map(\.count),
+            firstIDs: trackLists.map { $0.first?.id },
+            lastIDs: trackLists.map { $0.last?.id },
+            sort: sort,
+            filter: filter,
+            includesPlatformBadges: includesPlatformBadges
+        )
+        if key == cachedKey, let cachedDerived {
+            return cachedDerived
+        }
+        let tracks = LikedSongsView.merge(trackLists)
+        let queue = sort.tracks(tracks, matching: "")
+        let displayed = MusicLibrarySort.filter(queue, matching: filter)
+        let versions = includesPlatformBadges ? LikedSongsView.platforms(tracks) : [:]
+        let result = Derived(tracks: tracks, queue: queue, displayed: displayed, versions: versions)
+        cachedKey = key
+        cachedDerived = result
+        return result
     }
 }
 
@@ -61,10 +111,17 @@ struct LikedSongsView: View {
         let provider = selection.flatMap { selected in lists.contains { $0.provider == selected } ? selected : nil }
         let shown = lists.filter { provider == nil || $0.provider == provider }
             .map { Source(provider: $0.provider, summary: $0.summary, content: sources.content(for: $0.summary.id)) }
-        let tracks = Self.merge(shown.map(\.content.orderedTracks))
+        let derived = sources.derived(
+            sourceIDs: shown.map(\.summary.id),
+            trackLists: shown.map(\.content.orderedTracks),
+            sort: sort,
+            filter: filter,
+            includesPlatformBadges: provider == nil && shown.count > 1
+        )
+        let tracks = derived.tracks
         // Search narrows the rows; playback still queues the whole sorted list.
-        let queue = sort.tracks(tracks, matching: "")
-        let displayed = MusicLibrarySort.filter(queue, matching: filter)
+        let queue = derived.queue
+        let displayed = derived.displayed
         let isLoading = shown.contains { $0.content.isLoading } && tracks.isEmpty
         let error = shown.compactMap { source in
             source.content.errorMessage.map { shown.count > 1 ? "\(source.provider.name)：\($0)" : $0 }
@@ -140,9 +197,10 @@ struct LikedSongsView: View {
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, trackLayout.phoneLayout.isEnabled)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
         #endif
-        .environment(\.trackVersions, provider == nil && shown.count > 1 ? Self.platforms(tracks) : [:])
+        .environment(\.trackVersions, derived.versions)
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: String(localized: "我喜欢的音乐"), tracks: queue, isLoading: isLoading, cover: nil,
                         source: single.map { .playlist($0.summary.id) } ?? .none,
@@ -210,7 +268,7 @@ struct LikedSongsView: View {
     }
 
     /// Marks each song with its platform where several are listed together.
-    private static func platforms(_ tracks: [Track]) -> [Int: [AggregateSearch.Hit<Track>]] {
+    static func platforms(_ tracks: [Track]) -> [Int: [AggregateSearch.Hit<Track>]] {
         Dictionary(tracks.map { ($0.id, [.init(provider: $0.provider, item: $0)]) }, uniquingKeysWith: { first, _ in first })
     }
 }

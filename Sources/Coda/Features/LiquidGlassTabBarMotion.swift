@@ -545,6 +545,9 @@ struct LiquidGlassTabBarOverlay: PlatformViewRepresentable {
         view.layer?.backgroundColor = CGColor.clear
         #endif
         view.delegate = coordinator
+        #if os(macOS)
+        view.onResizeEnded = { [weak coordinator] in coordinator?.resumeAfterResize() }
+        #endif
         coordinator.attach(view: view)
         updateMetalView(view, coordinator: coordinator)
         return view
@@ -565,8 +568,65 @@ struct LiquidGlassTabBarOverlay: PlatformViewRepresentable {
 
 private final class PassthroughMTKView: MTKView {
     #if os(macOS)
+    var onResizeEnded: (() -> Void)?
+    private var resizeObservers: [NSObjectProtocol] = []
+
     override var isOpaque: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    deinit {
+        for observer in resizeObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        for observer in resizeObservers { NotificationCenter.default.removeObserver(observer) }
+        resizeObservers.removeAll()
+        guard let window else { return }
+        let center = NotificationCenter.default
+        resizeObservers.append(center.addObserver(
+            forName: .desktopWindowResizeDidStart,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pauseForResize() }
+        })
+        resizeObservers.append(center.addObserver(
+            forName: .desktopWindowResizeDidEnd,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resumeFromResize() }
+        })
+    }
+
+    override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        pauseForResize()
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        resumeFromResize()
+    }
+
+    private func pauseForResize() {
+        // Keep the previous drawable stretched on the GPU instead of clearing it
+        // on every intermediate resize step while paused.
+        autoResizeDrawable = false
+        isPaused = true
+    }
+
+    private func resumeFromResize() {
+        autoResizeDrawable = true
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let target = CGSize(width: max(1, (bounds.width * scale).rounded()),
+                            height: max(1, (bounds.height * scale).rounded()))
+        if drawableSize != target { drawableSize = target }
+        isPaused = false
+        needsDisplay = true
+        onResizeEnded?()
+    }
     #else
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
     #endif
@@ -924,10 +984,20 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    func resumeAfterResize() {
+        pendingFramesLock.withLock { $0 = 0 }
+        engine.wake()
+    }
+
     private func wake() {
         #if os(iOS)
         guard UIApplication.shared.applicationState == .active else {
             view?.isPaused = true
+            return
+        }
+        #else
+        if let view, view.isInDesktopWindowResize {
+            view.isPaused = true
             return
         }
         #endif
@@ -1039,8 +1109,8 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
 
     private func drawSymbol(_ name: String, cx: CGFloat, cy: CGFloat, pt: CGFloat) {
         let isLinearDownload = name == "arrow.down"
-        let effectivePt = isLinearDownload ? pt * 1.06 : pt
         #if os(iOS)
+        let effectivePt = isLinearDownload ? pt * 1.06 : pt
         let weight: UIImage.SymbolWeight = isLinearDownload ? .heavy : .semibold
         let cfg = UIImage.SymbolConfiguration(pointSize: effectivePt, weight: weight)
             .applying(UIImage.SymbolConfiguration.preferringMonochrome())
@@ -1050,7 +1120,8 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         guard let image else { return }
         image.draw(at: CGPoint(x: cx - image.size.width * 0.5, y: cy - image.size.height * 0.5))
         #else
-        let weight: NSFont.Weight = isLinearDownload ? .heavy : .semibold
+        let effectivePt = isLinearDownload ? pt * 1.02 : pt
+        let weight: NSFont.Weight = isLinearDownload ? .bold : .semibold
         let cfg = NSImage.SymbolConfiguration(pointSize: effectivePt, weight: weight)
             .applying(.preferringMonochrome())
         let base = NSImage(systemSymbolName: "\(name).fill", accessibilityDescription: nil)
@@ -1068,6 +1139,9 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        #if os(macOS)
+        if view.isInDesktopWindowResize { return }
+        #endif
         engine.wake()
     }
 
@@ -1086,6 +1160,11 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         #if os(iOS)
         guard UIApplication.shared.applicationState == .active else {
+            view.isPaused = true
+            return
+        }
+        #else
+        if view.isInDesktopWindowResize {
             view.isPaused = true
             return
         }

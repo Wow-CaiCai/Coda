@@ -13,18 +13,32 @@ struct DesktopLyricScrollTransition {
     let initialY: [Int: CGFloat]
     let visibleAtOrigin: Set<Int>
     let spring: Spring
+    let springStiffness: Double
+    let springDamping: Double
     let maximumDuration: TimeInterval?
     private(set) var startedAt: Date?
     private(set) var duration: TimeInterval = 0
     private var rows: [Int: Row] = [:]
 
     struct Row {
+        let movementID: UUID
         let initialOffset: CGFloat
         let delay: TimeInterval
         let spring: Spring
+        let stiffness: Double
+        let damping: Double
         let settlingDuration: TimeInterval
         let timeScale: Double
         let startedAt: Date
+
+        /// Native CoreAnimation-backed spring animation matching the analytical
+        /// `spring` curve scaled by `timeScale`, without driving a per-row `TimelineView`.
+        var animation: Animation {
+            let scaledStiffness = stiffness * timeScale * timeScale
+            let scaledDamping = damping * timeScale
+            return .interpolatingSpring(mass: 1, stiffness: scaledStiffness, damping: scaledDamping)
+                .delay(delay)
+        }
 
         func offset(at date: Date) -> CGFloat {
             let elapsed = date.timeIntervalSince(startedAt) - delay
@@ -44,7 +58,10 @@ struct DesktopLyricScrollTransition {
         self.originIndex = originIndex
         self.originOffset = originOffset
         self.maximumDuration = maximumDuration
-        spring = Self.lineChangeSpring(timedWordGap: timedWordGap)
+        let spec = Self.lineChangeSpring(timedWordGap: timedWordGap)
+        spring = spec.spring
+        springStiffness = spec.stiffness
+        springDamping = spec.damping
         let now = Date.now
         let positions = frames.map { index, frame in
             let y = frame.minY + originOffset
@@ -88,8 +105,10 @@ struct DesktopLyricScrollTransition {
         duration = min(fullDuration, maximumDuration ?? fullDuration)
         guard duration > 0 else { return }
         let scale = duration / fullDuration
+        let movementID = id
         rows = Dictionary(uniqueKeysWithValues: plan.map { index, offset, delay in
-            (index, Row(initialOffset: offset, delay: delay * scale, spring: spring,
+            (index, Row(movementID: movementID, initialOffset: offset, delay: delay * scale,
+                        spring: spring, stiffness: springStiffness, damping: springDamping,
                         settlingDuration: settling * scale, timeScale: 1 / scale, startedAt: date))
         })
     }
@@ -106,15 +125,18 @@ struct DesktopLyricScrollTransition {
         return frame.minY + scrollOffset + (rows[index]?.offset(at: date) ?? 0)
     }
 
-    private static func lineChangeSpring(timedWordGap: TimeInterval?) -> Spring {
+    private static func lineChangeSpring(timedWordGap: TimeInterval?) -> (spring: Spring, stiffness: Double, damping: Double) {
         guard let timedWordGap else {
-            return Spring(mass: 1, stiffness: 100, damping: 18, allowOverDamping: true)
+            let stiffness = 100.0
+            let damping = 18.0
+            return (Spring(mass: 1, stiffness: stiffness, damping: damping, allowOverDamping: true), stiffness, damping)
         }
         let progress = min(max((timedWordGap - 0.20) / 0.55, 0), 1)
         let frequency = 2 * Double.pi / (0.48 + progress * 0.27)
         let dampingRatio = 0.90 - progress * 0.12
-        return Spring(mass: 1, stiffness: frequency * frequency,
-                      damping: 2 * frequency * dampingRatio, allowOverDamping: true)
+        let stiffness = frequency * frequency
+        let damping = 2 * frequency * dampingRatio
+        return (Spring(mass: 1, stiffness: stiffness, damping: damping, allowOverDamping: true), stiffness, damping)
     }
 }
 
@@ -126,22 +148,36 @@ struct DesktopLyricScrollPosition: ViewModifier {
     }
 
     let phase: Phase
+    @State private var settledMovementID: UUID?
 
     func body(content: Content) -> some View {
         let row: DesktopLyricScrollTransition.Row? = if case let .moving(row) = phase { row } else { nil }
         let prepared: (CGFloat?, CGFloat)? = if case let .preparing(y, origin) = phase { (y, origin) } else { nil }
-        TimelineView(.animation(paused: row == nil)) { context in
-            content
-                .offset(y: row?.offset(at: context.date) ?? 0)
-                .visualEffect { effect, geometry in
-                    guard let (initialY, originOffset) = prepared else { return effect.offset(y: 0) }
-                    // Read the actual row position from the same render pass
-                    // that applies compensation for the native scroll jump.
-                    let viewportY = geometry.frame(in: .named("appleMusicLyricViewport")).minY
-                    let startY = initialY ?? geometry.frame(in: .named("appleMusicLyricContent")).minY + originOffset
-                    return effect.offset(y: startY - viewportY)
+        let offsetY: CGFloat = {
+            guard let row else { return 0 }
+            return settledMovementID == row.movementID ? 0 : row.initialOffset
+        }()
+        // No per-row `TimelineView`: on macOS a running `TimelineView(.animation)`
+        // forces the enclosing `NSHostingView` to re-layout on every display frame.
+        // Hand the spring directly to CoreAnimation via `.offset(y:)` instead.
+        content
+            .offset(y: offsetY)
+            .visualEffect { effect, geometry in
+                guard let (initialY, originOffset) = prepared else { return effect.offset(y: 0) }
+                // Read the actual row position from the same render pass
+                // that applies compensation for the native scroll jump.
+                let viewportY = geometry.frame(in: .named("appleMusicLyricViewport")).minY
+                let startY = initialY ?? geometry.frame(in: .named("appleMusicLyricContent")).minY + originOffset
+                return effect.offset(y: startY - viewportY)
+            }
+            .task(id: row?.movementID) {
+                guard let row else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                withAnimation(row.animation) {
+                    settledMovementID = row.movementID
                 }
-        }
+            }
     }
 }
 #endif

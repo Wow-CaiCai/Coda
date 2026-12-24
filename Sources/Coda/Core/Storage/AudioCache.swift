@@ -326,6 +326,16 @@ actor AudioCache {
         try enforce(maximumBytes: Int64(maximumSizeMB) * 1_000_000)
     }
 
+    /// Removes a cached entry immediately if unleased, or marks it for automatic
+    /// removal as soon as all active playback/import leases on its file are released.
+    func remove(_ entry: AudioCacheEntry) throws {
+        if leases.values.contains(entry.fileURL) {
+            clearAfterRelease.insert(entry.fileURL)
+        } else {
+            try removeCompletedFile(at: entry.fileURL)
+        }
+    }
+
     func beginWrite(
         trackID: Int,
         requestedQuality: String,

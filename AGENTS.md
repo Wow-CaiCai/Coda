@@ -22,6 +22,26 @@
 | 音乐库 / 收藏歌手网格 | `Sources/Coda/Features/Pages/CollectionsView.swift`、`Sources/Coda/DesignSystem/Cards.swift` | `CardGrid(compactColumns: 3)` |
 | 账号详情 & 播放排行页 | `Sources/Coda/Features/SidebarView.swift` | `AccountDetailsView(rankingOnly: true)` |
 | 滚动壳 & 下拉搜索 | `Sources/Coda/Features/Shared/ScenePreservingScrollView.swift` | `PullToSearchModifier`、iOS 16 `fingerTouchClearance` |
+| 设置页（总入口） | `Sources/Coda/Features/Pages/SettingsView.swift` | 各设置分区；播放偏好见 `Shared/PlaybackPreferenceSections.swift` |
+| 设置 → 实验功能 | `Sources/Coda/Features/Pages/LabsSettingsPage.swift` | K 歌/人声分离模型导入、动态封面省流等开关 |
+| 设置 → Automix | `Sources/Coda/Features/Pages/AutoMixSettingsSection.swift` | |
+| 设置 → 账号 / 平台登录 | `Sources/Coda/Features/Pages/MusicAccountsSection.swift`、`MusicAccountCard.swift`、`PlatformLoginSheet.swift` | 账号切换卡片 `Shared/AccountSwitcherCard.swift` |
+| 设置 → 存储空间 | `Sources/Coda/Features/Pages/StorageSpaceView.swift`、`DesignSystem/StorageCapacityBar.swift` | 缓存分类（伴奏缓存归临时文件） |
+| 设置 → 关于 / 快捷键 / 同步 | `Sources/Coda/Features/Pages/AboutView.swift`、`ShortcutSettingsView.swift`、`Sources/Coda/Features/Sync/SyncSettingsSection.swift` | |
+| 音乐库顶部头像 / 账号 | `Sources/Coda/Features/Pages/LibraryAccountHeader.swift` | 点头像切换账号 |
+| 搜索页 | `Sources/Coda/Features/Pages/SearchView.swift` | 各平台排行榜；歌单内搜索框 `Detail/PlaylistSearchField.swift` |
+| 探索页 | `Sources/Coda/Features/Explore/ExploreView.swift`、`ExploreShelves.swift`、`AggregateExplore.swift`、`QQMusicBrowseView.swift` | 歌单分类/货架 |
+| 首页其他模块 | `Sources/Coda/Features/Home/HomeView.swift`、`HomeCoverShelf.swift`、`ListeningModeCard.swift`、`QishuiScenesModule.swift` | 听歌模式卡、汽水场景 |
+| 歌词页 / 逐字歌词 | `Sources/Coda/Features/Player/AppleMusicLyricsColumn.swift`、`KaraokeLyricLine.swift`、`LyricText.swift` | 对唱右对齐、滚动跟随 `LyricsScrollTracking.swift` |
+| K 歌麦克风按钮（人声分离） | `Sources/Coda/Features/Player/AppleMusicSingControl.swift` | |
+| 音效 / 均衡器面板 | `Sources/Coda/Features/Player/EqualizerPanelView.swift` | 防削波、手动高低音 |
+| 播放页底部图标：输出设备 / 定时 / 音质 / 音源 | `Sources/Coda/Features/Player/PlaybackDeviceButton.swift`、`SleepTimerMenu.swift`、`NowPlayingQualityControl.swift`、`PlaybackSourcePicker.swift` | |
+| 待播列表 / 评论区 / 添加到歌单 | `Sources/Coda/Features/Player/IOSPlaybackQueueView.swift`、`SongCommentsColumn.swift`、`NowPlayingAddToPlaylistColumn.swift` | |
+| 播放页背景 / 封面 / 动态封面 | `Sources/Coda/Features/Player/NowPlayingFluidBackground.swift`、`NowPlayingPortraitArtwork.swift`、`NowPlayingMotionCover.swift` | iPad 分栏几何 `NowPlayingSplitGeometry.swift` |
+| 跑马灯长歌名 | `Sources/Coda/Features/Shared/MarqueeText.swift` | |
+| 下载按钮 / 下载源 / 流量提醒 | `Sources/Coda/Features/Shared/TrackDownloadButton.swift`、`DownloadSourcePicker.swift`、`MeteredDownloadAlert.swift` | |
+| 平台图标 / 平台切换 | `Sources/Coda/DesignSystem/PlatformMark.swift`、`Sources/Coda/Features/Shared/PlatformPageSwitching.swift` | |
+| macOS 主窗口 / 侧边栏 / 底部播放栏 | `Sources/Coda/Features/MainWindow.swift`、`SidebarView.swift`、`Player/PlayerBar.swift` | 全屏播放 `Player/DesktopFullScreenPlayerWindow.swift`、桌面歌词 `Player/DesktopLyrics.swift`、触控板调节 `Player/TrackpadScrollAdjust.swift` |
 | iPhone 横屏 Cover Flow 模式 | `Sources/Coda/Features/Shared/PhoneCoverFlow.swift`、`Sources/Coda/Features/Shared/CoverFlowView.swift`、`Sources/Coda/Features/Shared/CoverFlowFlip.swift`、`Sources/Coda/Features/IOSMainWindow.swift` | `PhoneCoverFlow`、`CoverFlowView`、`CoverFlowFlip`、`LandscapeChromeBar`（横屏挂载与旋转切换） |
 
 - 搜索工具提示：本机未安装 `rg`，检索代码直接使用 `grep -rn`。
@@ -76,7 +96,8 @@
 参考命令（在项目根目录执行，先 `set -a; source .env.local; set +a`）：
 
 ```sh
-xcodebuild -project ios/CodaIOS.xcodeproj -scheme CodaIOS -configuration Debug -destination "generic/platform=iOS" -derivedDataPath /tmp/coda-device-build -allowProvisioningUpdates DEVELOPMENT_TEAM=$CODA_DEVELOPMENT_TEAM PRODUCT_BUNDLE_IDENTIFIER=wow.caicai.coda.dev2 'INFOPLIST_KEY_CFBundleDisplayName=Coda Dev' build
+BUILD_NUMBER=$((100 + $(git rev-list --count HEAD)))
+xcodebuild -project ios/CodaIOS.xcodeproj -scheme CodaIOS -configuration Debug -destination "generic/platform=iOS" -derivedDataPath /tmp/coda-device-build -allowProvisioningUpdates DEVELOPMENT_TEAM=$CODA_DEVELOPMENT_TEAM PRODUCT_BUNDLE_IDENTIFIER=wow.caicai.coda.dev2 CURRENT_PROJECT_VERSION="$BUILD_NUMBER" 'INFOPLIST_KEY_CFBundleDisplayName=Coda Dev' build
 python3 Scripts/deploy-ipad-network.py /tmp/coda-device-build/Build/Products/Debug-iphoneos/CodaIOS.app
 ```
 

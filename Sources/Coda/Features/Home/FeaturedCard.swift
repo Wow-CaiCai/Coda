@@ -78,6 +78,16 @@ private struct FeaturedCoverArtwork: View {
     let url: URL?
     let fallbackColor: Color
     @State private var imageState: CachedImageState
+    #if os(macOS)
+    @Environment(\.tabVisibility) private var tabVisibility
+    @State private var isPurgedForHiddenTab = false
+    @State private var restoreToken: UInt = 0
+
+    private struct LoadKey: Hashable {
+        let url: URL?
+        let restoreToken: UInt
+    }
+    #endif
 
     init(url: URL?, fallbackColor: Color) {
         self.url = url
@@ -88,19 +98,22 @@ private struct FeaturedCoverArtwork: View {
 
     var body: some View {
         let side = FeaturedCard.width
+        #if os(macOS)
+        let image = isPurgedForHiddenTab ? nil : (imageState.image(for: url) ?? url.flatMap { ImageCache.shared.cachedImage(for: $0) })
+        #else
         let image = imageState.image(for: url) ?? url.flatMap { ImageCache.shared.cachedImage(for: $0) }
+        #endif
         ZStack(alignment: .top) {
             fallbackColor
             if let image {
-                // The mirrored cover continues the artwork's own colors below its edge.
-                Image(platformImage: image)
-                    .resizable()
+                // Pre-baked mirrored blur continues the artwork's own colors below
+                // its edge without paying a live GPU blur pass per card during scroll;
+                // passes the already-decoded image to avoid any network re-fetch or red flash.
+                PreblurredArtworkView(artworkURL: url?.absoluteString, pixelLimit: 128, radius: 10, sourceImage: image)
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: side / 2, height: side / 2)
+                    .frame(width: side, height: side)
                     .clipped()
-                    .blur(radius: 10, opaque: true)
-                    .drawingGroup()
-                    .scaleEffect(x: 2.3, y: -2.3)
+                    .scaleEffect(x: 1.15, y: -1.15)
                     .frame(width: side, height: side)
                     // Starts under the still opaque part of the cover, so its edge never shows.
                     .offset(y: side * 0.66)
@@ -127,6 +140,40 @@ private struct FeaturedCoverArtwork: View {
                            startPoint: .top, endPoint: .bottom)
         }
         .frame(width: FeaturedCard.width, height: FeaturedCard.height, alignment: .top)
+        #if os(macOS)
+        .onReceive(tabVisibility?.purgeIdleContent ?? TabVisibility.neverPublisher) { _ in
+            guard !isPurgedForHiddenTab else { return }
+            isPurgedForHiddenTab = true
+            imageState.releaseImage()
+        }
+        .onReceive(tabVisibility?.restoreContent ?? TabVisibility.neverPublisher) { _ in
+            guard isPurgedForHiddenTab else { return }
+            isPurgedForHiddenTab = false
+            if let url, let memoryHit = ImageCache.shared.cachedImage(for: url) {
+                imageState = CachedImageState(url: url, image: memoryHit)
+            } else {
+                restoreToken &+= 1
+            }
+        }
+        .task(id: LoadKey(url: url, restoreToken: restoreToken)) {
+            guard !isPurgedForHiddenTab else { return }
+            guard let url else {
+                imageState = CachedImageState()
+                return
+            }
+            let memoryHit = ImageCache.shared.cachedImage(for: url)
+            if imageState.url != url || memoryHit != nil {
+                imageState = CachedImageState(url: url, image: memoryHit)
+            }
+            guard memoryHit == nil else { return }
+            let cached = await ImageCache.shared.image(for: url) { preview in
+                guard !Task.isCancelled, !isPurgedForHiddenTab else { return }
+                imageState.finish(preview, for: url)
+            }
+            guard !Task.isCancelled, !isPurgedForHiddenTab, let cached else { return }
+            imageState.finish(cached, for: url)
+        }
+        #else
         .task(id: url) {
             guard let url else {
                 imageState = CachedImageState()
@@ -144,6 +191,7 @@ private struct FeaturedCoverArtwork: View {
             guard !Task.isCancelled, let cached else { return }
             imageState.finish(cached, for: url)
         }
+        #endif
     }
 }
 

@@ -35,10 +35,12 @@ struct MusicLibraryTrackLayout: DynamicProperty {
 struct MusicLibrarySeparator: View {
     var leadingInset: CGFloat = 0
     var trailingInset: CGFloat = 0
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Rectangle()
-            .fill(Color.primary.opacity(0.06))
+            .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12))
+            .blendMode(colorScheme == .dark ? .plusLighter : .plusDarker)
             .frame(height: 0.5)
             .padding(.leading, leadingInset)
             .padding(.trailing, trailingInset)
@@ -617,6 +619,9 @@ struct MusicLibraryHeader: View {
     var selectDownloads: (() -> Void)? = nil
     var scanLocal: (() -> Void)? = nil
     var isScanningLocal = false
+    var openDownloadDirectory: (() -> Void)? = nil
+    var changeDownloadDirectory: (() -> Void)? = nil
+    var isChangingDownloadDirectory = false
     var downloadCollection: MusicLibraryDownloadConfig? = nil
     var saveCached: (() -> Void)? = nil
     var saveCachedCount: Int = 0
@@ -659,7 +664,8 @@ struct MusicLibraryHeader: View {
             filter: $filter, searchFocused: $searchFocused,
             searchPlaceholder: searchPrompt,
             fullBleedArtwork: true,
-            showsInlineSearch: false
+            showsInlineSearch: false,
+            scrollBlurStyle: .album
         ) {
             playlistActions()
         }
@@ -725,6 +731,23 @@ struct MusicLibraryHeader: View {
                 }
                 .disabled(isScanningLocal)
                 .accessibilityIdentifier("scan-local-music")
+            }
+            if openDownloadDirectory != nil || changeDownloadDirectory != nil {
+                Divider()
+            }
+            if let openDownloadDirectory {
+                Button(action: openDownloadDirectory) {
+                    Label("打开下载目录", systemImage: "folder")
+                }
+                .accessibilityIdentifier("open-download-directory")
+            }
+            if let changeDownloadDirectory {
+                Button(action: changeDownloadDirectory) {
+                    Label(isChangingDownloadDirectory ? String(localized: "正在迁移下载目录…") : String(localized: "更改下载目录…"),
+                          systemImage: "folder.badge.gearshape")
+                }
+                .disabled(isChangingDownloadDirectory)
+                .accessibilityIdentifier("change-download-directory")
             }
             if let saveCached {
                 Button(action: saveCached) {
@@ -867,18 +890,19 @@ extension View {
 
 private struct MusicLibraryArtworkBackground: ViewModifier {
     let artworkURL: String?
+    var motionCoverURL: URL? = nil
 
     // Wrap the content so the artwork's light/dark verdict also sets the
     // foreground color scheme (white text on dark art, black on light art).
     // Off the phone layout, DetailArtworkBackground falls back to the plain
     // library background.
     func body(content: Content) -> some View {
-        content.modifier(DetailArtworkBackground(artworkURL: artworkURL))
+        content.modifier(DetailArtworkBackground(artworkURL: artworkURL, motionCoverURL: motionCoverURL))
     }
 }
 
 extension View {
-    func musicLibraryArtworkBackground(_ artworkURL: String?) -> some View {
-        modifier(MusicLibraryArtworkBackground(artworkURL: artworkURL))
+    func musicLibraryArtworkBackground(_ artworkURL: String?, motionCoverURL: URL? = nil) -> some View {
+        modifier(MusicLibraryArtworkBackground(artworkURL: artworkURL, motionCoverURL: motionCoverURL))
     }
 }

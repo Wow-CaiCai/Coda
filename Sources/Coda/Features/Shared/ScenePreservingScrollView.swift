@@ -171,6 +171,18 @@ private struct HidesTopScrollEdgeGlassKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct DelaysTopScrollBlurUntilHeroExitsKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+struct TopScrollBlurHeroHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
 extension EnvironmentValues {
     /// Suppresses iOS 26's ~110pt system top scroll-edge blur on full-bleed
     /// hero pages, which draw their own narrow status-bar-height top blur.
@@ -178,13 +190,23 @@ extension EnvironmentValues {
         get { self[HidesTopScrollEdgeGlassKey.self] }
         set { self[HidesTopScrollEdgeGlassKey.self] = newValue }
     }
+
+    /// Delays the narrow status-bar blur overlay until the full-bleed hero
+    /// artwork has scrolled past the top edge of the screen.
+    var delaysTopScrollBlurUntilHeroExits: Bool {
+        get { self[DelaysTopScrollBlurUntilHeroExitsKey.self] }
+        set { self[DelaysTopScrollBlurUntilHeroExitsKey.self] = newValue }
+    }
 }
 
 private struct TopScrollEdgeGlass: ViewModifier {
     let enabled: Bool
     let scrollPosition: SceneScrollPosition
     @Environment(\.hidesTopScrollEdgeGlass) private var hidesTopScrollEdgeGlass
+    @Environment(\.delaysTopScrollBlurUntilHeroExits) private var delaysTopScrollBlurUntilHeroExits
     @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+    @Environment(\.detailPageTint) private var pageTint
+    @State private var heroHeight: CGFloat = 0
 
     private var showsNarrowTopBlur: Bool {
         enabled && hidesTopScrollEdgeGlass && !phoneLandscapeChrome
@@ -193,9 +215,19 @@ private struct TopScrollEdgeGlass: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         baseContent(content)
+            .onPreferenceChange(TopScrollBlurHeroHeightKey.self) { height in
+                if abs(heroHeight - height) > 0.5 {
+                    heroHeight = height
+                }
+            }
             .overlay(alignment: .top) {
                 if showsNarrowTopBlur {
-                    StatusBarTopBlurOverlay(scrollPosition: scrollPosition)
+                    StatusBarTopBlurOverlay(
+                        scrollPosition: scrollPosition,
+                        tint: pageTint,
+                        delaysUntilHeroExits: delaysTopScrollBlurUntilHeroExits,
+                        heroHeight: heroHeight
+                    )
                 }
             }
     }
@@ -224,6 +256,9 @@ private struct TopScrollEdgeGlass: ViewModifier {
 /// with multi-band variable blur from 90pt (fully clear) up to 0pt.
 private struct StatusBarTopBlurOverlay: View {
     let scrollPosition: SceneScrollPosition
+    var tint: Color?
+    var delaysUntilHeroExits = false
+    var heroHeight: CGFloat = 0
 
     private var topSafeAreaInset: CGFloat {
         let inset = UIApplication.shared.connectedScenes
@@ -236,8 +271,17 @@ private struct StatusBarTopBlurOverlay: View {
 
     var body: some View {
         let totalHeight = max(90, topSafeAreaInset + 31)
+        let revealOffset: CGFloat = if delaysUntilHeroExits {
+            heroHeight > 0 ? max(0, heroHeight - totalHeight) : .infinity
+        } else {
+            0
+        }
 
-        DynamicLightBlurBar(scrollPosition: scrollPosition)
+        DynamicLightBlurBar(
+            scrollPosition: scrollPosition,
+            tint: tint.map { UIColor($0) },
+            revealOffset: revealOffset
+        )
             .frame(maxWidth: .infinity)
             .frame(height: totalHeight)
             .ignoresSafeArea(edges: .top)
@@ -248,15 +292,21 @@ private struct StatusBarTopBlurOverlay: View {
 
 private struct DynamicLightBlurBar: UIViewRepresentable {
     let scrollPosition: SceneScrollPosition
+    var tint: UIColor?
+    var revealOffset: CGFloat = 0
 
     func makeUIView(context: Context) -> BlurContainerView {
         let view = BlurContainerView()
         view.attach(to: scrollPosition)
+        view.setTint(tint)
+        view.setRevealOffset(revealOffset)
         return view
     }
 
     func updateUIView(_ uiView: BlurContainerView, context: Context) {
         uiView.attach(to: scrollPosition)
+        uiView.setTint(tint)
+        uiView.setRevealOffset(revealOffset)
     }
 
     static func dismantleUIView(_ uiView: BlurContainerView, coordinator: Void) {
@@ -278,8 +328,35 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
         /// blur that ramps smoothly from completely transparent at 75pt to
         /// soft real-time blur at 0pt with no visible seam.
         private var bands: [BlurBand] = []
+        /// Page-color wash over the blur so the status bar matches the page
+        /// background instead of the material's whitish cast.
+        private let tintView = UIView()
+        private let tintMask = CAGradientLayer()
+
+        func setTint(_ color: UIColor?) {
+            tintView.backgroundColor = color?.withAlphaComponent(0.88)
+            tintView.isHidden = color == nil
+            // Tinted pages: plain blur (no white material cast).
+            let style: UIBlurEffect.Style = color == nil ? .systemUltraThinMaterial : .regular
+            if style != blurStyle {
+                blurStyle = style
+                reconfigureBlur()
+            }
+        }
+        private var blurStyle: UIBlurEffect.Style = .systemUltraThinMaterial
         private weak var scrollPosition: SceneScrollPosition?
         private let fadeDistance: CGFloat = 36
+        private var revealOffset: CGFloat = 0
+
+        func setRevealOffset(_ offset: CGFloat) {
+            let changed = revealOffset.isInfinite != offset.isInfinite
+                || (revealOffset.isFinite && offset.isFinite && abs(revealOffset - offset) > 0.5)
+            guard changed else { return }
+            revealOffset = offset
+            if let position = scrollPosition {
+                applyScrollDistance(position.currentTopScrollDistance)
+            }
+        }
 
         private static let bandSpecs: [(heightRatio: CGFloat, intensity: CGFloat)] = [
             (1.00, 0.12),
@@ -316,7 +393,7 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
                 mask.colors = Self.smoothstepColors
                 mask.locations = Self.smoothstepLocations
                 effectView.layer.mask = mask
-                addSubview(effectView)
+                insertSubview(effectView, at: 0)
                 return BlurBand(
                     heightRatio: spec.heightRatio,
                     intensity: spec.intensity,
@@ -325,6 +402,15 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
                     animator: nil
                 )
             }
+
+            tintMask.startPoint = CGPoint(x: 0.5, y: 0.0)
+            tintMask.endPoint = CGPoint(x: 0.5, y: 1.0)
+            tintMask.colors = Self.smoothstepColors
+            tintMask.locations = Self.smoothstepLocations
+            tintView.layer.mask = tintMask
+            tintView.isUserInteractionEnabled = false
+            tintView.isHidden = true
+            addSubview(tintView)
 
             NotificationCenter.default.addObserver(
                 self,
@@ -389,11 +475,18 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
                 band.effectView.frame = bandFrame
                 band.maskLayer.frame = band.effectView.bounds
             }
+            tintView.frame = bounds
+            tintMask.frame = tintView.bounds
             CATransaction.commit()
         }
 
         private func applyScrollDistance(_ scrolled: CGFloat) {
-            let progress = min(1, max(0, scrolled / fadeDistance))
+            guard revealOffset.isFinite else {
+                alpha = 0
+                isHidden = true
+                return
+            }
+            let progress = min(1, max(0, (scrolled - revealOffset) / fadeDistance))
             alpha = progress
             isHidden = progress <= 0.001
         }
@@ -401,12 +494,13 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
         @objc private func reconfigureBlur() {
             guard window != nil else { return }
             stopAnimators()
+            let style = blurStyle
             for index in bands.indices {
                 let effectView = bands[index].effectView
                 let intensity = bands[index].intensity
                 effectView.effect = nil
                 let next = UIViewPropertyAnimator(duration: 1.0, curve: .linear) { [weak effectView] in
-                    effectView?.effect = UIBlurEffect(style: .systemUltraThinMaterial)
+                    effectView?.effect = UIBlurEffect(style: style)
                 }
                 next.pausesOnCompletion = true
                 next.startAnimation()

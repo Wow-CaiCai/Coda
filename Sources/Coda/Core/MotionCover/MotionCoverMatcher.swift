@@ -120,6 +120,31 @@ struct MotionCoverMatcher: Sendable {
         return matched ? .noVideo : .unmatched
     }
 
+    /// Matches an artist page on Apple Music and returns its wordmark logo URL if present.
+    func findArtistLogo(name: String, aliases: [String] = []) async throws -> URL? {
+        guard let artistPage else { return nil }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return nil }
+        var spellings = RecordingArtistName.spellings(of: cleanName)
+        for alias in aliases {
+            spellings.formUnion(RecordingArtistName.spellings(of: alias))
+        }
+        guard !spellings.isEmpty else { return nil }
+        let primarySpellings = RecordingArtistName.spellings(of: cleanName)
+        guard let hits = AppleMusicPage.searchArtists(try await searchPage(cleanName)) else { return nil }
+        let matching = hits.filter { !RecordingArtistName.spellings(of: $0.name).isDisjoint(with: spellings) }
+        let exact = matching.filter { !RecordingArtistName.spellings(of: $0.name).isDisjoint(with: primarySpellings) }
+        let ordered = exact.isEmpty ? matching : exact
+        var opened = Set<String>()
+        for hit in ordered where opened.count < 2 && opened.insert(hit.id).inserted {
+            try Task.checkCancellation()
+            guard let artist = AppleMusicPage.artist(try await artistPage(hit.id)) else { continue }
+            guard !RecordingArtistName.spellings(of: artist.name).isDisjoint(with: spellings) else { continue }
+            if let logoURL = artist.logoURL { return logoURL }
+        }
+        return nil
+    }
+
     /// The same release, and the song is on it at the same length.
     static func accepts(_ album: AppleMusicPage.Album, track: Track, target: RecordingTarget) -> Bool {
         guard sameRelease(album.title, track.album.name) else { return false }

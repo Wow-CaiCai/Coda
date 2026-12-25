@@ -130,11 +130,12 @@ enum Theme {
         }
         /// Cover cards everywhere match the home radar cards.
         static let cardSize: CGFloat = 178
-        /// 2.5 cards across on compact iOS so the third card peeks in as a horizontal scroll cue.
+        /// 2.5 cards across on compact portrait iOS so the third card peeks in as a
+        /// horizontal scroll cue, capped at `cardSize` on wide compact layouts (e.g. iPhone landscape).
         static func compactShelfCardWidth(in containerWidth: CGFloat, inset: CGFloat = contentInset) -> CGFloat {
             guard containerWidth > 0 else { return 136 }
             let usable = containerWidth - inset - Spacing.component * 2
-            return max(124, floor(usable / 2.5))
+            return min(cardSize, max(124, floor(usable / 2.5)))
         }
         /// Row height for a shelf of cover cards: artwork, then up to two lines
         /// of title and one of subtitle.

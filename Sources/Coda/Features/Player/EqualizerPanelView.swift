@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Entry button placed in the Now Playing footer when the experimental
 /// equalizer switch is enabled. Opens as a translucent liquid-glass bottom sheet
@@ -25,18 +28,38 @@ struct NowPlayingEqualizerButton: View {
         .accessibilityValue(store.isEnabled ? store.activePresetName : "已关闭")
         .accessibilityIdentifier("nowPlayingEqualizerButton")
         #if os(iOS)
-        .sheet(isPresented: $isPresented) {
-            EqualizerPanelView()
-                .modifier(EqualizerGlassSheetModifier())
-                .presentationDetents([.fraction(0.82), .large])
-                .presentationDragIndicator(.hidden)
-        }
+        .modifier(EqualizerSheetPresentation(isPresented: $isPresented))
         #else
         .popover(isPresented: $isPresented, arrowEdge: .top) {
             EqualizerPanelView()
                 .frame(width: 380)
         }
         #endif
+    }
+}
+
+#if os(iOS)
+private struct EqualizerSheetPresentation: ViewModifier {
+    @Binding var isPresented: Bool
+
+    private var isPad: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isPad {
+            content
+                .background(IPadEqualizerFormSheetPresenter(isPresented: $isPresented))
+        } else {
+            content
+                .sheet(isPresented: $isPresented) {
+                    EqualizerPanelView()
+                        .modifier(EqualizerGlassSheetModifier())
+                        .presentationDetents([.fraction(0.82), .large])
+                        .presentationDragIndicator(.hidden)
+                }
+        }
     }
 }
 
@@ -56,6 +79,120 @@ private struct EqualizerGlassSheetModifier: ViewModifier {
         }
     }
 }
+
+private struct IPadEqualizerSheetBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        } else {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background(.ultraThinMaterial)
+        }
+    }
+}
+
+/// Presents the equalizer as a UIKit `.formSheet` on iPad so `preferredContentSize`
+/// controls the exact card height on iPadOS 16–26 (avoiding `pageSheet` stretching
+/// to full portrait height while still fitting the reverb controls on one screen).
+private struct IPadEqualizerFormSheetPresenter: UIViewControllerRepresentable {
+    @Binding var isPresented: Bool
+    @Environment(\.self) private var environment
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isPresented: $isPresented)
+    }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let controller = UIViewController()
+        controller.view.backgroundColor = .clear
+        controller.view.isUserInteractionEnabled = false
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        context.coordinator.isPresented = $isPresented
+        context.coordinator.sync(presenter: uiViewController,
+                                 shouldPresent: isPresented,
+                                 environment: environment)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIAdaptivePresentationControllerDelegate {
+        var isPresented: Binding<Bool>
+        private weak var presentedHost: UIHostingController<AnyView>?
+        private static let sheetWidth: CGFloat = 620
+
+        init(isPresented: Binding<Bool>) {
+            self.isPresented = isPresented
+        }
+
+        private static func estimatedHeight() -> CGFloat {
+            let store = EqualizerStore.shared
+            let base: CGFloat = store.mode == .threeBand ? 640 : 620
+            return store.reverbPreset == .off ? base : base + 45
+        }
+
+        func sync(presenter: UIViewController, shouldPresent: Bool, environment: EnvironmentValues) {
+            if shouldPresent {
+                if let host = presentedHost {
+                    host.rootView = makeRootView(environment: environment)
+                    return
+                }
+                guard presenter.view.window != nil else { return }
+                var topPresenter = presenter
+                while let next = topPresenter.presentedViewController, !next.isBeingDismissed {
+                    topPresenter = next
+                }
+
+                let host = UIHostingController(rootView: makeRootView(environment: environment))
+                host.modalPresentationStyle = .formSheet
+                host.view.backgroundColor = .clear
+                host.preferredContentSize = CGSize(width: Self.sheetWidth, height: Self.estimatedHeight())
+                host.presentationController?.delegate = self
+                presentedHost = host
+                topPresenter.present(host, animated: true)
+            } else if let host = presentedHost, !host.isBeingDismissed {
+                presentedHost = nil
+                host.dismiss(animated: true)
+            }
+        }
+
+        private func makeRootView(environment: EnvironmentValues) -> AnyView {
+            AnyView(
+                EqualizerPanelView(onMeasuredContentHeight: { [weak self] height in
+                    self?.updatePreferredHeight(height)
+                })
+                .modifier(IPadEqualizerSheetBackgroundModifier())
+                .environment(\.self, environment)
+            )
+        }
+
+        func updatePreferredHeight(_ height: CGFloat) {
+            guard let host = presentedHost else { return }
+            let target = ceil(height)
+            guard abs(host.preferredContentSize.height - target) > 1 else { return }
+            host.preferredContentSize = CGSize(width: Self.sheetWidth, height: target)
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            presentedHost = nil
+            if isPresented.wrappedValue {
+                isPresented.wrappedValue = false
+            }
+        }
+    }
+}
+
+private struct EqualizerContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+#endif
 
 /// Three vertical equalizer sliders matching `slider.vertical.3`: hollow
 /// circles when inactive, solid filled circles matched to the hollow ring's
@@ -108,6 +245,9 @@ private struct EqualizerSliderGlyph: View {
 /// Translucent single-screen liquid-glass console for presets, 3-band / 10-band
 /// biquad EQ, auto/manual anti-clipping pre-amp, and spatial reverb.
 struct EqualizerPanelView: View {
+    #if os(iOS)
+    var onMeasuredContentHeight: ((CGFloat) -> Void)? = nil
+    #endif
     @ObservedObject private var store = EqualizerStore.shared
 
     @State private var showingSaveAlert = false
@@ -134,7 +274,18 @@ struct EqualizerPanelView: View {
                     .padding(.bottom, 8)
                 ScrollView(.vertical, showsIndicators: false) {
                     panelContent
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: EqualizerContentHeightKey.self,
+                                                       value: proxy.size.height)
+                            }
+                        )
                 }
+            }
+            .onPreferenceChange(EqualizerContentHeightKey.self) { contentHeight in
+                guard contentHeight > 0 else { return }
+                // 25pt accounts for the top drag handle capsule (12 + 5 + 8).
+                onMeasuredContentHeight?(ceil(contentHeight) + 25)
             }
             .onAppear { IOSSystemVolumeHUDCoordinator.shared.beginPassthrough() }
             .onDisappear { IOSSystemVolumeHUDCoordinator.shared.endPassthrough() }

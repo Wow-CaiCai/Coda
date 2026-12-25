@@ -38,18 +38,6 @@ enum EqualizerReverbPreset: String, CaseIterable, Identifiable, Codable, Sendabl
         case .wideSpace: String(localized: "宽广空间")
         }
     }
-
-    var factoryPreset: AVAudioUnitReverbPreset? {
-        switch self {
-        case .off: nil
-        case .smallRoom: .smallRoom
-        case .mediumHall: .mediumHall
-        case .largeHall: .largeHall
-        case .cathedral: .cathedral
-        case .plate: .plate
-        case .wideSpace: .largeChamber
-        }
-    }
 }
 
 struct EqualizerPreset: Identifiable, Equatable, Codable, Sendable {
@@ -419,7 +407,7 @@ final class EqualizerStore: ObservableObject {
                 bandGains: gains.map(Double.init),
                 preampGain: Double(preamp),
                 reverbPreset: reverbPreset,
-                reverbMix: reverbMix
+                reverbMix: reverbPreset == .off ? 0 : reverbMix
             )
         } else {
             next = .bypassed
@@ -489,16 +477,76 @@ final class EqualizerStore: ObservableObject {
 }
 
 /// Real-time 10-band peaking biquad processor implementing Moumusic's exact
-/// Direct Form II Transposed filter formula. Each `AudioPlayerRenderProcessor`
-/// owns its own instance so AutoMix dual decks keep isolated filter states.
+/// Direct Form II Transposed filter formula, plus a pure-Swift stereo Freeverb
+/// spatial reverb stage so iOS 16 and earlier never need an extra
+/// `AVAudioUnitReverb` node in `AVAudioEngine`'s manual rendering graph.
+/// Each `AudioPlayerRenderProcessor` owns its own instance so AutoMix dual
+/// decks keep isolated filter and reverb states.
 final class EqualizerBiquadProcessor: @unchecked Sendable {
     private static let maximumChannels = 8
+    private static let totalFilterStates = maximumChannels * EqualizerStore.bandCount
 
+    /// Fixed-size value-type coefficient table (zero heap allocation, zero ARC
+    /// traffic when copied on the real-time audio render thread).
+    private struct BandCoefficients {
+        var b0: EqualizerBiquad = .identity
+        var b1: EqualizerBiquad = .identity
+        var b2: EqualizerBiquad = .identity
+        var b3: EqualizerBiquad = .identity
+        var b4: EqualizerBiquad = .identity
+        var b5: EqualizerBiquad = .identity
+        var b6: EqualizerBiquad = .identity
+        var b7: EqualizerBiquad = .identity
+        var b8: EqualizerBiquad = .identity
+        var b9: EqualizerBiquad = .identity
+        var activeMask: UInt16 = 0
+
+        @inline(__always)
+        subscript(index: Int) -> EqualizerBiquad {
+            get {
+                switch index {
+                case 0: b0
+                case 1: b1
+                case 2: b2
+                case 3: b3
+                case 4: b4
+                case 5: b5
+                case 6: b6
+                case 7: b7
+                case 8: b8
+                case 9: b9
+                default: .identity
+                }
+            }
+            set {
+                switch index {
+                case 0: b0 = newValue
+                case 1: b1 = newValue
+                case 2: b2 = newValue
+                case 3: b3 = newValue
+                case 4: b4 = newValue
+                case 5: b5 = newValue
+                case 6: b6 = newValue
+                case 7: b7 = newValue
+                case 8: b8 = newValue
+                case 9: b9 = newValue
+                default: break
+                }
+            }
+        }
+    }
+
+    /// Plain value-type snapshot copied under lock on the real-time render
+    /// thread with zero retain/release or heap allocation.
     private struct Snapshot {
         var enabled: Bool = false
         var preampLinear: Float = 1
-        var activeBands: [(bandIndex: Int, coeff: EqualizerBiquad)] = []
+        var bands = BandCoefficients()
         var resetGeneration: UInt64 = 0
+        var reverbEnabled: Bool = false
+        var reverbParams: EqualizerReverbParameters = .off
+        var reverbEngine: Unmanaged<EqualizerFreeverbEngine>?
+        var reverbResetGeneration: UInt64 = 0
     }
 
     private let lock = UnfairLock()
@@ -506,16 +554,29 @@ final class EqualizerBiquadProcessor: @unchecked Sendable {
     private var processingFormatIsFloat32 = false
     private var sampleRate: Double = 44_100
     private var lastAppliedState: EqualizerOutputState = .bypassed
+    private var cachedReverbEngine: EqualizerFreeverbEngine?
+    private var cachedReverbSampleRate: Double = 0
+    /// Retains any allocated reverb engines until processor `deinit` (after
+    /// hardware render callbacks have stopped) so the audio thread never runs
+    /// `swift_release` or `free()`.
+    private var ownedReverbEngines: [EqualizerFreeverbEngine] = []
+    private var lastReverbPreset: EqualizerReverbPreset = .off
 
     // Accessed exclusively on the real-time audio render thread.
     private var lastResetGeneration: UInt64 = 0
-    private var filterStates: [EqualizerBiquadState] = Array(
-        repeating: .zero,
-        count: maximumChannels * EqualizerStore.bandCount
-    )
+    private var lastActiveMask: UInt16 = 0
+    private var lastReverbResetGeneration: UInt64 = 0
+    private let filterStates: UnsafeMutablePointer<EqualizerBiquadState>
 
     init(format: AudioStreamBasicDescription) {
+        let states = UnsafeMutablePointer<EqualizerBiquadState>.allocate(capacity: Self.totalFilterStates)
+        states.initialize(repeating: .zero, count: Self.totalFilterStates)
+        self.filterStates = states
         prepare(with: format)
+    }
+
+    deinit {
+        filterStates.deallocate()
     }
 
     func prepare(with format: AudioStreamBasicDescription) {
@@ -528,15 +589,38 @@ final class EqualizerBiquadProcessor: @unchecked Sendable {
         sampleRate = sr
         processingFormatIsFloat32 = isFloat32
         let currentState = lastAppliedState
+        let needsReverb = currentState.reverbPreset != .off && currentState.reverbMix > 0.5
         lock.unlock()
 
-        let activeBands = Self.buildActiveBands(from: currentState.bandGains, sampleRate: sr)
+        let bands = Self.buildBandCoefficients(from: currentState.bandGains, sampleRate: sr)
+        let reverbEngine = needsReverb ? EqualizerFreeverbEngine(sampleRate: sr) : nil
 
         lock.lock()
         if sampleRate == sr {
-            snapshot.activeBands = activeBands
+            snapshot.bands = bands
+            if let reverbEngine {
+                ownedReverbEngines.append(reverbEngine)
+                cachedReverbEngine = reverbEngine
+                cachedReverbSampleRate = sr
+                snapshot.reverbEngine = Unmanaged.passUnretained(reverbEngine)
+            } else {
+                cachedReverbEngine = nil
+                cachedReverbSampleRate = 0
+                snapshot.reverbEngine = nil
+            }
         }
         snapshot.resetGeneration &+= 1
+        snapshot.reverbResetGeneration &+= 1
+        lock.unlock()
+    }
+
+    /// Schedules a click-free reset of biquad filter states and reverb delay
+    /// lines on the next render callback (called on pause, stop, and seek so
+    /// stale reverb tails never bleed across playback boundaries).
+    func resetState() {
+        lock.lock()
+        snapshot.resetGeneration &+= 1
+        snapshot.reverbResetGeneration &+= 1
         lock.unlock()
     }
 
@@ -544,21 +628,50 @@ final class EqualizerBiquadProcessor: @unchecked Sendable {
         lock.lock()
         let sr = sampleRate
         lastAppliedState = state
+        let existingEngine = cachedReverbSampleRate == sr ? cachedReverbEngine : nil
         lock.unlock()
 
-        // Compute biquad coefficients outside the lock so slider drags never
-        // stall the real-time audio render thread.
+        // Compute biquad coefficients and allocate reverb delay lines outside
+        // the lock so UI updates never stall the real-time audio render thread.
         let preampLinear = EqualizerStore.linearGain(for: EqualizerStore.normalizedGain(state.preampGain))
-        let activeBands = Self.buildActiveBands(from: state.bandGains, sampleRate: sr)
+        let bands = Self.buildBandCoefficients(from: state.bandGains, sampleRate: sr)
+        let reverbParams = EqualizerReverbParameters(preset: state.reverbPreset, mix: state.reverbMix)
+        let reverbEnabled = reverbParams.isEnabled
+        let allocatedReverbEngine: EqualizerFreeverbEngine?
+        if reverbEnabled, existingEngine == nil {
+            allocatedReverbEngine = EqualizerFreeverbEngine(sampleRate: sr)
+        } else {
+            allocatedReverbEngine = nil
+        }
 
         lock.lock()
         let wasEnabled = snapshot.enabled
+        let wasReverbEnabled = snapshot.reverbEnabled
+        let presetChanged = lastReverbPreset != state.reverbPreset
         snapshot.enabled = state.isEQEnabled
         snapshot.preampLinear = preampLinear
-        snapshot.activeBands = activeBands
+        snapshot.bands = bands
         if !wasEnabled && state.isEQEnabled {
             snapshot.resetGeneration &+= 1
         }
+        snapshot.reverbEnabled = reverbEnabled
+        snapshot.reverbParams = reverbParams
+        if sampleRate == sr {
+            if let allocatedReverbEngine {
+                ownedReverbEngines.append(allocatedReverbEngine)
+                cachedReverbEngine = allocatedReverbEngine
+                cachedReverbSampleRate = sr
+                snapshot.reverbEngine = Unmanaged.passUnretained(allocatedReverbEngine)
+            } else if let existingEngine {
+                cachedReverbEngine = existingEngine
+                cachedReverbSampleRate = sr
+                snapshot.reverbEngine = Unmanaged.passUnretained(existingEngine)
+            }
+        }
+        if reverbEnabled && (!wasReverbEnabled || presetChanged) {
+            snapshot.reverbResetGeneration &+= 1
+        }
+        lastReverbPreset = state.reverbPreset
         lock.unlock()
     }
 
@@ -570,71 +683,114 @@ final class EqualizerBiquadProcessor: @unchecked Sendable {
         let isFloat32 = processingFormatIsFloat32
         lock.unlock()
 
-        guard snap.enabled, isFloat32 else { return }
+        guard isFloat32, snap.enabled || snap.reverbEnabled else { return }
 
-        if lastResetGeneration != snap.resetGeneration {
-            for index in filterStates.indices {
-                filterStates[index] = .zero
-            }
-            lastResetGeneration = snap.resetGeneration
-        }
-
-        let activeBands = snap.activeBands
-        let preampLinear = snap.preampLinear
-        if activeBands.isEmpty && abs(preampLinear - 1) < 0.0001 {
-            return
-        }
-
-        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
-        let bandCount = EqualizerStore.bandCount
-        var firstChannelIndex = 0
-        for buffer in buffers {
-            let channelCount = max(Int(buffer.mNumberChannels), 1)
-            defer { firstChannelIndex += channelCount }
-            guard let rawData = buffer.mData else { continue }
-            let samples = rawData.assumingMemoryBound(to: Float.self)
-            let availableFrames = Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * channelCount)
-            let framesToProcess = min(frameCount, availableFrames)
-            guard framesToProcess > 0 else { continue }
-
-            for channelOffset in 0..<channelCount {
-                let channel = min(firstChannelIndex + channelOffset, Self.maximumChannels - 1)
-                let stateOffset = channel * bandCount
-                for frame in 0..<framesToProcess {
-                    let sampleIndex = frame * channelCount + channelOffset
-                    var sample = samples[sampleIndex] * preampLinear
-                    for active in activeBands {
-                        let stateIndex = stateOffset + active.bandIndex
-                        let coefficient = active.coeff
-                        var state = filterStates[stateIndex]
-                        let filtered = coefficient.b0 * sample + state.z1
-                        state.z1 = coefficient.b1 * sample - coefficient.a1 * filtered + state.z2
-                        state.z2 = coefficient.b2 * sample - coefficient.a2 * filtered
-                        filterStates[stateIndex] = state
-                        sample = filtered
+        if snap.enabled {
+            let activeMask = snap.bands.activeMask
+            if lastResetGeneration != snap.resetGeneration {
+                filterStates.initialize(repeating: .zero, count: Self.totalFilterStates)
+                lastResetGeneration = snap.resetGeneration
+                lastActiveMask = activeMask
+            } else {
+                let newlyActivated = activeMask & ~lastActiveMask
+                if newlyActivated != 0 {
+                    let bandCount = EqualizerStore.bandCount
+                    for band in 0..<bandCount where (newlyActivated & (1 << band)) != 0 {
+                        for channel in 0..<Self.maximumChannels {
+                            filterStates[channel * bandCount + band] = .zero
+                        }
                     }
-                    samples[sampleIndex] = sample.isFinite ? min(max(sample, -4), 4) : 0
+                }
+                lastActiveMask = activeMask
+            }
+
+            let preampLinear = snap.preampLinear
+            let hasPreamp = abs(preampLinear - 1) >= 0.0001
+            if activeMask != 0 || hasPreamp {
+                let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+                let bandCount = EqualizerStore.bandCount
+                var firstChannelIndex = 0
+                for buffer in buffers {
+                    let channelCount = max(Int(buffer.mNumberChannels), 1)
+                    defer { firstChannelIndex += channelCount }
+                    guard let rawData = buffer.mData else { continue }
+                    let samples = rawData.assumingMemoryBound(to: Float.self)
+                    let availableFrames = Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * channelCount)
+                    let framesToProcess = min(frameCount, availableFrames)
+                    guard framesToProcess > 0 else { continue }
+
+                    if activeMask == 0 {
+                        let totalSamples = framesToProcess * channelCount
+                        for idx in 0..<totalSamples {
+                            let raw = samples[idx]
+                            let scaled = raw.isFinite ? raw * preampLinear : 0
+                            samples[idx] = min(max(scaled, -4), 4)
+                        }
+                        continue
+                    }
+
+                    for channelOffset in 0..<channelCount {
+                        let channel = min(firstChannelIndex + channelOffset, Self.maximumChannels - 1)
+                        let stateOffset = channel * bandCount
+                        for frame in 0..<framesToProcess {
+                            let sampleIndex = frame * channelCount + channelOffset
+                            let raw = samples[sampleIndex]
+                            var sample = raw.isFinite ? raw * preampLinear : 0
+                            var mask = activeMask
+                            while mask != 0 {
+                                let band = mask.trailingZeroBitCount
+                                mask &= mask - 1
+                                let stateIndex = stateOffset + band
+                                let coefficient = snap.bands[band]
+                                var state = filterStates[stateIndex]
+                                var filtered = coefficient.b0 * sample + state.z1
+                                var z1 = coefficient.b1 * sample - coefficient.a1 * filtered + state.z2
+                                var z2 = coefficient.b2 * sample - coefficient.a2 * filtered
+                                if !filtered.isFinite || !z1.isFinite || !z2.isFinite {
+                                    filtered = 0
+                                    z1 = 0
+                                    z2 = 0
+                                } else {
+                                    if abs(z1) < 1e-20 { z1 = 0 }
+                                    if abs(z2) < 1e-20 { z2 = 0 }
+                                }
+                                state.z1 = z1
+                                state.z2 = z2
+                                filterStates[stateIndex] = state
+                                sample = filtered
+                            }
+                            samples[sampleIndex] = sample.isFinite ? min(max(sample, -4), 4) : 0
+                        }
+                    }
                 }
             }
         }
+
+        if snap.reverbEnabled, let reverbRef = snap.reverbEngine {
+            let reverbEngine = reverbRef.takeUnretainedValue()
+            if lastReverbResetGeneration != snap.reverbResetGeneration {
+                reverbEngine.clear()
+                lastReverbResetGeneration = snap.reverbResetGeneration
+            }
+            reverbEngine.process(bufferList: bufferList, frameCount: frameCount, params: snap.reverbParams)
+        }
     }
 
-    private static func buildActiveBands(
+    private static func buildBandCoefficients(
         from gains: [Double],
         sampleRate: Double
-    ) -> [(bandIndex: Int, coeff: EqualizerBiquad)] {
+    ) -> BandCoefficients {
         let normalized = EqualizerStore.normalizedGains(gains)
-        var result: [(bandIndex: Int, coeff: EqualizerBiquad)] = []
-        result.reserveCapacity(EqualizerStore.bandCount)
+        var result = BandCoefficients()
         for index in 0..<EqualizerStore.bandCount {
             let gain = normalized[index]
             guard abs(gain) > 0.001 else { continue }
-            let coeff = EqualizerBiquad.peaking(
+            result[index] = EqualizerBiquad.peaking(
                 frequency: EqualizerStore.bandFrequencies[index],
                 gain: gain,
                 sampleRate: sampleRate
             )
-            result.append((bandIndex: index, coeff: coeff))
+            result.activeMask |= (1 << index)
         }
         return result
     }
@@ -671,4 +827,298 @@ private struct EqualizerBiquadState {
     var z1: Float = 0
     var z2: Float = 0
     static let zero = EqualizerBiquadState()
+}
+
+private struct EqualizerReverbParameters {
+    let isEnabled: Bool
+    let feedback: Float
+    let damp1: Float
+    let damp2: Float
+    let wet1: Float
+    let wet2: Float
+    let dry: Float
+
+    static let off = EqualizerReverbParameters(
+        isEnabled: false,
+        feedback: 0,
+        damp1: 0,
+        damp2: 1,
+        wet1: 0,
+        wet2: 0,
+        dry: 1
+    )
+
+    init(
+        isEnabled: Bool,
+        feedback: Float,
+        damp1: Float,
+        damp2: Float,
+        wet1: Float,
+        wet2: Float,
+        dry: Float
+    ) {
+        self.isEnabled = isEnabled
+        self.feedback = feedback
+        self.damp1 = damp1
+        self.damp2 = damp2
+        self.wet1 = wet1
+        self.wet2 = wet2
+        self.dry = dry
+    }
+
+    init(preset: EqualizerReverbPreset, mix: Float) {
+        guard preset != .off, mix > 0.5 else {
+            self = .off
+            return
+        }
+        let m = min(max(mix / 100, 0), 1)
+        let roomSize: Float
+        let damping: Float
+        let width: Float
+        let wetScale: Float
+        switch preset {
+        case .off:
+            self = .off
+            return
+        case .smallRoom:
+            roomSize = 0.72; damping = 0.55; width = 0.70; wetScale = 1.35
+        case .mediumHall:
+            roomSize = 0.82; damping = 0.42; width = 0.85; wetScale = 1.60
+        case .largeHall:
+            roomSize = 0.88; damping = 0.35; width = 0.92; wetScale = 1.80
+        case .cathedral:
+            roomSize = 0.93; damping = 0.25; width = 1.00; wetScale = 2.00
+        case .plate:
+            roomSize = 0.84; damping = 0.18; width = 0.80; wetScale = 1.75
+        case .wideSpace:
+            roomSize = 0.90; damping = 0.30; width = 1.00; wetScale = 1.95
+        }
+        let wet = m * wetScale
+        self.isEnabled = true
+        self.feedback = roomSize
+        self.damp1 = damping
+        self.damp2 = 1 - damping
+        self.wet1 = wet * (width * 0.5 + 0.5)
+        self.wet2 = wet * ((1 - width) * 0.5)
+        self.dry = 1 - m * 0.35
+    }
+}
+
+/// Flat-buffer stereo Freeverb (8 parallel damped comb filters + 4 series
+/// allpass filters per channel). Constructed off the render thread and mutated
+/// exclusively on the real-time audio render thread with zero allocations,
+/// zero Swift bounds checks, and zero ARC traffic.
+private final class EqualizerFreeverbEngine: @unchecked Sendable {
+    private static let baseCombLengths = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+    private static let baseAllpassLengths = [556, 441, 341, 225]
+    private static let combCount = 8
+    private static let allpassCount = 4
+    private static let totalCombs = combCount * 2
+    private static let totalAllpasses = allpassCount * 2
+    private static let stereoSpread = 23
+    private static let inputGain: Float = 0.015
+    private static let allpassFeedback: Float = 0.5
+
+    private let delayStorage: UnsafeMutablePointer<Float>
+    private let totalSamples: Int
+    private let combBase: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    private let combLength: UnsafeMutablePointer<Int>
+    private let combIndex: UnsafeMutablePointer<Int>
+    private let combStore: UnsafeMutablePointer<Float>
+    private let allpassBase: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    private let allpassLength: UnsafeMutablePointer<Int>
+    private let allpassIndex: UnsafeMutablePointer<Int>
+
+    init(sampleRate: Double) {
+        let scale = max(sampleRate, 8_000) / 44_100.0
+        let spread = max(Int((Double(Self.stereoSpread) * scale).rounded()), 1)
+
+        var combLengths = Array(repeating: 0, count: Self.totalCombs)
+        var allpassLengths = Array(repeating: 0, count: Self.totalAllpasses)
+        var sum = 0
+        for i in 0..<Self.combCount {
+            let leftLen = max(Int((Double(Self.baseCombLengths[i]) * scale).rounded()), 8)
+            let rightLen = max(leftLen + spread, 8)
+            combLengths[i] = leftLen
+            combLengths[i + Self.combCount] = rightLen
+            sum += leftLen + rightLen
+        }
+        for i in 0..<Self.allpassCount {
+            let leftLen = max(Int((Double(Self.baseAllpassLengths[i]) * scale).rounded()), 8)
+            let rightLen = max(leftLen + spread, 8)
+            allpassLengths[i] = leftLen
+            allpassLengths[i + Self.allpassCount] = rightLen
+            sum += leftLen + rightLen
+        }
+
+        totalSamples = sum
+        delayStorage = UnsafeMutablePointer<Float>.allocate(capacity: sum)
+        delayStorage.initialize(repeating: 0, count: sum)
+
+        combBase = UnsafeMutablePointer<UnsafeMutablePointer<Float>>.allocate(capacity: Self.totalCombs)
+        combLength = UnsafeMutablePointer<Int>.allocate(capacity: Self.totalCombs)
+        combIndex = UnsafeMutablePointer<Int>.allocate(capacity: Self.totalCombs)
+        combStore = UnsafeMutablePointer<Float>.allocate(capacity: Self.totalCombs)
+
+        allpassBase = UnsafeMutablePointer<UnsafeMutablePointer<Float>>.allocate(capacity: Self.totalAllpasses)
+        allpassLength = UnsafeMutablePointer<Int>.allocate(capacity: Self.totalAllpasses)
+        allpassIndex = UnsafeMutablePointer<Int>.allocate(capacity: Self.totalAllpasses)
+
+        var offset = 0
+        for i in 0..<Self.totalCombs {
+            combBase[i] = delayStorage.advanced(by: offset)
+            combLength[i] = combLengths[i]
+            combIndex[i] = 0
+            combStore[i] = 0
+            offset += combLengths[i]
+        }
+        for i in 0..<Self.totalAllpasses {
+            allpassBase[i] = delayStorage.advanced(by: offset)
+            allpassLength[i] = allpassLengths[i]
+            allpassIndex[i] = 0
+            offset += allpassLengths[i]
+        }
+    }
+
+    deinit {
+        delayStorage.deallocate()
+        combBase.deallocate()
+        combLength.deallocate()
+        combIndex.deallocate()
+        combStore.deallocate()
+        allpassBase.deallocate()
+        allpassLength.deallocate()
+        allpassIndex.deallocate()
+    }
+
+    func clear() {
+        delayStorage.initialize(repeating: 0, count: totalSamples)
+        combIndex.initialize(repeating: 0, count: Self.totalCombs)
+        combStore.initialize(repeating: 0, count: Self.totalCombs)
+        allpassIndex.initialize(repeating: 0, count: Self.totalAllpasses)
+    }
+
+    func process(
+        bufferList: UnsafeMutablePointer<AudioBufferList>,
+        frameCount: Int,
+        params: EqualizerReverbParameters
+    ) {
+        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+        guard !buffers.isEmpty else { return }
+
+        if buffers.count == 1 {
+            let buffer = buffers[0]
+            let channels = max(Int(buffer.mNumberChannels), 1)
+            guard let rawData = buffer.mData else { return }
+            let samples = rawData.assumingMemoryBound(to: Float.self)
+            let availableFrames = Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * channels)
+            let frames = min(frameCount, availableFrames)
+            guard frames > 0 else { return }
+
+            if channels >= 2 {
+                for frame in 0..<frames {
+                    let base = frame * channels
+                    let inL = samples[base]
+                    let inR = samples[base + 1]
+                    let (outL, outR) = processStereoSample(inL: inL, inR: inR, params: params)
+                    samples[base] = outL
+                    samples[base + 1] = outR
+                }
+            } else {
+                for frame in 0..<frames {
+                    let input = samples[frame]
+                    let (outL, outR) = processStereoSample(inL: input, inR: input, params: params)
+                    samples[frame] = (outL + outR) * 0.5
+                }
+            }
+        } else if buffers.count >= 2,
+                  let rawL = buffers[0].mData,
+                  let rawR = buffers[1].mData {
+            let samplesL = rawL.assumingMemoryBound(to: Float.self)
+            let samplesR = rawR.assumingMemoryBound(to: Float.self)
+            let framesL = Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size
+            let framesR = Int(buffers[1].mDataByteSize) / MemoryLayout<Float>.size
+            let frames = min(frameCount, framesL, framesR)
+            guard frames > 0 else { return }
+            for frame in 0..<frames {
+                let (outL, outR) = processStereoSample(inL: samplesL[frame], inR: samplesR[frame], params: params)
+                samplesL[frame] = outL
+                samplesR[frame] = outR
+            }
+        }
+    }
+
+    @inline(__always)
+    private func processStereoSample(
+        inL: Float,
+        inR: Float,
+        params: EqualizerReverbParameters
+    ) -> (Float, Float) {
+        let safeInL: Float = inL.isFinite ? inL : 0
+        let safeInR: Float = inR.isFinite ? inR : 0
+        let monoInput = (safeInL + safeInR) * Self.inputGain
+        var accL: Float = 0
+        var accR: Float = 0
+        let fb = params.feedback
+        let d1 = params.damp1
+        let d2 = params.damp2
+
+        for i in 0..<Self.combCount {
+            let bufL = combBase[i]
+            let idxL = combIndex[i]
+            let outL = bufL[idxL]
+            var storeL = outL * d2 + combStore[i] * d1
+            if !storeL.isFinite || abs(storeL) < 1e-20 { storeL = 0 }
+            combStore[i] = storeL
+            var nextL = monoInput + storeL * fb
+            if !nextL.isFinite { nextL = 0 }
+            bufL[idxL] = nextL
+            let nextIdxL = idxL + 1
+            combIndex[i] = nextIdxL >= combLength[i] ? 0 : nextIdxL
+            accL += outL
+
+            let r = i + Self.combCount
+            let bufR = combBase[r]
+            let idxR = combIndex[r]
+            let outR = bufR[idxR]
+            var storeR = outR * d2 + combStore[r] * d1
+            if !storeR.isFinite || abs(storeR) < 1e-20 { storeR = 0 }
+            combStore[r] = storeR
+            var nextR = monoInput + storeR * fb
+            if !nextR.isFinite { nextR = 0 }
+            bufR[idxR] = nextR
+            let nextIdxR = idxR + 1
+            combIndex[r] = nextIdxR >= combLength[r] ? 0 : nextIdxR
+            accR += outR
+        }
+
+        for i in 0..<Self.allpassCount {
+            let bufL = allpassBase[i]
+            let idxL = allpassIndex[i]
+            let bufOutL = bufL[idxL]
+            var nextL = accL + bufOutL * Self.allpassFeedback
+            if !nextL.isFinite || abs(nextL) < 1e-20 { nextL = 0 }
+            bufL[idxL] = nextL
+            let nextIdxL = idxL + 1
+            allpassIndex[i] = nextIdxL >= allpassLength[i] ? 0 : nextIdxL
+            accL = bufOutL - accL
+
+            let r = i + Self.allpassCount
+            let bufR = allpassBase[r]
+            let idxR = allpassIndex[r]
+            let bufOutR = bufR[idxR]
+            var nextR = accR + bufOutR * Self.allpassFeedback
+            if !nextR.isFinite || abs(nextR) < 1e-20 { nextR = 0 }
+            bufR[idxR] = nextR
+            let nextIdxR = idxR + 1
+            allpassIndex[r] = nextIdxR >= allpassLength[r] ? 0 : nextIdxR
+            accR = bufOutR - accR
+        }
+
+        let outL = safeInL * params.dry + accL * params.wet1 + accR * params.wet2
+        let outR = safeInR * params.dry + accR * params.wet1 + accL * params.wet2
+        let clampedL = outL.isFinite ? min(max(outL, -4), 4) : safeInL
+        let clampedR = outR.isFinite ? min(max(outR, -4), 4) : safeInR
+        return (clampedL, clampedR)
+    }
 }

@@ -31,7 +31,7 @@ struct AggregateHomeView: View {
                     } else {
                         AggregateFeaturedRow(slots: slots, resetKey: providerKey)
                             .equatable()
-                            .pageSection(kind: "home-featured", estimatedHeight: 428)
+                            .pageSection(kind: "home-featured", estimatedHeight: FeaturedCard.height)
                             .pageHeaderTopPadding(8)
                         // One flat list, one view per section: platforms that expand into a
                         // changing number of rows make the lazy stack lose track of its rows.
@@ -70,7 +70,7 @@ struct AggregateHomeView: View {
     }
 }
 
-/// 「专属精选推荐」: one row of tall cards across all platforms.
+/// Featured row of tall cards across all platforms.
 private struct AggregateFeaturedRow: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.slots == rhs.slots && lhs.resetKey == rhs.resetKey
@@ -87,34 +87,28 @@ private struct AggregateFeaturedRow: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            SectionHeader(title: "专属精选推荐")
-                .frame(maxWidth: .infinity, minHeight: HomeLayout.songHeaderHeight, alignment: .leading)
-                .padding(.horizontal, Theme.Layout.contentInset)
-                .aboveHorizontalScroller()
-            HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
-                                       pageSize: 10, horizontalInset: phoneLayout.contentInset,
-                                       spacing: Theme.Spacing.control,
-                                       paginatesLocally: false) { visibleCount in
-                LazyHStack(spacing: Theme.Spacing.control) {
-                    ForEach(slots.prefix(visibleCount)) { slot in
-                        if let feature = slot.feature {
-                            AggregateFeatureCard(feature: feature)
-                                .equatable()
-                        } else {
-                            SkeletonView(cornerRadius: Theme.Radius.featured)
-                                .frame(width: FeaturedCard.width, height: FeaturedCard.height)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel("正在加载推荐卡片")
-                        }
+        HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
+                                   pageSize: 10, horizontalInset: phoneLayout.contentInset,
+                                   spacing: Theme.Spacing.control,
+                                   paginatesLocally: false) { visibleCount in
+            LazyHStack(spacing: Theme.Spacing.control) {
+                ForEach(slots.prefix(visibleCount)) { slot in
+                    if let feature = slot.feature {
+                        AggregateFeatureCard(feature: feature)
+                            .equatable()
+                    } else {
+                        SkeletonView(cornerRadius: Theme.Radius.featured)
+                            .frame(width: FeaturedCard.width, height: FeaturedCard.height)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("正在加载推荐卡片")
                     }
                 }
-                .frame(height: FeaturedCard.height)
-            } placeholder: {
-                EmptyView()
             }
-            .compatScrollClipDisabled()
+            .frame(height: FeaturedCard.height)
+        } placeholder: {
+            EmptyView()
         }
+        .compatScrollClipDisabled()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("aggregateFeaturedRow")
     }

@@ -898,6 +898,7 @@ open class AudioPlayer {
         audioEngine.reset()
         audioEngine.pause()
         outputUnit?.stopHardware()
+        playerRenderProcessor.resetUserEqualizerState()
         StreamingLogger.debug("engine paused ⏸", category: .generic)
     }
 
@@ -906,6 +907,7 @@ open class AudioPlayer {
     /// - parameter reason: A value of `AudioPlayerStopReason` indicating the reason the engine stopped.
     private func stopEngine(reason: AudioPlayerStopReason) {
         playerRenderProcessor.clearFadeCompletion()
+        playerRenderProcessor.resetUserEqualizerState()
         audioEngine.stop()
         outputUnit?.stopHardware()
         rendererContext.resetBuffers()
@@ -1012,6 +1014,7 @@ open class AudioPlayer {
     private func processSeekTime() {
         assert(playerContext.audioReadingEntry === playerContext.audioPlayingEntry,
                "reading and playing entry must be the same")
+        playerRenderProcessor.resetUserEqualizerState()
         fileStreamProcessor.processSeek()
     }
 

@@ -35,6 +35,10 @@ final class AudioPlayerRenderProcessor: NSObject {
         userEqualizer.apply(state)
     }
 
+    func resetUserEqualizerState() {
+        userEqualizer.resetState()
+    }
+
     func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
         if let slot = vocalRenderSlot {
             vocal_render_slot_set_buffer(slot, pointer)
@@ -547,7 +551,9 @@ final class AudioPlayerRenderProcessor: NSObject {
                 return 0
             }
         }
-        userEqualizer.process(bufferList: rendererContext.inOutAudioBufferList, frameCount: Int(inNumberFrames))
+        if renderStatus == .success {
+            userEqualizer.process(bufferList: rendererContext.inOutAudioBufferList, frameCount: Int(inNumberFrames))
+        }
         applyGainRamp(to: rendererContext.inOutAudioBufferList[0].mBuffers, frameCount: Int(inNumberFrames))
         return status
     }

@@ -26,6 +26,7 @@ struct ScenePreservingScrollView<Content: View>: View {
     @Environment(\.sceneScrollStore) private var scrollStore
     @Environment(\.sceneScrollPage) private var scrollPage
     @Environment(\.iPadChrome) private var iPadChrome
+    @Environment(\.delaysTopScrollBlurUntilHeroExits) private var delaysTopScrollBlurUntilHeroExits
 
     private var allowsChromeOverflow: Bool {
         UIDevice.current.userInterfaceIdiom == .pad && !compactWindowLayout
@@ -92,10 +93,12 @@ struct ScenePreservingScrollView<Content: View>: View {
         ScrollView(axes, showsIndicators: showsIndicators) {
             content()
                 #if os(iOS)
+                .environment(\.scrollTopPullDown, isPrimaryContent && axes.contains(.vertical) ? position.pullDown : nil)
                 .background(SceneScrollProbe(position: position,
                     store: axes.contains(.vertical) ? scrollStore : nil, page: scrollPage,
                     isPrimaryContent: isPrimaryContent && axes == .vertical,
-                    allowsChromeOverflow: allowsChromeOverflow))
+                    allowsChromeOverflow: allowsChromeOverflow,
+                    ignoresTopSafeArea: delaysTopScrollBlurUntilHeroExits))
                 #endif
                 .padding(.vertical, verticalClearance)
                 .padding(.leading, leadingChromeOverflow)
@@ -583,6 +586,28 @@ private struct SceneScrollPageKey: EnvironmentKey {
     static let defaultValue: SceneScrollPositionStore.Page? = nil
 }
 
+/// Live pull-down overscroll distance (including active `UIRefreshControl` inset)
+/// from the enclosing vertical `UIScrollView`, kept in its own observable object
+/// so only full-bleed hero artwork re-evaluates during overscroll / refresh.
+final class ScrollTopPullDown: ObservableObject {
+    @Published private(set) var offset: CGFloat = 0
+
+    func update(_ value: CGFloat) {
+        let clamped = max(0, value)
+        if clamped == 0 {
+            guard offset != 0 else { return }
+            offset = 0
+            return
+        }
+        guard abs(clamped - offset) > 0.25 else { return }
+        offset = clamped
+    }
+}
+
+private struct ScrollTopPullDownKey: EnvironmentKey {
+    static let defaultValue: ScrollTopPullDown? = nil
+}
+
 extension EnvironmentValues {
     var sceneScrollStore: SceneScrollPositionStore? {
         get { self[SceneScrollStoreKey.self] }
@@ -593,6 +618,11 @@ extension EnvironmentValues {
         get { self[SceneScrollPageKey.self] }
         set { self[SceneScrollPageKey.self] = newValue }
     }
+
+    var scrollTopPullDown: ScrollTopPullDown? {
+        get { self[ScrollTopPullDownKey.self] }
+        set { self[ScrollTopPullDownKey.self] = newValue }
+    }
 }
 
 private struct SceneScrollProbe: UIViewRepresentable {
@@ -602,9 +632,11 @@ private struct SceneScrollProbe: UIViewRepresentable {
     let isPrimaryContent: Bool
     var searchesDescendants = false
     var allowsChromeOverflow = false
+    var ignoresTopSafeArea = false
 
     func makeUIView(context: Context) -> Probe {
         position?.configure(store: store, page: page)
+        position?.setIgnoresTopSafeArea(ignoresTopSafeArea)
         let probe = Probe()
         probe.isUserInteractionEnabled = false
         probe.position = position
@@ -616,6 +648,7 @@ private struct SceneScrollProbe: UIViewRepresentable {
 
     func updateUIView(_ view: Probe, context: Context) {
         position?.configure(store: store, page: page)
+        position?.setIgnoresTopSafeArea(ignoresTopSafeArea)
         view.isPrimaryContent = isPrimaryContent
         view.searchesDescendants = searchesDescendants
         view.allowsChromeOverflow = allowsChromeOverflow
@@ -832,6 +865,8 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
     private var applying = false
     private var restoreScheduled = false
     private var settleWork: DispatchWorkItem?
+    private var ignoresTopSafeArea = false
+    let pullDown = ScrollTopPullDown()
     var onTopScrollChange: ((CGFloat) -> Void)?
 
     var currentTopScrollDistance: CGFloat {
@@ -865,6 +900,29 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
         if scrollView != nil, !suspended { beginRestoring() }
     }
 
+    func setIgnoresTopSafeArea(_ ignores: Bool) {
+        guard ignoresTopSafeArea != ignores else { return }
+        ignoresTopSafeArea = ignores
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let scroll = self.scrollView else { return }
+            self.updatePullDown(for: scroll)
+        }
+    }
+
+    private func updatePullDown(for scroll: UIScrollView) {
+        let value: CGFloat
+        if ignoresTopSafeArea {
+            value = max(0, -scroll.contentOffset.y)
+        } else {
+            let refreshInset: CGFloat = (scroll.refreshControl?.isRefreshing == true)
+                ? (scroll.refreshControl?.bounds.height ?? 0)
+                : 0
+            let baseTopInset = max(0, scroll.adjustedContentInset.top - refreshInset)
+            value = max(0, -(scroll.contentOffset.y + baseTopInset))
+        }
+        pullDown.update(value)
+    }
+
     func attach(_ scroll: UIScrollView) {
         guard scrollView !== scroll else { return }
         scrollView?.panGestureRecognizer.removeTarget(self, action: #selector(userDidScroll))
@@ -879,6 +937,7 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
                 guard let self else { return }
                 let scrolled = max(0, scroll.contentOffset.y + scroll.adjustedContentInset.top)
                 self.onTopScrollChange?(scrolled)
+                self.updatePullDown(for: scroll)
                 guard !self.applying, !self.followInsets(of: scroll) else { return }
                 if self.restoring { self.scheduleRestore() }
                 else if !self.suspended && !self.startsAtTop { self.offset = self.recorded(scroll) }
@@ -887,11 +946,17 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
                 if self?.restoring == true { self?.scheduleRestore() }
             },
             scroll.observe(\.bounds, options: [.new]) { [weak self] scroll, _ in
-                guard let self, !self.applying, !self.followInsets(of: scroll) else { return }
+                guard let self else { return }
+                self.updatePullDown(for: scroll)
+                guard !self.applying, !self.followInsets(of: scroll) else { return }
                 if self.restoring { self.scheduleRestore() }
             }
         ]
         onTopScrollChange?(max(0, scroll.contentOffset.y + scroll.adjustedContentInset.top))
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let scroll = self.scrollView else { return }
+            self.updatePullDown(for: scroll)
+        }
         // A replacement scroll view must use the old page position as well.
         if !suspended { beginRestoring() }
     }

@@ -60,13 +60,26 @@ struct LyricsPanel: View {
             Button {
                 PlayerService.shared.activePanel = nil
             } label: {
+                #if os(iOS)
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(.primary.opacity(0.08), in: Circle())
+                    .frame(width: 40, height: 40)
+                    .contentShape(Circle())
+                    .padding(-6)
+                #else
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
                     .background(.primary.opacity(0.06), in: Circle())
+                    .contentShape(Circle())
+                #endif
             }
             .buttonStyle(.pressable)
+            .accessibilityLabel("关闭")
         }
         .padding(.horizontal, Theme.Spacing.component)
         .padding(.vertical, Theme.Spacing.component)
@@ -250,13 +263,26 @@ struct QueuePanel: View {
             Button {
                 player.activePanel = nil
             } label: {
+                #if os(iOS)
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(.primary.opacity(0.08), in: Circle())
+                    .frame(width: 40, height: 40)
+                    .contentShape(Circle())
+                    .padding(-6)
+                #else
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
                     .background(.primary.opacity(0.06), in: Circle())
+                    .contentShape(Circle())
+                #endif
             }
             .buttonStyle(.pressable)
+            .accessibilityLabel("关闭")
         }
         .padding(.horizontal, Theme.Spacing.component)
         .padding(.vertical, Theme.Spacing.component)

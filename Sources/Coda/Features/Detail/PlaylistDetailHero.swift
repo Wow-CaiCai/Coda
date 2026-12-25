@@ -23,7 +23,16 @@ enum FullBleedScrollBlurStyle: Equatable {
 struct PlaylistHeader<Actions: View>: View {
     var phoneLayout = PhonePageLayout()
     @Environment(\.detailSidebarLayout) private var sidebarLayout
-    private var usesWideDetailHeader: Bool { !phoneLayout.isEnabled }
+    #if os(iOS)
+    @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+    #endif
+    private var usesWideDetailHeader: Bool {
+        #if os(iOS)
+        !phoneLayout.isEnabled || phoneLandscapeChrome
+        #else
+        !phoneLayout.isEnabled
+        #endif
+    }
     let artworkURL: String?
     let title: String
     let subtitle: String
@@ -278,10 +287,30 @@ struct PlaylistSearchBar: View {
     }
 }
 
+#if os(iOS)
+private struct FullBleedPullDownReader<Content: View>: View {
+    @ObservedObject var tracker: ScrollTopPullDown
+    @ViewBuilder var content: (CGFloat) -> Content
+
+    var body: some View {
+        content(tracker.offset)
+    }
+}
+#endif
+
 /// Collection header with the author avatar and actions.
 struct PlaylistDetailHero<Actions: View>: View {
     var phoneLayout = PhonePageLayout()
-    private var usesWideDetailHeader: Bool { !phoneLayout.isEnabled }
+    #if os(iOS)
+    @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+    #endif
+    private var usesWideDetailHeader: Bool {
+        #if os(iOS)
+        !phoneLayout.isEnabled || phoneLandscapeChrome
+        #else
+        !phoneLayout.isEnabled
+        #endif
+    }
     let artworkURL: String?
     let title: String
     let subtitle: String
@@ -302,6 +331,9 @@ struct PlaylistDetailHero<Actions: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.detailPaletteReady) private var paletteReady
     @Environment(\.detailPageTint) private var detailPageTint
+    #if os(iOS)
+    @Environment(\.scrollTopPullDown) private var scrollTopPullDown
+    #endif
     @State private var availableWidth: CGFloat = 320
     #if os(iOS)
     @State private var motionVideoReady = false
@@ -329,7 +361,7 @@ struct PlaylistDetailHero<Actions: View>: View {
             IPadDetailHeader(artworkURL: artworkURL, title: title,
                                  subtitle: subtitle, subtitleDestination: subtitleDestination, avatarURL: avatarURL,
                                  metadataText: metadataText, circularArtwork: circularArtwork,
-                                 showsAvatar: showsAvatar, isLoading: isLoading, actions: actions)
+                                 showsAvatar: showsAvatar, showsSubtitle: showsSubtitle, isLoading: isLoading, actions: actions)
         } else if fullBleedArtwork {
             fullBleedPhoneHero
         } else {
@@ -347,67 +379,29 @@ struct PlaylistDetailHero<Actions: View>: View {
         }()
         let heroHeight = max(availableWidth * 1.26, 480)
         return ZStack(alignment: .bottom) {
-            GeometryReader { geo in
-                let coverWidth = max(geo.size.width, 1)
-                let coverHeight = max(geo.size.height, 1)
-                let minY = geo.frame(in: .global).minY
-                // Pin the top edge during pull-down overscroll so no gap shows above the cover.
-                let pullDown = max(0, minY)
-                let displayHeight = coverHeight + pullDown
-                let scrollUp = max(0, -minY)
-                let blurProgress = scrollBlurProgress(
-                    scrollUp: scrollUp,
-                    coverHeight: coverHeight,
-                    showsMotion: showsMotion
+            #if os(iOS)
+            if let scrollTopPullDown {
+                FullBleedPullDownReader(tracker: scrollTopPullDown) { scrollPullDown in
+                    fullBleedBackdropGeometry(
+                        heroHeight: heroHeight,
+                        showsMotion: showsMotion,
+                        scrollPullDown: scrollPullDown
+                    )
+                }
+            } else {
+                fullBleedBackdropGeometry(
+                    heroHeight: heroHeight,
+                    showsMotion: showsMotion,
+                    scrollPullDown: 0
                 )
-                Group {
-                    if isLoading {
-                        SkeletonView(cornerRadius: 0)
-                            .frame(width: coverWidth, height: displayHeight)
-                            .mask {
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .black, location: 0.0),
-                                        .init(color: .black, location: 0.70),
-                                        .init(color: .clear, location: 1.0)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            }
-                    } else {
-                        let isMotionPlaying: Bool = {
-                            #if os(iOS)
-                            return heroOnScreen && !nowPlayingPresented && geo.frame(in: .global).maxY > 0
-                            #else
-                            return false
-                            #endif
-                        }()
-                        fullBleedCover(
-                            width: coverWidth,
-                            height: displayHeight,
-                            pullDown: pullDown,
-                            playingMotion: isMotionPlaying,
-                            blurProgress: blurProgress
-                        )
-                    }
-                }
-                .frame(width: coverWidth, height: displayHeight, alignment: .top)
-                .clipped()
-                .offset(y: -pullDown)
-                // Hidden until the palette is sampled, then fades in with the page color.
-                .opacity(paletteReady == false ? 0 : 1)
-                .onAppear {
-                    if geo.size.width > 0 { availableWidth = geo.size.width }
-                }
-                .onChange(of: geo.size.width) { newWidth in
-                    if newWidth > 0 { availableWidth = newWidth }
-                }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: heroHeight)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+            #else
+            fullBleedBackdropGeometry(
+                heroHeight: heroHeight,
+                showsMotion: showsMotion,
+                scrollPullDown: 0
+            )
+            #endif
 
             VStack(spacing: 0) {
                 heroTitleBlock
@@ -433,6 +427,75 @@ struct PlaylistDetailHero<Actions: View>: View {
             if nowPlayingPresented != presented { nowPlayingPresented = presented }
         }
         #endif
+    }
+
+    private func fullBleedBackdropGeometry(
+        heroHeight: CGFloat,
+        showsMotion: Bool,
+        scrollPullDown: CGFloat
+    ) -> some View {
+        GeometryReader { geo in
+            let coverWidth = max(geo.size.width, 1)
+            let coverHeight = max(geo.size.height, 1)
+            let minY = geo.frame(in: .global).minY
+            // Pin the top edge during pull-down overscroll and active UIRefreshControl
+            // refresh (when GeometryReader's minY alone drops by the refresh inset).
+            let pullDown = max(max(0, minY), scrollPullDown)
+            let displayHeight = coverHeight + pullDown
+            let scrollUp = pullDown > 0 ? 0 : max(0, -minY)
+            let blurProgress = scrollBlurProgress(
+                scrollUp: scrollUp,
+                coverHeight: coverHeight,
+                showsMotion: showsMotion
+            )
+            Group {
+                if isLoading {
+                    SkeletonView(cornerRadius: 0)
+                        .frame(width: coverWidth, height: displayHeight)
+                        .mask {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black, location: 0.70),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        }
+                } else {
+                    let isMotionPlaying: Bool = {
+                        #if os(iOS)
+                        return heroOnScreen && !nowPlayingPresented && geo.frame(in: .global).maxY > 0
+                        #else
+                        return false
+                        #endif
+                    }()
+                    fullBleedCover(
+                        width: coverWidth,
+                        height: displayHeight,
+                        pullDown: pullDown,
+                        playingMotion: isMotionPlaying,
+                        blurProgress: blurProgress
+                    )
+                }
+            }
+            .frame(width: coverWidth, height: displayHeight, alignment: .top)
+            .clipped()
+            .offset(y: -pullDown)
+            // Hidden until the palette is sampled, then fades in with the page color.
+            .opacity(paletteReady == false ? 0 : 1)
+            .onAppear {
+                if geo.size.width > 0 { availableWidth = geo.size.width }
+            }
+            .onChange(of: geo.size.width) { newWidth in
+                if newWidth > 0 { availableWidth = newWidth }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: heroHeight)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func fullBleedCover(
@@ -738,6 +801,7 @@ private struct IPadDetailHeader<Actions: View>: View {
     let metadataText: String
     var circularArtwork = false
     var showsAvatar = true
+    var showsSubtitle = true
     var searchText: Binding<String>? = nil
     var searchFocused: Binding<Bool>? = nil
     var searchPlaceholder: String = String(localized: "在歌单中搜索")
@@ -754,24 +818,26 @@ private struct IPadDetailHeader<Actions: View>: View {
             EmptyView()
         } metadata: {
             VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                let subtitleRow = HStack(spacing: Theme.Spacing.small) {
-                    if showsAvatar, let avatarURL {
-                        CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false)
-                            .frame(width: 24, height: 24)
-                            .clipShape(Circle())
-                            .accessibilityHidden(true)
+                if showsSubtitle {
+                    let subtitleRow = HStack(spacing: Theme.Spacing.small) {
+                        if showsAvatar, let avatarURL {
+                            CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false)
+                                .frame(width: 24, height: 24)
+                                .clipShape(Circle())
+                                .accessibilityHidden(true)
+                        }
+                        Text(subtitle)
+                            .font(Theme.Typography.secondary)
+                            .lineLimit(2)
                     }
-                    Text(subtitle)
-                        .font(Theme.Typography.secondary)
-                        .lineLimit(2)
-                }
-                .contentShape(Rectangle())
+                    .contentShape(Rectangle())
 
-                if !isLoading, let subtitleDestination {
-                    NavigationLink(value: subtitleDestination) { subtitleRow }
-                        .buttonStyle(.plain)
-                } else {
-                    subtitleRow
+                    if !isLoading, let subtitleDestination {
+                        NavigationLink(value: subtitleDestination) { subtitleRow }
+                            .buttonStyle(.plain)
+                    } else {
+                        subtitleRow
+                    }
                 }
                 Text(metadataText)
                     .font(Theme.Typography.secondary)
@@ -835,7 +901,16 @@ private enum PlaylistActionMetrics {
 /// Three-button action row with playlist subscription.
 struct PlaylistPrimaryActions<More: View>: View {
     var phoneLayout = PhonePageLayout()
-    private var usesWideDetailHeader: Bool { !phoneLayout.isEnabled }
+    #if os(iOS)
+    @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+    #endif
+    private var usesWideDetailHeader: Bool {
+        #if os(iOS)
+        !phoneLayout.isEnabled || phoneLandscapeChrome
+        #else
+        !phoneLayout.isEnabled
+        #endif
+    }
     let isSaved: Bool
     let canSave: Bool
     let canPlay: Bool
@@ -1043,7 +1118,16 @@ struct HistorySourceMenu: View {
 
 struct MusicLibraryActionSkeleton: View {
     var phoneLayout = PhonePageLayout()
-    private var usesWideDetailHeader: Bool { !phoneLayout.isEnabled }
+    #if os(iOS)
+    @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+    #endif
+    private var usesWideDetailHeader: Bool {
+        #if os(iOS)
+        !phoneLayout.isEnabled || phoneLandscapeChrome
+        #else
+        !phoneLayout.isEnabled
+        #endif
+    }
     var showsSaveButton = true
 
     var body: some View {

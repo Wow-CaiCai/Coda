@@ -325,6 +325,9 @@ struct MusicLibraryHeaderLayout<Eyebrow: View, Metadata: View, Actions: View>: V
     @State private var measuredWidth: CGFloat = 0
     @Environment(\.musicLibraryContentWidth) private var contentWidth
     @Environment(\.horizontalSizeClass) private var sizeClass
+    #if os(iOS)
+    @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+    #endif
 
     // The split-view width is supplied only on iPad. Other navigation hosts
     // must use this header's actual proposal, never the environment's infinity.
@@ -343,7 +346,12 @@ struct MusicLibraryHeaderLayout<Eyebrow: View, Metadata: View, Actions: View>: V
         return availableWidth < 700
     }
     private var inset: CGFloat { Theme.Layout.contentInset }
-    private var artworkSize: CGFloat { isNarrow ? min(200, max(112, availableWidth * 0.28)) : coverSize }
+    private var artworkSize: CGFloat {
+        #if os(iOS)
+        if phoneLandscapeChrome { return 160 }
+        #endif
+        return isNarrow ? min(200, max(112, availableWidth * 0.28)) : coverSize
+    }
 
     private var hasPlaylistActions: Bool { usesPlaylistActions }
 
@@ -380,7 +388,11 @@ struct MusicLibraryHeaderLayout<Eyebrow: View, Metadata: View, Actions: View>: V
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, inset)
+        #if os(iOS)
+        .pageHeaderTopPadding(phoneLandscapeChrome ? 56 : 16)
+        #else
         .pageHeaderTopPadding(16)
+        #endif
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("musicLibraryHeader")

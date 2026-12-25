@@ -94,8 +94,31 @@ private final class PlayerPanelState: ObservableObject {
 
 struct PlayerChromeModifier: ViewModifier {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
+    #if os(iOS)
+    @Environment(\.iPadChrome) private var iPadChrome
+    @Environment(\.legacyIPadSystemInsets) private var legacySystemInsets
+    #endif
     @ObservedObject private var panelState = PlayerPanelState.shared
     let geometry: MainColumnGeometry
+
+    private var rightPanelTopPadding: CGFloat {
+        #if os(iOS)
+        let systemTop = iPadChrome == .legacy && !compactWindowLayout ? legacySystemInsets.top : 0
+        let chromeTop = compactWindowLayout ? 6 : DesktopChromeLayout.topInset
+        return systemTop + chromeTop + 6
+        #else
+        return DesktopChromeLayout.topInset + 6
+        #endif
+    }
+
+    private var rightPanelBottomPadding: CGFloat {
+        #if os(iOS)
+        let systemBottom = iPadChrome == .legacy && !compactWindowLayout ? legacySystemInsets.bottom : 0
+        return systemBottom + LandscapeChromeBar.clearance + 10
+        #else
+        return LandscapeChromeBar.clearance + 10
+        #endif
+    }
 
     func body(content: Content) -> some View {
         content
@@ -116,8 +139,8 @@ struct PlayerChromeModifier: ViewModifier {
                     QueuePanel()
                 }
             }
-            .padding(.top, DesktopChromeLayout.topInset + 6)
-            .padding(.bottom, LandscapeChromeBar.clearance + 10)
+            .padding(.top, rightPanelTopPadding)
+            .padding(.bottom, rightPanelBottomPadding)
             .padding(.trailing, 16)
             .transition(.move(edge: .trailing).combined(with: .opacity))
         }
@@ -126,7 +149,8 @@ struct PlayerChromeModifier: ViewModifier {
 
 #if !os(macOS)
 private enum DesktopChromeLayout {
-    static let topInset: CGFloat = 6
+    // Clear the floating top glass buttons (8pt top inset + 44pt button diameter + 6pt gap).
+    static let topInset: CGFloat = 58
 }
 #endif
 

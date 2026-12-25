@@ -42,8 +42,6 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
     /// The three-band EQ AutoMix moves during a hand-over; flat otherwise.
     private let autoMixEqualizer = AutoMixEqualizerProcessor()
-    /// Optional user spatial reverb node chained after AutoMix's EQ.
-    private let userReverb = UserReverbProcessor()
     private var equalizerCancellable: AnyCancellable?
 
     override init() {
@@ -51,7 +49,6 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         equalizerCancellable = EqualizerStore.shared.$outputState
             .sink { [weak self] state in
                 self?.player?.applyUserEqualizer(state)
-                self?.userReverb.apply(state)
             }
     }
 
@@ -144,8 +141,6 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         player.delegate = self
         player.attachVocalRingBuffer(attachedVocalRingBuffer)
         autoMixEqualizer.attach(to: player)
-        userReverb.attach(to: player)
-        userReverb.apply(EqualizerStore.shared.outputState)
         player.applyUserEqualizer(EqualizerStore.shared.outputState)
         if spectrumTapEnabled, let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
@@ -412,6 +407,7 @@ final class AutoMixEqualizerProcessor {
 
     func attach(to player: AudioPlayer) {
         let equalizer = AVAudioUnitEQ(numberOfBands: 3)
+        equalizer.auAudioUnit.maximumFramesToRender = maxFramesPerSlice
         for (band, frequency) in zip(equalizer.bands, [120.0, 1_500, 7_000]) {
             band.filterType = .parametric
             band.frequency = Float(frequency)
@@ -432,37 +428,6 @@ final class AutoMixEqualizerProcessor {
         for (band, gain) in zip(equalizer.bands, gains) {
             band.gain = gain
             band.bypass = abs(gain) < 0.01
-        }
-    }
-}
-
-/// Lightweight per-deck spatial reverb unit paired with the biquad equalizer.
-@MainActor
-final class UserReverbProcessor {
-    private var reverb: AVAudioUnitReverb?
-    private var loadedPreset: EqualizerReverbPreset = .off
-
-    func attach(to player: AudioPlayer) {
-        let reverb = AVAudioUnitReverb()
-        reverb.wetDryMix = 0
-        reverb.bypass = true
-        self.reverb = reverb
-        loadedPreset = .off
-        player.attach(nodes: [reverb])
-    }
-
-    func apply(_ state: EqualizerOutputState) {
-        guard let reverb else { return }
-        if let factoryPreset = state.reverbPreset.factoryPreset, state.reverbMix > 0.5 {
-            if loadedPreset != state.reverbPreset {
-                reverb.loadFactoryPreset(factoryPreset)
-                loadedPreset = state.reverbPreset
-            }
-            reverb.wetDryMix = state.reverbMix
-            reverb.bypass = false
-        } else {
-            reverb.wetDryMix = 0
-            reverb.bypass = true
         }
     }
 }

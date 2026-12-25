@@ -34,8 +34,18 @@ struct ArtistDetailView: View {
     var phoneLayout = PhonePageLayout()
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
     #if os(iOS)
+    @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+    #endif
+    private var usesFullBleedHero: Bool {
+        #if os(iOS)
+        usesPhoneHeader && !phoneLandscapeChrome
+        #else
+        usesPhoneHeader
+        #endif
+    }
+    #if os(iOS)
     private var motionCoverEnabled: Bool {
-        UIDevice.current.userInterfaceIdiom == .phone && usesPhoneHeader && settings.motionCoverEnabled && !reduceMotion
+        UIDevice.current.userInterfaceIdiom == .phone && usesFullBleedHero && settings.motionCoverEnabled && !reduceMotion
     }
     #endif
 
@@ -54,7 +64,7 @@ struct ArtistDetailView: View {
                             openDestination(.artistSection(artistID, .songs))
                         })
                         .padding(.horizontal, layout.contentInset)
-                        .padding(.top, usesPhoneHeader ? 0 : Theme.Spacing.small)
+                        .padding(.top, usesFullBleedHero ? 0 : Theme.Spacing.small)
                         hotSongsShelf
                     }
                     shelves
@@ -66,7 +76,7 @@ struct ArtistDetailView: View {
                     SkeletonView(cornerRadius: 4)
                         .frame(width: 100, height: 22)
                         .padding(.horizontal, layout.contentInset)
-                        .padding(.top, usesPhoneHeader ? 0 : Theme.Spacing.small)
+                        .padding(.top, usesFullBleedHero ? 0 : Theme.Spacing.small)
                         .accessibilityHidden(true)
                     MusicLibraryLoadingView(rowsPerColumn: 7,
                                             scrollsHorizontally: true,
@@ -85,10 +95,10 @@ struct ArtistDetailView: View {
             }
         }
         #if os(iOS)
-        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
+        .environment(\.hidesTopScrollEdgeGlass, usesFullBleedHero)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, usesFullBleedHero)
         #endif
-        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
+        .ignoresSafeArea(edges: usesFullBleedHero ? .top : [])
         .loadingCrossfade(artist == nil && isLoading)
         #if os(iOS)
         .musicLibraryArtworkBackground(artist?.picUrl, motionCoverURL: motionCoverEnabled ? motionCoverURL : nil)
@@ -138,8 +148,8 @@ struct ArtistDetailView: View {
             guard !Task.isCancelled else { return }
             motionCoverURL = url
         }
-        .task(id: "logo:\(artistID):\(artist?.name ?? "")") {
-            guard UIDevice.current.userInterfaceIdiom == .phone, usesPhoneHeader, let artist else {
+        .task(id: "logo:\(artistID):\(artist?.name ?? ""):\(usesFullBleedHero)") {
+            guard UIDevice.current.userInterfaceIdiom == .phone, usesFullBleedHero, let artist else {
                 artistLogoURL = nil
                 return
             }
@@ -285,7 +295,7 @@ struct ArtistDetailView: View {
             subtitle: String(localized: "歌手"),
             avatarURL: nil,
             metadataText: catalogText(artist),
-            circularArtwork: true, showsAvatar: false, fullBleedArtwork: true,
+            circularArtwork: true, showsAvatar: false, fullBleedArtwork: usesFullBleedHero,
             motionCoverURL: {
                 #if os(iOS)
                 return motionCoverEnabled ? motionCoverURL : nil
@@ -295,7 +305,7 @@ struct ArtistDetailView: View {
             }(),
             titleLogoURL: {
                 #if os(iOS)
-                return usesPhoneHeader ? artistLogoURL : nil
+                return usesFullBleedHero ? artistLogoURL : nil
                 #else
                 return nil
                 #endif
@@ -384,7 +394,7 @@ struct ArtistDetailView: View {
     }
 
     private var loadingHeader: some View {
-        MusicLibraryHeaderSkeleton(artistHero: true, fullBleedArtwork: true)
+        MusicLibraryHeaderSkeleton(artistHero: true, fullBleedArtwork: usesFullBleedHero)
     }
 }
 

@@ -23,13 +23,16 @@ struct AppAboutInfo {
         developer = value("CodaDeveloperName") ?? Self.repositoryOwner(repository)
     }
 
+    static let upstreamRepository = "Wow-CaiCai/Coda"
+
     var repositoryURL: URL? { URL(string: "https://github.com/\(repository)") }
+    var upstreamURL: URL? { URL(string: "https://github.com/\(Self.upstreamRepository)") }
     var issuesURL: URL? { repositoryURL?.appendingPathComponent("issues") }
     var releasesURL: URL? { repositoryURL?.appendingPathComponent("releases") }
     /// Invite link of the project's Telegram community group.
     var communityURL: URL? { URL(string: "https://t.me/+pn4N_e-CBCZiMTc9") }
-    /// The project site is the repository's GitHub Pages address.
-    var websiteURL: URL? { Self.pagesURL(for: repository) }
+    /// Forked builds hide the unconfigured GitHub Pages URL.
+    var websiteURL: URL? { nil }
 
     func fileURL(_ path: String) -> URL? { URL(string: "https://github.com/\(repository)/blob/main/\(path)") }
 

@@ -1,5 +1,417 @@
 import Combine
 import SwiftUI
+#if os(macOS)
+import AppKit
+import QuartzCore
+#endif
+
+#if os(macOS)
+/// Top-level browsing slots on macOS: the 4 primary tabs plus the 4 right-side
+/// library shortcuts, all sharing the same kept-alive crossfade stage so switching
+/// any of the 8 bottom buttons runs identically without NavigationStack push jank.
+private enum DesktopSlot: Hashable, CaseIterable {
+    case home, explore, library, search
+    case likedSongs, cloud, downloaded, collections
+
+    init(_ tab: IOSTab) {
+        switch tab {
+        case .home: self = .home
+        case .explore: self = .explore
+        case .search: self = .search
+        case .library: self = .library
+        }
+    }
+
+    init?(shortcut: LandscapeShortcut) {
+        switch shortcut {
+        case .tab(let tab): self.init(tab)
+        case .library(.likedSongs): self = .likedSongs
+        case .library(.cloud): self = .cloud
+        case .library(.downloaded): self = .downloaded
+        case .library(.collections): self = .collections
+        default: return nil
+        }
+    }
+
+    var shortcut: LandscapeShortcut {
+        switch self {
+        case .home: return .tab(.home)
+        case .explore: return .tab(.explore)
+        case .library: return .tab(.library)
+        case .search: return .tab(.search)
+        case .likedSongs: return .library(.likedSongs)
+        case .cloud: return .library(.cloud)
+        case .downloaded: return .library(.downloaded)
+        case .collections: return .library(.collections)
+        }
+    }
+
+    var tab: IOSTab {
+        switch self {
+        case .home: return .home
+        case .explore: return .explore
+        case .search: return .search
+        case .library, .likedSongs, .cloud, .downloaded, .collections: return .library
+        }
+    }
+
+    var libraryRootDestination: Destination? {
+        switch self {
+        case .likedSongs: return .likedSongs
+        case .cloud: return .cloud
+        case .downloaded: return .downloaded
+        case .collections: return .collections
+        default: return nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .home: return String(localized: "推荐")
+        case .explore: return String(localized: "探索")
+        case .library: return String(localized: "音乐库")
+        case .search: return String(localized: "搜索")
+        case .likedSongs: return String(localized: "我喜欢的音乐")
+        case .cloud: return String(localized: "音乐云盘")
+        case .downloaded: return String(localized: "已下载 · 本地")
+        case .collections: return String(localized: "我的收藏")
+        }
+    }
+
+    func coverFlowRoute(path: [Destination]) -> (tab: IOSTab, path: [Destination]) {
+        if let root = libraryRootDestination {
+            return (.library, [root] + path)
+        }
+        return (tab, path)
+    }
+}
+
+private final class BrowsingViewportBox {
+    var size: CGSize?
+    var pendingGeometrySize: CGSize?
+}
+
+/// Holds per-slot dynamic detail titles (playlist / album / artist names) without
+/// storing them in `@State` on `MainWindow`, so loading a detail page title updates
+/// `NSWindow.title` / `miniwindowTitle` directly without re-evaluating `MainWindow.body`.
+@MainActor
+private final class MainWindowTitleBox {
+    private var detailTitles: [DesktopSlot: String] = [:]
+    var onTitleChanged: (() -> Void)?
+
+    func detailTitle(for slot: DesktopSlot) -> String? {
+        detailTitles[slot]
+    }
+
+    func setDetailTitle(_ title: String?, for slot: DesktopSlot) {
+        let normalized = (title?.isEmpty == false) ? title : nil
+        guard detailTitles[slot] != normalized else { return }
+        detailTitles[slot] = normalized
+        onTitleChanged?()
+    }
+
+    func reset() {
+        detailTitles.removeAll()
+        onTitleChanged?()
+    }
+}
+
+/// Hosts one macOS browsing slot in its own `NSHostingView` with true AppKit
+/// `isHidden = true` when inactive and GPU-only CoreAnimation opacity crossfades.
+/// Inactive tabs are completely skipped by AppKit layout, hit-testing, and tracking
+/// areas, and receive zero SwiftUI updates while hidden or mid-zoom.
+private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
+    let isShown: Bool
+    let isInteractive: Bool
+    let animatesFade: Bool
+    let animatesFirstAppearance: Bool
+    let fadeDuration: Double
+    let content: () -> Content
+
+    func makeNSView(context: Context) -> SlotContainerView {
+        SlotContainerView(
+            rootView: makeHosted(context),
+            initiallyShown: isShown,
+            isInteractive: isInteractive,
+            animatesFirstAppearance: animatesFirstAppearance,
+            fadeDuration: fadeDuration
+        )
+    }
+
+    func updateNSView(_ view: SlotContainerView, context: Context) {
+        view.update(
+            isShown: isShown,
+            isInteractive: isInteractive,
+            animatesFade: animatesFade,
+            fadeDuration: fadeDuration
+        ) {
+            makeHosted(context)
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: SlotContainerView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    private func makeHosted(_ context: Context) -> AnyView {
+        AnyView(content().environment(\.self, context.environment))
+    }
+
+    private final class SlotHostingView: NSHostingView<AnyView> {
+        override func mouseMoved(with event: NSEvent) {
+            DesktopHoverDispatch.hostedMouseMovedDepth += 1
+            defer { DesktopHoverDispatch.hostedMouseMovedDepth -= 1 }
+            super.mouseMoved(with: event)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            DesktopHoverDispatch.hostedMouseMovedDepth += 1
+            defer { DesktopHoverDispatch.hostedMouseMovedDepth -= 1 }
+            super.mouseEntered(with: event)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            DesktopHoverDispatch.hostedMouseMovedDepth += 1
+            defer { DesktopHoverDispatch.hostedMouseMovedDepth -= 1 }
+            super.mouseExited(with: event)
+        }
+    }
+
+    final class SlotContainerView: NSView {
+        private let hosting: SlotHostingView
+        private var isShownState: Bool
+        private var isInteractiveState: Bool
+        private var pendingFirstFade: Bool
+        private var firstFadeDuration: Double
+        private var fadeGeneration: UInt64 = 0
+        private var pendingResizeRootView: AnyView?
+        private var resizeObservers: [NSObjectProtocol] = []
+
+        init(
+            rootView: AnyView,
+            initiallyShown: Bool,
+            isInteractive: Bool,
+            animatesFirstAppearance: Bool,
+            fadeDuration: Double
+        ) {
+            DesktopHoverDispatch.installIfNeeded()
+            self.hosting = SlotHostingView(rootView: rootView)
+            self.isShownState = initiallyShown
+            self.isInteractiveState = isInteractive
+            self.pendingFirstFade = initiallyShown && animatesFirstAppearance
+            self.firstFadeDuration = fadeDuration
+            super.init(frame: .zero)
+            wantsLayer = true
+            layer?.masksToBounds = true
+            hosting.sizingOptions = []
+            hosting.safeAreaRegions = []
+            addSubview(hosting)
+            if initiallyShown {
+                isHidden = false
+                layer?.opacity = pendingFirstFade ? 0 : 1
+            } else {
+                isHidden = true
+                layer?.opacity = 0
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        deinit {
+            for observer in resizeObservers { NotificationCenter.default.removeObserver(observer) }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            for observer in resizeObservers { NotificationCenter.default.removeObserver(observer) }
+            resizeObservers.removeAll()
+            guard let window else { return }
+            let center = NotificationCenter.default
+            resizeObservers.append(center.addObserver(
+                forName: .desktopWindowResizeDidStart,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isHidden else { return }
+                    self.needsLayout = true
+                    self.layoutSubtreeIfNeeded()
+                }
+            })
+            resizeObservers.append(center.addObserver(
+                forName: .desktopWindowResizeDidEnd,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.flushPendingResizeContent()
+                    if !self.isHidden {
+                        self.needsLayout = true
+                        self.layoutSubtreeIfNeeded()
+                    }
+                }
+            })
+        }
+
+        override func viewDidEndLiveResize() {
+            super.viewDidEndLiveResize()
+            flushPendingResizeContent()
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard isInteractiveState, !isHidden, frame.contains(point) else { return nil }
+            if DesktopHoverDispatch.isDispatchingOuterMouseMove {
+                // MainWindow's outer HoverEventDispatcher only needs to know whether
+                // this slot covers `point`; `hosting` receives `mouseMoved` directly
+                // via its own NSTrackingArea.
+                return self
+            }
+            return super.hitTest(point)
+        }
+
+        override func layout() {
+            super.layout()
+            // Hidden tabs never lay out on window resize or sibling switches.
+            guard !isHidden else { return }
+            let targetFrame = resolvedHostingFrame()
+            if hosting.frame != targetFrame {
+                hosting.frame = targetFrame
+            }
+            if pendingFirstFade, bounds.width > 0, bounds.height > 0 {
+                pendingFirstFade = false
+                hosting.layoutSubtreeIfNeeded()
+                let token = fadeGeneration
+                let duration = firstFadeDuration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.fadeGeneration == token, self.isShownState else { return }
+                    self.animateOpacity(to: 1, duration: duration, hideOnComplete: false, token: token)
+                }
+            }
+        }
+
+        private func resolvedHostingFrame() -> CGRect {
+            if let frozen = DesktopWindowResizeCoordinator.shared.frozenContentSize(for: window) {
+                return CGRect(
+                    x: 0,
+                    y: bounds.height - frozen.height,
+                    width: frozen.width,
+                    height: frozen.height
+                )
+            }
+            return bounds
+        }
+
+        private func flushPendingResizeContent() {
+            guard let pending = pendingResizeRootView else { return }
+            pendingResizeRootView = nil
+            guard isShownState else { return }
+            hosting.rootView = pending
+        }
+
+        func update(
+            isShown: Bool,
+            isInteractive: Bool,
+            animatesFade: Bool,
+            fadeDuration: Double,
+            makeRootView: () -> AnyView
+        ) {
+            isInteractiveState = isInteractive
+            let wasShown = isShownState
+            isShownState = isShown
+
+            if isShown {
+                let freshRoot = makeRootView()
+                if isInDesktopWindowResize && wasShown {
+                    pendingResizeRootView = freshRoot
+                } else {
+                    pendingResizeRootView = nil
+                    hosting.rootView = freshRoot
+                }
+
+                if !wasShown {
+                    pendingFirstFade = false
+                    fadeGeneration &+= 1
+                    let token = fadeGeneration
+                    isHidden = false
+                    let targetFrame = resolvedHostingFrame()
+                    if hosting.frame != targetFrame {
+                        hosting.frame = targetFrame
+                    }
+                    hosting.layoutSubtreeIfNeeded()
+                    if animatesFade && window != nil {
+                        animateOpacity(to: 1, duration: fadeDuration, hideOnComplete: false, token: token)
+                    } else {
+                        setOpacityImmediate(1, hidden: false)
+                    }
+                }
+            } else if wasShown {
+                // Leaving slot: keep its already-rendered CALayer intact (zero SwiftUI
+                // re-diff) and fade out on the GPU before truly hiding from AppKit.
+                pendingFirstFade = false
+                pendingResizeRootView = nil
+                fadeGeneration &+= 1
+                let token = fadeGeneration
+                if animatesFade && window != nil && !isHidden {
+                    animateOpacity(to: 0, duration: fadeDuration, hideOnComplete: true, token: token)
+                } else {
+                    setOpacityImmediate(0, hidden: true)
+                }
+            } else {
+                // Already hidden: skip SwiftUI rootView updates completely.
+                pendingResizeRootView = nil
+                if !isHidden, layer?.animation(forKey: "slotFade") == nil {
+                    isHidden = true
+                }
+            }
+        }
+
+        private func setOpacityImmediate(_ value: Float, hidden: Bool) {
+            layer?.removeAnimation(forKey: "slotFade")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.opacity = value
+            CATransaction.commit()
+            isHidden = hidden
+        }
+
+        private func animateOpacity(to target: Float, duration: Double, hideOnComplete: Bool, token: UInt64) {
+            guard let layer else {
+                isHidden = hideOnComplete
+                return
+            }
+            let current = layer.presentation()?.opacity ?? layer.opacity
+            layer.removeAnimation(forKey: "slotFade")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.opacity = target
+            CATransaction.commit()
+
+            guard abs(current - target) > 0.001, duration > 0 else {
+                if hideOnComplete { isHidden = true }
+                return
+            }
+
+            let animation = CABasicAnimation(keyPath: "opacity")
+            animation.fromValue = current
+            animation.toValue = target
+            animation.duration = duration
+            animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                guard let self, self.fadeGeneration == token else { return }
+                if hideOnComplete && !self.isShownState {
+                    self.isHidden = true
+                }
+            }
+            layer.add(animation, forKey: "slotFade")
+            CATransaction.commit()
+        }
+    }
+}
+#endif
 
 @MainActor
 private final class MainWindowAccountSession: ObservableObject {
@@ -71,11 +483,32 @@ struct MainWindow: View {
     @Environment(\.openWindow) private var openWindow
     @State private var destinationAfterPlayerDismissal: Destination?
     @State private var isFullScreen = false
+    @State private var titleBox = MainWindowTitleBox()
+    @State private var zoomStageSize: CGSize?
 #endif
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
-    @State private var popRouters: [IOSTab: ActionRouter] = [.home: ActionRouter(), .search: ActionRouter(), .library: ActionRouter()]
-    @State private var tabVisibility: [IOSTab: TabVisibility] = [.home: TabVisibility(), .search: TabVisibility(), .library: TabVisibility()]
+    #if os(macOS)
+    @State private var slotPopRouters: [DesktopSlot: ActionRouter] = Dictionary(
+        uniqueKeysWithValues: DesktopSlot.allCases.map { ($0, ActionRouter()) }
+    )
+    @State private var slotVisibility: [DesktopSlot: TabVisibility] = Dictionary(
+        uniqueKeysWithValues: DesktopSlot.allCases.map { ($0, TabVisibility()) }
+    )
+    #else
+    @State private var popRouters: [IOSTab: ActionRouter] = [
+        .home: ActionRouter(),
+        .explore: ActionRouter(),
+        .search: ActionRouter(),
+        .library: ActionRouter()
+    ]
+    @State private var tabVisibility: [IOSTab: TabVisibility] = [
+        .home: TabVisibility(),
+        .explore: TabVisibility(),
+        .search: TabVisibility(),
+        .library: TabVisibility()
+    ]
+    #endif
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
@@ -91,6 +524,7 @@ struct MainWindow: View {
     @StateObject private var scrollPositions = SceneScrollPositionStore()
     @State private var viewportSize = SceneViewportSize()
     @State private var legacyPageBackground: Color?
+    @State private var legacyPageColorScheme: ColorScheme?
     #endif
     // Observe only the chrome flags on both macOS and iOS. Every other PlayerService
     // change (queue, buffering, lyrics, quality) would otherwise re-render the window
@@ -108,18 +542,28 @@ struct MainWindow: View {
     // MainWindow's three-tab navigation hierarchy; only MainWindowAmbientLayer
     // and NowPlayingView observe it directly.
     @State private var artworkStore = NowPlayingArtworkStore()
-    @State private var browsingViewportSize: CGSize?
+    @State private var browsingViewportBox = BrowsingViewportBox()
     #else
     @EnvironmentObject private var artworkStore: NowPlayingArtworkStore
     #endif
 
     @State private var compactWindowLayout = false
+    #if os(macOS)
+    @State private var selectedSlot: DesktopSlot = .home
+    @State private var mountedSlots: Set<DesktopSlot> = [.home]
+    @State private var likedSongsPath: [Destination] = []
+    @State private var cloudPath: [Destination] = []
+    @State private var downloadedPath: [Destination] = []
+    @State private var collectionsPath: [Destination] = []
+    #else
     @State private var selectedTab: IOSTab = .home
     @State private var pagerTab: IOSTab = .home
     @State private var leavingTab: IOSTab?
     @State private var leavingTabCoveredByCoverFlow = false
     @State private var slideCount = 0
+    #endif
     @State private var homePath: [Destination] = []
+    @State private var explorePath: [Destination] = []
     @State private var searchPath: [Destination] = []
     @State private var libraryPath: [Destination] = []
     @State private var searchFocusRequested = false
@@ -131,6 +575,63 @@ struct MainWindow: View {
         externalPath = path
     }
 
+    #if os(macOS)
+    private var activePath: [Destination] {
+        get { binding(for: selectedSlot).wrappedValue }
+        nonmutating set { binding(for: selectedSlot).wrappedValue = newValue }
+    }
+
+    private func binding(for slot: DesktopSlot) -> Binding<[Destination]> {
+        switch slot {
+        case .home: return $homePath
+        case .explore: return $explorePath
+        case .search: return $searchPath
+        case .library: return $libraryPath
+        case .likedSongs: return $likedSongsPath
+        case .cloud: return $cloudPath
+        case .downloaded: return $downloadedPath
+        case .collections: return $collectionsPath
+        }
+    }
+
+    private static func order(of slot: DesktopSlot) -> Int {
+        DesktopSlot.allCases.firstIndex(of: slot) ?? 0
+    }
+
+    private var compactTabSelection: Binding<IOSTab> {
+        Binding(get: { selectedSlot.tab }, set: { tab in
+            let next = DesktopSlot(tab)
+            guard next != selectedSlot else { return }
+            slide(forward: Self.order(of: next) > Self.order(of: selectedSlot)) {
+                mountedSlots.insert(next)
+                selectedSlot = next
+            }
+        })
+    }
+
+    private var wideCoverFlowPage: CoverFlowOverlay.Page? {
+        let route = selectedSlot.coverFlowRoute(path: activePath)
+        return CoverFlowOverlay.Page(tab: route.tab, path: route.path)
+    }
+
+    private var canToggleCoverFlow: Bool {
+        let route = selectedSlot.coverFlowRoute(path: activePath)
+        return !compactWindowLayout && CoverFlowOverlay.Page.isAvailable(
+            tab: route.tab, path: route.path, collectionsTab: collectionsPage.tab
+        )
+    }
+
+    private var showsCoverFlow: Bool {
+        !compactWindowLayout && windowSettings.wideCoverFlowEnabled && wideCoverFlowPage != nil
+    }
+
+    private var isCoverFlowUp: Bool {
+        let route = selectedSlot.coverFlowRoute(path: activePath)
+        return showsCoverFlow && CoverFlowOverlay.Page.isAvailable(
+            tab: route.tab, path: route.path, collectionsTab: collectionsPage.tab
+        )
+    }
+    #else
     private var activePath: [Destination] {
         get { binding(for: selectedTab).wrappedValue }
         nonmutating set { binding(for: selectedTab).wrappedValue = newValue }
@@ -139,6 +640,7 @@ struct MainWindow: View {
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {
         switch tab {
         case .home: return $homePath
+        case .explore: return $explorePath
         case .search: return $searchPath
         case .library: return $libraryPath
         }
@@ -176,6 +678,7 @@ struct MainWindow: View {
             tab: selectedTab, path: activePath, collectionsTab: collectionsPage.tab
         )
     }
+    #endif
 
     private var hidesSelectedTabBehindCoverFlow: Bool {
         isCoverFlowUp && coverFlowAnimatesSlide
@@ -203,10 +706,17 @@ struct MainWindow: View {
         stageWithLifecycle
             .onChange(of: accountSession.sessionRevision) { _ in
                 homePath = []
+                explorePath = []
                 searchPath = []
                 libraryPath = []
-                selectedTab = .home
-                pagerTab = .home
+                #if os(macOS)
+                likedSongsPath = []
+                cloudPath = []
+                downloadedPath = []
+                collectionsPath = []
+                mountedSlots = [selectedSlot]
+                titleBox.reset()
+                #endif
             }
             .onChange(of: windowSettings.showDesktopLyrics) { _ in
                 DesktopLyricsController.shared.sync(with: windowSettings.showDesktopLyrics)
@@ -246,6 +756,24 @@ struct MainWindow: View {
                         backgroundColorScheme: resolvedScheme)
                         .environmentObject(artworkStore)
                         .background(ArrowCursorOverride())
+                        .onAppear {
+                            DesktopFullScreenPlayerWindowController.shared.openFromMainWindow = {
+                                DesktopFullScreenPlayerWindowController.shared.enter(
+                                    artworkStore: artworkStore,
+                                    colorScheme: resolvedScheme,
+                                    onOpenDestination: openDestination
+                                )
+                            }
+                        }
+                        .onChange(of: resolvedScheme) { nextScheme in
+                            DesktopFullScreenPlayerWindowController.shared.openFromMainWindow = {
+                                DesktopFullScreenPlayerWindowController.shared.enter(
+                                    artworkStore: artworkStore,
+                                    colorScheme: nextScheme,
+                                    onOpenDestination: openDestination
+                                )
+                            }
+                        }
                         .modifier(ToastOverlay(topPadding: 12))
                 }
                 .ignoresSafeArea(.container)
@@ -295,27 +823,76 @@ struct MainWindow: View {
             }
             #else
             GeometryReader { viewport in
-                // The opaque player covers browsing content. Keep that content's
-                // layout stable during live resize instead of reflowing both pages.
-                let browsingSize = player.showNowPlaying ? (browsingViewportSize ?? viewport.size) : viewport.size
-                responsiveRoot(size: browsingSize, safeAreaInsets: viewport.safeAreaInsets)
-                    .frame(width: browsingSize.width, height: browsingSize.height, alignment: .topLeading)
+                // The opaque player covers browsing content; animated titlebar zoom
+                // freezes the browsing stage at a single target/start size so heavy
+                // SwiftUI pages lay out once while the top/bottom chrome glides smoothly.
+                let window = AppDelegate.shared?.mainWindow
+                let _ = zoomStageSize
+                let frozenZoomSize = DesktopWindowResizeCoordinator.shared.frozenContentSize(for: window)
+                let stageSize = player.showNowPlaying
+                    ? (browsingViewportBox.size ?? viewport.size)
+                    : (frozenZoomSize ?? viewport.size)
+                let chromeSize = player.showNowPlaying ? (browsingViewportBox.size ?? viewport.size) : viewport.size
+                responsiveRoot(size: chromeSize, stageSize: stageSize, safeAreaInsets: viewport.safeAreaInsets)
+                    .frame(width: chromeSize.width, height: chromeSize.height, alignment: .topLeading)
                     .clipped()
                     .onAppear {
-                        browsingViewportSize = viewport.size
-                        compactWindowLayout = viewport.size.width < WindowLayout.compactWidth
+                        browsingViewportBox.size = viewport.size
+                        let nextCompact = viewport.size.width < WindowLayout.compactWidth
+                        if nextCompact != compactWindowLayout { compactWindowLayout = nextCompact }
                         mainColumnGeometry.update(.init(frame: CGRect(origin: .zero, size: viewport.size)))
                     }
                     .onChange(of: viewport.size) { next in
                         guard !player.showNowPlaying else { return }
-                        browsingViewportSize = next
-                        compactWindowLayout = WindowLayout.resolveCompact(width: next.width, current: compactWindowLayout)
-                        mainColumnGeometry.update(.init(frame: CGRect(origin: .zero, size: next)))
+                        browsingViewportBox.size = next
+                        let nextCompact = WindowLayout.resolveCompact(width: next.width, current: compactWindowLayout)
+                        let crossedCompact = nextCompact != compactWindowLayout
+                        if crossedCompact { compactWindowLayout = nextCompact }
+                        let window = AppDelegate.shared?.mainWindow
+                        let isResizing = window.map {
+                            $0.inLiveResize || DesktopWindowResizeCoordinator.shared.isZooming($0)
+                        } ?? false
+                        if crossedCompact {
+                            browsingViewportBox.pendingGeometrySize = nil
+                            mainColumnGeometry.update(.init(frame: CGRect(origin: .zero, size: next)))
+                        } else if isResizing {
+                            browsingViewportBox.pendingGeometrySize = next
+                        } else {
+                            browsingViewportBox.pendingGeometrySize = nil
+                            mainColumnGeometry.update(.init(frame: CGRect(origin: .zero, size: next)))
+                        }
                     }
                     .onChange(of: player.showNowPlaying) { _ in
-                        browsingViewportSize = viewport.size
-                        compactWindowLayout = WindowLayout.resolveCompact(width: viewport.size.width, current: compactWindowLayout)
+                        browsingViewportBox.size = viewport.size
+                        browsingViewportBox.pendingGeometrySize = nil
+                        let nextCompact = WindowLayout.resolveCompact(width: viewport.size.width, current: compactWindowLayout)
+                        if nextCompact != compactWindowLayout { compactWindowLayout = nextCompact }
                         mainColumnGeometry.update(.init(frame: CGRect(origin: .zero, size: viewport.size)))
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { notification in
+                        guard (notification.object as? NSWindow) === AppDelegate.shared?.mainWindow else { return }
+                        let finalSize = browsingViewportBox.pendingGeometrySize ?? viewport.size
+                        browsingViewportBox.pendingGeometrySize = nil
+                        browsingViewportBox.size = finalSize
+                        let nextCompact = WindowLayout.resolveCompact(width: finalSize.width, current: compactWindowLayout)
+                        if nextCompact != compactWindowLayout { compactWindowLayout = nextCompact }
+                        mainColumnGeometry.update(.init(frame: CGRect(origin: .zero, size: finalSize)))
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .desktopWindowResizeDidStart)) { notification in
+                        guard let window = notification.object as? NSWindow,
+                              window === AppDelegate.shared?.mainWindow else { return }
+                        let nextFrozen = DesktopWindowResizeCoordinator.shared.frozenContentSize(for: window)
+                        if zoomStageSize != nextFrozen { zoomStageSize = nextFrozen }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .desktopWindowResizeDidEnd)) { notification in
+                        guard (notification.object as? NSWindow) === AppDelegate.shared?.mainWindow else { return }
+                        if zoomStageSize != nil { zoomStageSize = nil }
+                        let finalSize = browsingViewportBox.pendingGeometrySize ?? viewport.size
+                        browsingViewportBox.pendingGeometrySize = nil
+                        browsingViewportBox.size = finalSize
+                        let nextCompact = WindowLayout.resolveCompact(width: finalSize.width, current: compactWindowLayout)
+                        if nextCompact != compactWindowLayout { compactWindowLayout = nextCompact }
+                        mainColumnGeometry.update(.init(frame: CGRect(origin: .zero, size: finalSize)))
                     }
             }
             // The wide canvas extends under the hidden titlebar. The
@@ -332,7 +909,9 @@ struct MainWindow: View {
         #endif
         .coordinateSpace(name: "mainWindow")
         #if os(macOS)
-        .background(MainWindowConfigurator(showsNowPlaying: player.showNowPlaying,
+        .background(MainWindowConfigurator(showsNowPlaying: playerChrome.showNowPlaying,
+                                           titleBox: titleBox,
+                                           resolveBrowsingTitle: resolvedBrowsingWindowTitle,
                                            onFullScreenChange: { isFullScreen = $0 }))
         #endif
         .playerChrome(geometry: mainColumnGeometry)
@@ -358,6 +937,14 @@ struct MainWindow: View {
             guard canToggleCoverFlow else { return }
             toggleCoverFlow()
         }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: .desktopCriticalMemoryPressure)) { _ in
+            let keep: Set<DesktopSlot> = [.home, selectedSlot]
+            if mountedSlots != keep {
+                mountedSlots = keep
+            }
+        }
+        #endif
         .onChange(of: externalPath?.wrappedValue ?? []) { pending in
             guard let externalPath, !pending.isEmpty else { return }
             let items = pending
@@ -379,9 +966,14 @@ struct MainWindow: View {
             DesktopLyricsController.shared.sync(with: windowSettings.showDesktopLyrics)
             await DownloadManager.shared.start()
             if CodaPaths.isOfflineUITest {
+                #if os(macOS)
+                mountedSlots.insert(.downloaded)
+                selectedSlot = .downloaded
+                #else
                 selectedTab = .library
                 pagerTab = .library
                 libraryPath = [.downloaded]
+                #endif
             }
             await account.bootstrap()
         }
@@ -391,7 +983,7 @@ struct MainWindow: View {
     // MARK: - Responsive shell
 
     @ViewBuilder
-    private func responsiveRoot(size: CGSize, safeAreaInsets: EdgeInsets) -> some View {
+    private func responsiveRoot(size: CGSize, stageSize: CGSize? = nil, safeAreaInsets: EdgeInsets) -> some View {
         #if os(iOS)
         if iPadChrome == .legacy {
             let topInset = legacySystemInsets.top + 8
@@ -403,7 +995,8 @@ struct MainWindow: View {
                 sideInset: 20,
                 bottomHeight: bottomHeight,
                 bottomOffset: bottomOffset,
-                onPageBackgroundChange: { legacyPageBackground = $0 }
+                onPageBackgroundChange: { legacyPageBackground = $0 },
+                onPageColorSchemeChange: { legacyPageColorScheme = $0 }
             ) {
                 browsingStage(size: size, topTitleInset: topInset, bottomCoverFlowInset: wideBottomChromeHeight + legacySystemInsets.bottom)
                     .padding(.bottom, compactWindowLayout ? legacyKeyboardOverlap : 0)
@@ -421,6 +1014,7 @@ struct MainWindow: View {
             } bottom: {
                 if compactWindowLayout {
                     compactBottomChrome
+                        .environment(\.colorScheme, legacyPageColorScheme ?? colorScheme)
                 } else {
                     wideBottomBar(bottomInset: LandscapeChromeBar.bottomInset)
                 }
@@ -443,9 +1037,13 @@ struct MainWindow: View {
         }
         #else
         let topInset: CGFloat = isFullScreen ? 12 : 6
-        let leadingInset: CGFloat = isFullScreen ? 20 : 84
-        ZStack {
-            browsingStage(size: size, topTitleInset: topInset, bottomCoverFlowInset: wideBottomChromeHeight)
+        let leadingInset: CGFloat = isFullScreen ? 20 : 88
+        let effectiveStageSize = stageSize ?? size
+        ZStack(alignment: .topLeading) {
+            browsingStage(size: effectiveStageSize, topTitleInset: topInset, bottomCoverFlowInset: wideBottomChromeHeight)
+                .frame(width: effectiveStageSize.width, height: effectiveStageSize.height, alignment: .topLeading)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .clipped()
             if !compactWindowLayout {
                 wideFloatingOverlays(topInset: topInset, leadingInset: leadingInset, trailingInset: 20,
                                      bottomInset: LandscapeChromeBar.bottomInset)
@@ -461,6 +1059,15 @@ struct MainWindow: View {
 
     private func wideFloatingOverlays(topInset: CGFloat, leadingInset: CGFloat, trailingInset: CGFloat, bottomInset: CGFloat) -> some View {
         ZStack {
+            #if os(macOS)
+            if !isCoverFlowUp {
+                DesktopTopProgressiveBlur(height: topInset + FloatingGlassCircleButton.defaultDiameter + 22)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            #endif
+
             WideTopChromeBar(
                 canGoBack: !activePath.isEmpty,
                 canToggleCoverFlow: canToggleCoverFlow,
@@ -499,16 +1106,46 @@ struct MainWindow: View {
         )
     }
 
-    /// Kept structurally stable across wide ↔ compact width transitions so all three
+    /// Kept structurally stable across wide ↔ compact width transitions so all four
     /// navigation stacks preserve their scroll positions and pushed pages during resize.
     private func browsingStage(size: CGSize, topTitleInset: CGFloat, bottomCoverFlowInset: CGFloat) -> some View {
         ZStack {
             ZStack {
-                tabPage(.home, width: size.width) { HomeView() }
-                tabPage(.search, width: size.width) {
+                #if os(macOS)
+                if mountedSlots.contains(.home) {
+                    slotPage(.home, size: size) { HomeView() }
+                }
+                if mountedSlots.contains(.explore) {
+                    slotPage(.explore, size: size) { ExploreView().id(accountSession.sessionRevision) }
+                }
+                if mountedSlots.contains(.search) {
+                    slotPage(.search, size: size) {
+                        SearchView(query: "", focusRequested: $searchFocusRequested).id(accountSession.sessionRevision)
+                    }
+                }
+                if mountedSlots.contains(.library) {
+                    slotPage(.library, size: size) { LibraryView(showLogin: $showLogin) }
+                }
+                if mountedSlots.contains(.likedSongs) {
+                    slotPage(.likedSongs, size: size) { LikedSongsView().id(accountSession.sessionRevision) }
+                }
+                if mountedSlots.contains(.cloud) {
+                    slotPage(.cloud, size: size) { CloudView().id(accountSession.sessionRevision) }
+                }
+                if mountedSlots.contains(.downloaded) {
+                    slotPage(.downloaded, size: size) { DownloadedMusicView() }
+                }
+                if mountedSlots.contains(.collections) {
+                    slotPage(.collections, size: size) { CollectionsView().id(accountSession.sessionRevision) }
+                }
+                #else
+                tabPage(.home, size: size) { HomeView() }
+                tabPage(.explore, size: size) { ExploreView().id(accountSession.sessionRevision) }
+                tabPage(.search, size: size) {
                     SearchView(query: "", focusRequested: $searchFocusRequested).id(accountSession.sessionRevision)
                 }
-                tabPage(.library, width: size.width) { LibraryView(showLogin: $showLogin) }
+                tabPage(.library, size: size) { LibraryView(showLogin: $showLogin) }
+                #endif
             }
             // iPad pages fill their window, which already hides a tab pushed
             // aside. Clipping here would end them at the safe area and cut
@@ -524,18 +1161,32 @@ struct MainWindow: View {
 
             Group {
                 if showsCoverFlow, let page = wideCoverFlowPage {
+                    #if os(macOS)
+                    let path = binding(for: selectedSlot)
+                    let route = selectedSlot.coverFlowRoute(path: path.wrappedValue)
+                    let previousCoverFlowPage: CoverFlowOverlay.Page? = path.wrappedValue.isEmpty
+                        ? nil
+                        : CoverFlowOverlay.Page(tab: route.tab, path: Array(route.path.dropLast()))
+                    #else
                     let path = binding(for: selectedTab)
+                    let previousCoverFlowPage: CoverFlowOverlay.Page? = path.wrappedValue.isEmpty
+                        ? nil
+                        : CoverFlowOverlay.Page(tab: selectedTab, path: Array(path.wrappedValue.dropLast()))
+                    #endif
+                    let trailingButtonCount = (canToggleCoverFlow ? 1 : 0) + (!isShowingSettings ? 1 : 0)
+                    let topTrailingOffset = 20 + CGFloat(trailingButtonCount) * (FloatingGlassCircleButton.defaultDiameter + 8)
                     CoverFlowOverlay(
                         page: page,
-                        previous: path.wrappedValue.isEmpty ? nil
-                            : CoverFlowOverlay.Page(tab: selectedTab, path: Array(path.wrappedValue.dropLast())),
+                        previous: previousCoverFlowPage,
                         onBack: path.wrappedValue.isEmpty ? nil : {
                             slide(forward: false) { popWithoutAnimation(path) }
                         },
                         current: coverFlowShortcut(path: path.wrappedValue),
                         onShortcut: { shortcut in
                             applyShortcut(shortcut)
+                            #if os(iOS)
                             pagerTab = selectedTab
+                            #endif
                         },
                         onLeaveShortcut: openShortcut,
                         pageAfter: coverFlowPage(after:),
@@ -544,6 +1195,7 @@ struct MainWindow: View {
                         animatesEntrySlide: coverFlowAnimatesSlide,
                         topInset: topTitleInset,
                         titleHorizontalInset: 180,
+                        topTrailingControlInset: topTrailingOffset,
                         bottomInset: bottomCoverFlowInset
                     )
                     #if os(iOS)
@@ -568,9 +1220,66 @@ struct MainWindow: View {
         #endif
     }
 
+    #if os(macOS)
+    private func slotPage<Content: View>(
+        _ slot: DesktopSlot,
+        size: CGSize,
+        @ViewBuilder _ content: @escaping () -> Content
+    ) -> some View {
+        let isSelected = selectedSlot == slot
+        let coveredByCoverFlow = isSelected && hidesSelectedTabBehindCoverFlow
+        let isShown = isSelected && !coveredByCoverFlow
+        let isContentVisible = isSelected && !isCoverFlowUp
+        let safeWidth = max(size.width, 1)
+        return DesktopSlotHost(
+            isShown: isShown,
+            isInteractive: isShown,
+            animatesFade: !isCoverFlowUp,
+            animatesFirstAppearance: slot != .home && !isCoverFlowUp,
+            fadeDuration: AppAnimation.PageSwitch.duration
+        ) {
+            slotStack(slot, width: safeWidth, content)
+                // A constant reference: switching pages must not change the environment.
+                .environment(\.tabVisibility, slotVisibility[slot])
+                .onPreferenceChange(AppWindowTitleKey.self) { next in
+                    titleBox.setDetailTitle(next, for: slot)
+                }
+        }
+        .onAppear { slotVisibility[slot]?.set(isContentVisible) }
+        .onChange(of: isContentVisible) { slotVisibility[slot]?.set($0) }
+        .zIndex(isShown ? 1 : 0)
+    }
+
+    private func slotStack<Content: View>(
+        _ slot: DesktopSlot,
+        width: CGFloat,
+        @ViewBuilder _ content: () -> Content
+    ) -> some View {
+        let path = binding(for: slot)
+        return NavigationStack(path: path) {
+            content()
+                .desktopContentClearance()
+                .legacyIPadContentClearance(geometry: mainColumnGeometry)
+                .nativeIPadWideTopClearance()
+                .playerContentInset()
+                .appDestinations()
+        }
+        .environment(\.mainColumnGeometry, mainColumnGeometry)
+        .environment(\.musicLibraryContentWidth, width)
+        .environment(\.popDestination, slotPopRouters[slot]?.action {
+            guard !path.wrappedValue.isEmpty else { return }
+            path.wrappedValue.removeLast()
+        })
+        .safeAreaInset(edge: .bottom, spacing: compactWindowLayout ? Theme.Layout.FloatingChrome.extraPadding : 0) {
+            if compactWindowLayout {
+                Color.clear.frame(height: compactBottomChromeHeight)
+            }
+        }
+    }
+    #else
     private func tabPage<Content: View>(
         _ tab: IOSTab,
-        width: CGFloat,
+        size: CGSize,
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         let isShown = pagerTab == tab
@@ -579,7 +1288,7 @@ struct MainWindow: View {
         let coveredByCoverFlow = (tab == selectedTab && hidesSelectedTabBehindCoverFlow)
             || (tab == leavingTab && leavingTabCoveredByCoverFlow)
         let isHidden = !isVisible || coveredByCoverFlow
-        let safeWidth = max(width, 1)
+        let safeWidth = max(size.width, 1)
         let slideAnimation: Animation? = leavingTab != nil && !(reduceMotion && !AppAnimation.PageSwitch.fades)
             ? AppAnimation.PageSwitch.animation : nil
         return tabStack(tab, width: safeWidth, content)
@@ -597,6 +1306,7 @@ struct MainWindow: View {
             .opacity(isHidden ? 0 : 1)
             .animation(nil, value: isHidden)
             .allowsHitTesting(selectedTab == tab)
+            .transformPreference(AppPageColorSchemeKey.self) { if !isShown { $0 = .none } }
             .zIndex(isShown ? 1 : 0)
     }
 
@@ -608,6 +1318,7 @@ struct MainWindow: View {
         let path = binding(for: tab)
         let scrollSection: SidebarItem = switch tab {
         case .home: .home
+        case .explore: .explore
         case .search: .search
         case .library: .account
         }
@@ -616,9 +1327,7 @@ struct MainWindow: View {
                 .desktopContentClearance()
                 .legacyIPadContentClearance(geometry: mainColumnGeometry)
                 .nativeIPadWideTopClearance()
-                #if os(iOS)
                 .environment(\.sceneScrollPage, .init(section: scrollSection, path: []))
-                #endif
                 .playerContentInset()
                 .appDestinations()
         }
@@ -633,7 +1342,6 @@ struct MainWindow: View {
                 Color.clear.frame(height: compactBottomChromeHeight)
             }
         }
-        #if os(iOS)
         .ignoresSafeArea(.keyboard, edges: iPadChrome == .legacy ? .bottom : [])
         .environment(\.sceneScrollPage, .init(section: scrollSection, path: []))
         .onChange(of: path.wrappedValue) { destinations in
@@ -644,8 +1352,8 @@ struct MainWindow: View {
                     || key.page.path.allSatisfy { destinations.contains($0) }
             }
         }
-        #endif
     }
+    #endif
 
     private var compactBottomChrome: some View {
         VStack(spacing: Theme.Layout.FloatingChrome.barSpacing) {
@@ -659,7 +1367,13 @@ struct MainWindow: View {
                 .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
                 .modifier(NowPlayingZoomSourceReporter())
             #endif
-            GlassTabBar(items: IOSTab.barItems, selection: compactTabSelection, onReselect: popToRoot)
+            GlassTabBar(items: IOSTab.barItems, selection: compactTabSelection, onReselect: { tab in
+                #if os(macOS)
+                popToRoot(DesktopSlot(tab))
+                #else
+                popToRoot(tab)
+                #endif
+            })
                 .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
                 .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
         }
@@ -678,18 +1392,41 @@ struct MainWindow: View {
     // MARK: - Navigation & Cover Flow coordination
 
     private var activeShortcut: LandscapeShortcut? {
+        #if os(macOS)
+        coverFlowShortcut(path: activePath) ?? selectedSlot.shortcut
+        #else
         coverFlowShortcut(path: activePath) ?? .tab(selectedTab)
+        #endif
     }
 
     private func coverFlowShortcut(path: [Destination]) -> LandscapeShortcut? {
+        #if os(macOS)
+        guard let last = path.last else { return selectedSlot.shortcut }
+        guard selectedSlot == .library, path.count == 1 else { return nil }
+        let shortcut = LandscapeShortcut.library(last)
+        return LandscapeShortcut.trailing.contains(shortcut) ? shortcut : nil
+        #else
         guard let last = path.last else { return .tab(selectedTab) }
         guard selectedTab == .library, path.count == 1 else { return nil }
         let shortcut = LandscapeShortcut.library(last)
         return LandscapeShortcut.trailing.contains(shortcut) ? shortcut : nil
+        #endif
     }
 
     private func coverFlowPage(after shortcut: LandscapeShortcut) -> CoverFlowOverlay.Page? {
         guard windowSettings.wideCoverFlowEnabled else { return nil }
+        #if os(macOS)
+        if let slot = DesktopSlot(shortcut: shortcut) {
+            let poppedToRoot = slot == .library || slot == selectedSlot
+            let path = poppedToRoot ? [] : binding(for: slot).wrappedValue
+            let route = slot.coverFlowRoute(path: path)
+            return CoverFlowOverlay.Page(tab: route.tab, path: route.path)
+        }
+        if case .library(let destination) = shortcut {
+            return CoverFlowOverlay.Page(tab: .library, path: [destination])
+        }
+        return nil
+        #else
         switch shortcut {
         case .tab(let tab):
             let poppedToRoot = tab == .library || tab == selectedTab
@@ -697,6 +1434,7 @@ struct MainWindow: View {
         case .library(let destination):
             return CoverFlowOverlay.Page(tab: .library, path: [destination])
         }
+        #endif
     }
 
     private var coverFlowTransition: AnyTransition {
@@ -724,6 +1462,37 @@ struct MainWindow: View {
     }
 
     private func applyShortcut(_ shortcut: LandscapeShortcut) {
+        #if os(macOS)
+        switch shortcut {
+        case .tab(let tab):
+            let slot = DesktopSlot(tab)
+            if slot == .library || selectedSlot == slot { popToRoot(slot) }
+            mountedSlots.insert(slot)
+            selectedSlot = slot
+            if tab == .search {
+                // Defer text-field focus past the tab pill hop so macOS IMK cold-start
+                // never freezes the first click on Search.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                    guard selectedSlot == .search else { return }
+                    searchFocusRequested = true
+                }
+            }
+        case .library(let destination):
+            if destination == .cloud && !account.hasAuthCookie {
+                showLogin = true
+                return
+            }
+            if let slot = DesktopSlot(shortcut: shortcut) {
+                if selectedSlot == slot { popToRoot(slot) }
+                mountedSlots.insert(slot)
+                selectedSlot = slot
+            } else {
+                mountedSlots.insert(.library)
+                selectedSlot = .library
+                libraryPath = [destination]
+            }
+        }
+        #else
         switch shortcut {
         case .tab(let tab):
             if tab == .library || selectedTab == tab { popToRoot(tab) }
@@ -737,13 +1506,18 @@ struct MainWindow: View {
             selectedTab = .library
             libraryPath = [destination]
         }
+        #endif
     }
 
     private func goBack() {
         if isCoverFlowUp, let back = CoverFlowControls.shared.back {
             return back()
         }
+        #if os(macOS)
+        let path = binding(for: selectedSlot)
+        #else
         let path = binding(for: selectedTab)
+        #endif
         guard !path.wrappedValue.isEmpty else { return }
         slide(forward: false) { _ = path.wrappedValue.popLast() }
     }
@@ -760,27 +1534,39 @@ struct MainWindow: View {
 
     private func openSettings() {
         guard !isShowingSettings else { return }
+        #if os(macOS)
+        let activeBinding = binding(for: selectedSlot)
+        #else
+        let activeBinding = binding(for: selectedTab)
+        #endif
         if isCoverFlowUp {
             // Leave Cover Flow smoothly when opening Settings from a Cover Flow page.
             slide(forward: true) {
-                var path = binding(for: selectedTab).wrappedValue
+                var path = activeBinding.wrappedValue
                 path.appendIfNotCurrent(.sidebar(.settings))
-                binding(for: selectedTab).wrappedValue = path
+                activeBinding.wrappedValue = path
             }
         } else {
-            var path = binding(for: selectedTab).wrappedValue
+            var path = activeBinding.wrappedValue
             path.appendIfNotCurrent(.sidebar(.settings))
-            binding(for: selectedTab).wrappedValue = path
+            activeBinding.wrappedValue = path
         }
     }
 
+    #if os(macOS)
+    private func popToRoot(_ slot: DesktopSlot) {
+        binding(for: slot).wrappedValue = []
+    }
+    #else
     private func popToRoot(_ tab: IOSTab) {
         switch tab {
         case .home: homePath = []
+        case .explore: explorePath = []
         case .search: searchPath = []
         case .library: libraryPath = []
         }
     }
+    #endif
 
     /// Pops a NavigationStack destination without triggering the underlying UIKit pop
     /// animation, while preserving SwiftUI's transaction so CoverFlowOverlay's removal
@@ -798,22 +1584,23 @@ struct MainWindow: View {
     private func slide(forward: Bool, _ change: @escaping () -> Void) {
         PageSlideDirection.forward = forward
         PageSlideDirection.leavingForward = forward
+        #if os(macOS)
+        // Crossfades run on CoreAnimation inside `DesktopSlotHost` so switching
+        // tabs triggers a single MainWindow body evaluation with zero hidden-tab diffing.
+        change()
+        #else
         let from = selectedTab
         let leavingCoverFlow = isCoverFlowUp
         leavingTab = from
         leavingTabCoveredByCoverFlow = leavingCoverFlow
         change()
-        #if os(iOS)
         dismissLegacyIPadKeyboard()
-        #endif
         guard selectedTab != from else {
             leavingTab = nil
             leavingTabCoveredByCoverFlow = false
             return settle()
         }
-        // Mac 原地淡入淡出，减弱动态效果时也保留；iPhone / iPad 左右推入。
-        // 动画由 `tabPage` 的 `.animation(_:value: pagerTab)` 提供。这里不用 `withAnimation`：
-        // 它会另开一次事务，三个标签页的视图树就要在点下的那一帧里更新两遍。
+        // iPhone / iPad 左右推入；动画由 `tabPage` 的 `.animation(_:value: pagerTab)` 提供。
         pagerTab = selectedTab
         settle()
 
@@ -827,6 +1614,7 @@ struct MainWindow: View {
                 PageSlideDirection.forward = true
             }
         }
+        #endif
     }
 
     private func navigate(to destination: Destination) {
@@ -834,6 +1622,8 @@ struct MainWindow: View {
             switch item {
             case .home:
                 openShortcut(.tab(.home))
+            case .explore:
+                openShortcut(.tab(.explore))
             case .search:
                 openShortcut(.tab(.search))
             case .account:
@@ -859,7 +1649,11 @@ struct MainWindow: View {
     }
 
     private func pushOnActiveTab(_ destination: Destination) {
+        #if os(macOS)
+        let path = binding(for: selectedSlot)
+        #else
         let path = binding(for: selectedTab)
+        #endif
         var destinations = path.wrappedValue
         destinations.appendIfNotCurrent(destination)
         path.wrappedValue = destinations
@@ -892,10 +1686,130 @@ struct MainWindow: View {
     private var needsCurrentArtwork: Bool {
         settings.showMainWindowAmbientBackground || player.hasCurrentTrack
     }
+
+    private func resolvedBrowsingWindowTitle() -> String {
+        guard let top = activePath.last else { return selectedSlot.title }
+        if top.usesDynamicDetailTitle,
+           let detailTitle = titleBox.detailTitle(for: selectedSlot),
+           !detailTitle.isEmpty {
+            return detailTitle
+        }
+        return top.desktopWindowTitle
+    }
     #endif
 }
 
 #if os(macOS)
+private extension Destination {
+    var usesDynamicDetailTitle: Bool {
+        switch self {
+        case .playlist, .radarPlaylist, .album, .artist, .sidebar(.playlist):
+            return true
+        default:
+            return false
+        }
+    }
+
+    var desktopWindowTitle: String {
+        switch self {
+        case .sidebar(let item):
+            switch item {
+            case .home: return String(localized: "推荐")
+            case .explore: return String(localized: "探索")
+            case .fm: return String(localized: "漫游")
+            case .search: return String(localized: "搜索")
+            case .account: return String(localized: "音乐库")
+            case .settings: return String(localized: "设置")
+            case .likedSongs: return String(localized: "我喜欢的音乐")
+            case .daily: return String(localized: "每日推荐")
+            case .recents: return String(localized: "最近播放")
+            case .collections: return String(localized: "我的收藏")
+            case .cloud: return String(localized: "音乐云盘")
+            case .downloaded: return String(localized: "已下载 · 本地")
+            case .playlist: return String(localized: "歌单")
+            }
+        case .downloaded: return String(localized: "已下载 · 本地")
+        case .downloadTasks: return String(localized: "下载任务")
+        case .settings(let page): return page.desktopWindowTitle
+        case .playlist, .radarPlaylist: return String(localized: "歌单")
+        case .album: return String(localized: "专辑")
+        case .artist: return String(localized: "歌手")
+        case .artistSection(_, let section): return section.title
+        case .daily: return String(localized: "每日推荐")
+        case .toplists: return String(localized: "排行榜")
+        case .providerToplists(let provider): return provider.name
+        case .newAlbums: return String(localized: "新碟上架")
+        case .recommendedArtists: return String(localized: "推荐歌手")
+        case .recents: return String(localized: "最近播放")
+        case .likedSongs: return String(localized: "我喜欢的音乐")
+        case .playRanking: return String(localized: "播放排行")
+        case .listeningReport: return String(localized: "听歌报告")
+        case .collections: return String(localized: "我的收藏")
+        case .librarySection(let section): return section.title
+        case .cloud: return String(localized: "音乐云盘")
+        case .search(let query):
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? String(localized: "搜索") : trimmed
+        case .searchKind(let route): return String(localized: String.LocalizationValue(route.kind.rawValue))
+        case .qqBrowse: return String(localized: "相关推荐")
+        case .exploreCategory(let category): return category
+        case .aggregate(let page): return page.title
+        case .platformPlaylists(let provider): return provider.name
+        case .recentCollections: return String(localized: "继续播放")
+        }
+    }
+}
+
+private extension SettingsPage {
+    var desktopWindowTitle: String {
+        switch self {
+        case .general: return String(localized: "外观")
+        case .shortcuts: return String(localized: "快捷键")
+        case .audioAndCache: return String(localized: "音质与缓存")
+        case .autoMix: return String(localized: "歌曲过渡")
+        case .labs: return String(localized: "实验性功能")
+        case .customSources: return String(localized: "自定义源管理")
+        case .plugins: return String(localized: "插件")
+        case .storage: return String(localized: "存储空间")
+        case .sync: return String(localized: "iCloud 同步")
+        case .runLog: return String(localized: "运行日志")
+        case .about: return String(localized: "关于")
+        case .licenses: return String(localized: "开源许可与致谢")
+        }
+    }
+}
+// MARK: - Top progressive blur
+
+/// Soft progressive top-bar veil for macOS wide browsing and settings pages,
+/// matching iOS's top scroll-edge softness while staying hidden on Cover Flow
+/// and absent on the Now Playing / lyrics page. Rendered as a pure GPU gradient
+/// (no `.withinWindow` `NSVisualEffectView` + `maskImage` offscreen backdrop stall).
+private struct DesktopTopProgressiveBlur: View {
+    let height: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let background = Theme.LikedMusic.background(colorScheme)
+        let dark = colorScheme == .dark
+        LinearGradient(
+            stops: [
+                .init(color: background.opacity(reduceTransparency ? 0.98 : (dark ? 0.92 : 0.94)), location: 0.0),
+                .init(color: background.opacity(reduceTransparency ? 0.90 : (dark ? 0.78 : 0.80)), location: 0.34),
+                .init(color: background.opacity(reduceTransparency ? 0.62 : (dark ? 0.44 : 0.48)), location: 0.62),
+                .init(color: background.opacity(reduceTransparency ? 0.24 : (dark ? 0.14 : 0.16)), location: 0.84),
+                .init(color: background.opacity(0), location: 1.0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Cursor override
 
 /// Claims the arrow cursor over the whole now-playing page. AppKit cursor
@@ -922,9 +1836,11 @@ struct ArrowCursorOverride: NSViewRepresentable {
 /// SwiftUI scene fully alive so `AppDelegate.applicationShouldHandleReopen`
 /// can front it again on a Dock click. Every other window-delegate callback is
 /// forwarded untouched to SwiftUI's own delegate.
-struct MainWindowConfigurator: NSViewRepresentable {
+private struct MainWindowConfigurator: NSViewRepresentable {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
     let showsNowPlaying: Bool
+    let titleBox: MainWindowTitleBox
+    let resolveBrowsingTitle: () -> String
     var onFullScreenChange: (Bool) -> Void = { _ in }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -932,6 +1848,11 @@ struct MainWindowConfigurator: NSViewRepresentable {
         let view = WindowHost(frame: .zero)
         let coordinator = context.coordinator
         coordinator.onFullScreenChange = onFullScreenChange
+        coordinator.resolveBrowsingTitle = resolveBrowsingTitle
+        coordinator.showsNowPlaying = showsNowPlaying
+        titleBox.onTitleChanged = { [weak coordinator] in
+            coordinator?.applyWindowTitle()
+        }
         view.windowDidChange = { [weak coordinator, weak view] in
             guard let view else { return }
             coordinator?.scheduleConfiguration(from: view)
@@ -942,10 +1863,19 @@ struct MainWindowConfigurator: NSViewRepresentable {
     func updateNSView(_ view: WindowHost, context: Context) {
         let coordinator = context.coordinator
         coordinator.onFullScreenChange = onFullScreenChange
+        coordinator.resolveBrowsingTitle = resolveBrowsingTitle
+        coordinator.showsNowPlaying = showsNowPlaying
+        titleBox.onTitleChanged = { [weak coordinator] in
+            coordinator?.applyWindowTitle()
+        }
+        coordinator.applyWindowTitle()
         let showsNavigationBar = compactWindowLayout && !showsNowPlaying
-        guard coordinator.showsNavigationBar != showsNavigationBar || coordinator.window !== view.window else { return }
-        coordinator.showsNavigationBar = showsNavigationBar
-        coordinator.scheduleConfiguration(from: view)
+        if coordinator.showsNavigationBar != showsNavigationBar || coordinator.window !== view.window {
+            coordinator.showsNavigationBar = showsNavigationBar
+            coordinator.scheduleConfiguration(from: view)
+        } else if !showsNavigationBar {
+            coordinator.applyTrafficLightLayoutIfNeeded()
+        }
     }
 
     static func dismantleNSView(_ view: WindowHost, coordinator: Coordinator) {
@@ -968,12 +1898,59 @@ struct MainWindowConfigurator: NSViewRepresentable {
         private weak var forwardee: NSWindowDelegate?
         private weak var configurationHost: NSView?
         private var hasScheduledConfiguration = false
+        private var hasScheduledTrafficLightLayout = false
         private var isApplyingChrome = false
+        private var isApplyingTrafficLights = false
+        private var isApplyingTitle = false
         private var windowObservers: [NSObjectProtocol] = []
+        private var trafficLightObservers: [NSObjectProtocol] = []
+        private weak var observedTitlebarContainer: NSView?
+        private weak var observedTitlebarView: NSView?
+        private weak var observedCloseButton: NSButton?
+        private var titleObservation: NSKeyValueObservation?
+        private var trackCancellable: AnyCancellable?
         private var fullScreenUpdate: Task<Void, Never>?
         private var titlebarMouseMonitor: Any?
+        private var savedRestoreFrame: NSRect?
+        private var zoomGeneration: UInt64 = 0
+        private var memoryPressureSource: DispatchSourceMemoryPressure?
         var showsNavigationBar = false
+        var showsNowPlaying = false
+        var resolveBrowsingTitle: () -> String = { "Coda" }
         var onFullScreenChange: (Bool) -> Void = { _ in }
+
+        /// Matches the wide macOS top chrome (`topInset = 6`, 36pt floating buttons
+        /// centered at `y = 24pt`) so the traffic lights sit inset from the corner
+        /// and align horizontally with the leading pill / back button.
+        private static let wideTitlebarHeight: CGFloat = 48
+        private static let wideTrafficLightCenterY: CGFloat = 24
+        private static let wideTrafficLightLeadingX: CGFloat = 16
+        private static let wideTrafficLightSpacing: CGFloat = 20
+
+        private var resolvedWindowTitle: String {
+            if showsNowPlaying {
+                if let track = PlayerService.shared.currentTrack {
+                    let artist = track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return artist.isEmpty ? track.name : "\(track.name) - \(artist)"
+                }
+                return String(localized: "正在播放")
+            }
+            let title = resolveBrowsingTitle()
+            return title.isEmpty ? "Coda" : title
+        }
+
+        func applyWindowTitle() {
+            guard !isApplyingTitle, let window else { return }
+            let target = resolvedWindowTitle
+            isApplyingTitle = true
+            defer { isApplyingTitle = false }
+            if window.title != target {
+                window.title = target
+            }
+            if window.miniwindowTitle != target {
+                window.miniwindowTitle = target
+            }
+        }
 
         /// Keep the standard window controls while removing all toolbar chrome.
         private func applyWindowToolbarVisibility() {
@@ -1007,6 +1984,142 @@ struct MainWindowConfigurator: NSViewRepresentable {
                     }
                 }
             }
+            if !showsNavigationBar && !fullScreen {
+                applyTrafficLightLayout()
+            } else {
+                clearTrafficLightObservers()
+                window.contentView?.superview?.needsLayout = true
+            }
+        }
+
+        private func installTrafficLightObservers(
+            titlebarContainer: NSView,
+            titlebarView: NSView,
+            closeButton: NSButton
+        ) {
+            if observedTitlebarContainer === titlebarContainer,
+               observedTitlebarView === titlebarView,
+               observedCloseButton === closeButton,
+               !trafficLightObservers.isEmpty {
+                return
+            }
+            clearTrafficLightObservers()
+            observedTitlebarContainer = titlebarContainer
+            observedTitlebarView = titlebarView
+            observedCloseButton = closeButton
+
+            let center = NotificationCenter.default
+            for view: NSView in [titlebarContainer, titlebarView, closeButton] {
+                view.postsFrameChangedNotifications = true
+                trafficLightObservers.append(center.addObserver(
+                    forName: NSView.frameDidChangeNotification,
+                    object: view,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, !self.isApplyingTrafficLights else { return }
+                        self.applyTrafficLightLayout()
+                        if let window = self.window,
+                           !window.inLiveResize,
+                           !DesktopWindowResizeCoordinator.shared.isZooming(window) {
+                            self.scheduleTrafficLightLayout()
+                        }
+                    }
+                })
+            }
+        }
+
+        func scheduleTrafficLightLayout() {
+            guard !hasScheduledTrafficLightLayout else { return }
+            hasScheduledTrafficLightLayout = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.hasScheduledTrafficLightLayout = false
+                self.applyTrafficLightLayout()
+            }
+        }
+
+        private func clearTrafficLightObservers() {
+            for observer in trafficLightObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            trafficLightObservers.removeAll()
+            observedTitlebarContainer = nil
+            observedTitlebarView = nil
+            observedCloseButton = nil
+        }
+
+        func applyTrafficLightLayoutIfNeeded() {
+            guard !isApplyingTrafficLights else { return }
+            applyTrafficLightLayout()
+        }
+
+        private func applyTrafficLightLayout(forceTrackingAreaUpdate: Bool = false) {
+            guard !isApplyingTrafficLights, let window else { return }
+            let fullScreen = window.styleMask.contains(.fullScreen)
+            guard !showsNavigationBar, !fullScreen else { return }
+            guard let closeButton = window.standardWindowButton(.closeButton),
+                  let titlebarView = closeButton.superview,
+                  let titlebarContainer = titlebarView.superview,
+                  let themeFrame = titlebarContainer.superview else { return }
+
+            installTrafficLightObservers(
+                titlebarContainer: titlebarContainer,
+                titlebarView: titlebarView,
+                closeButton: closeButton
+            )
+
+            isApplyingTrafficLights = true
+            defer { isApplyingTrafficLights = false }
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+
+            var changed = false
+            let targetHeight = Self.wideTitlebarHeight
+            let targetContainerFrame = NSRect(
+                x: 0,
+                y: themeFrame.isFlipped ? 0 : themeFrame.bounds.height - targetHeight,
+                width: themeFrame.bounds.width,
+                height: targetHeight
+            )
+            if abs(titlebarContainer.frame.minY - targetContainerFrame.minY) > 0.5
+                || abs(titlebarContainer.frame.height - targetContainerFrame.height) > 0.5
+                || abs(titlebarContainer.frame.width - targetContainerFrame.width) > 0.5 {
+                titlebarContainer.frame = targetContainerFrame
+                changed = true
+            }
+            let targetTitlebarBounds = titlebarContainer.bounds
+            if abs(titlebarView.frame.minY - targetTitlebarBounds.minY) > 0.5
+                || abs(titlebarView.frame.height - targetTitlebarBounds.height) > 0.5
+                || abs(titlebarView.frame.width - targetTitlebarBounds.width) > 0.5 {
+                titlebarView.frame = targetTitlebarBounds
+                changed = true
+            }
+
+            let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+            let buttons = buttonTypes.compactMap { window.standardWindowButton($0) }
+            let titlebarHeight = titlebarView.bounds.height
+            guard titlebarHeight >= targetHeight - 0.5 else { return }
+
+            for (index, button) in buttons.enumerated() {
+                let buttonSize = button.frame.size
+                guard buttonSize.width > 0, buttonSize.height > 0 else { continue }
+                let x = Self.wideTrafficLightLeadingX + CGFloat(index) * Self.wideTrafficLightSpacing
+                let y: CGFloat = titlebarView.isFlipped
+                    ? Self.wideTrafficLightCenterY - buttonSize.height / 2
+                    : titlebarHeight - Self.wideTrafficLightCenterY - buttonSize.height / 2
+                if abs(button.frame.origin.x - x) > 0.5 || abs(button.frame.origin.y - y) > 0.5 {
+                    button.setFrameOrigin(NSPoint(x: x, y: y))
+                    changed = true
+                }
+            }
+
+            let isResizing = window.inLiveResize || DesktopWindowResizeCoordinator.shared.isZooming(window)
+            if (changed && !isResizing) || forceTrackingAreaUpdate {
+                titlebarView.updateTrackingAreas()
+            }
         }
 
         func attach(to window: NSWindow?) {
@@ -1016,6 +2129,12 @@ struct MainWindowConfigurator: NSViewRepresentable {
             self.window = window
             window.isReleasedWhenClosed = false
             installTitlebarDoubleClickHandler()
+            if let zoomButton = window.standardWindowButton(.zoomButton) {
+                originalZoomTarget = zoomButton.target
+                originalZoomAction = zoomButton.action
+                zoomButton.target = self
+                zoomButton.action = #selector(handleZoomButton(_:))
+            }
             // Insert ourselves as the delegate, forwarding to whatever
             // delegate SwiftUI installed.
             if window.delegate !== self {
@@ -1025,18 +2144,57 @@ struct MainWindowConfigurator: NSViewRepresentable {
             AppDelegate.shared?.mainWindow = window
             observeFullScreenChanges(of: window)
             observeWindowVisibility(of: window)
+            observeWindowTitle(of: window)
+            installMemoryPressureObserver()
+            applyWindowTitle()
             refreshWindowVisibility()
+        }
+
+        private func installMemoryPressureObserver() {
+            memoryPressureSource?.cancel()
+            let source = DispatchSource.makeMemoryPressureSource(eventMask: .critical, queue: .main)
+            source.setEventHandler {
+                NotificationCenter.default.post(name: .desktopCriticalMemoryPressure, object: nil)
+            }
+            source.resume()
+            memoryPressureSource = source
+        }
+
+        private func observeWindowTitle(of window: NSWindow) {
+            titleObservation = window.observe(\.title, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.applyWindowTitle()
+                }
+            }
+            trackCancellable = PlayerService.shared.$currentTrack
+                .sink { [weak self] _ in
+                    self?.applyWindowTitle()
+                }
         }
 
         func detach() {
             configurationHost = nil
             fullScreenUpdate?.cancel()
             fullScreenUpdate = nil
+            titleObservation?.invalidate()
+            titleObservation = nil
+            trackCancellable?.cancel()
+            trackCancellable = nil
             for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
             windowObservers.removeAll()
+            clearTrafficLightObservers()
             if let titlebarMouseMonitor { NSEvent.removeMonitor(titlebarMouseMonitor) }
             titlebarMouseMonitor = nil
+            memoryPressureSource?.cancel()
+            memoryPressureSource = nil
             if let window {
+                if let zoomButton = window.standardWindowButton(.zoomButton),
+                   zoomButton.target === self {
+                    zoomButton.target = originalZoomTarget
+                    zoomButton.action = originalZoomAction
+                }
+                originalZoomTarget = nil
+                originalZoomAction = nil
                 if window.delegate === self { window.delegate = forwardee }
                 if AppDelegate.shared?.mainWindow === window { AppDelegate.shared?.mainWindow = nil }
             }
@@ -1050,10 +2208,13 @@ struct MainWindowConfigurator: NSViewRepresentable {
             titlebarMouseMonitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.leftMouseDown, .leftMouseUp]
             ) { [weak self] event in
-                guard let window = self?.window, event.window === window,
+                guard let self, let window = self.window, event.window === window,
                       event.clickCount == 2, !window.styleMask.contains(.fullScreen),
                       let frameView = window.contentView?.superview else { return event }
-                let titlebarHeight = window.frame.height - window.contentLayoutRect.height
+                let baseTitlebarHeight = window.frame.height - window.contentLayoutRect.height
+                let titlebarHeight = self.showsNavigationBar
+                    ? baseTitlebarHeight
+                    : max(baseTitlebarHeight, Self.wideTitlebarHeight)
                 let point = frameView.convert(event.locationInWindow, from: nil)
                 let titlebar = NSRect(
                     x: frameView.bounds.minX,
@@ -1066,8 +2227,108 @@ struct MainWindowConfigurator: NSViewRepresentable {
                     if view is NSControl { return event }
                     hit = view.superview
                 }
-                if event.type == .leftMouseUp { window.performZoom(nil) }
+                if event.type == .leftMouseUp {
+                    DispatchQueue.main.async { [weak self, weak window] in
+                        guard let self, let window, self.window === window else { return }
+                        self.toggleZoom(for: window)
+                    }
+                }
                 return nil
+            }
+        }
+
+        /// Toggles between maximized (`visibleFrame`) and the prior windowed frame
+        /// in a single layout pass. AppKit's animated `performZoom` steps `setFrame`
+        /// ~20 times synchronously with `inLiveResize == false`, forcing full SwiftUI,
+        /// Liquid Glass, and Metal re-layouts on every intermediate frame.
+        private func toggleZoom(for window: NSWindow) {
+            guard !window.styleMask.contains(.fullScreen),
+                  let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+            let current = window.frame
+            let tolerance: CGFloat = 4
+            let isMaximized = abs(current.width - visibleFrame.width) <= tolerance
+                && abs(current.height - visibleFrame.height) <= tolerance
+                && abs(current.minX - visibleFrame.minX) <= tolerance
+                && abs(current.minY - visibleFrame.minY) <= tolerance
+
+            let targetFrame: NSRect
+            if isMaximized {
+                if let saved = savedRestoreFrame,
+                   abs(saved.width - visibleFrame.width) > tolerance || abs(saved.height - visibleFrame.height) > tolerance {
+                    let clampedWidth = min(max(saved.width, window.minSize.width), visibleFrame.width)
+                    let clampedHeight = min(max(saved.height, window.minSize.height), visibleFrame.height)
+                    let clampedX = min(max(saved.minX, visibleFrame.minX), visibleFrame.maxX - clampedWidth)
+                    let clampedY = min(max(saved.minY, visibleFrame.minY), visibleFrame.maxY - clampedHeight)
+                    targetFrame = NSRect(x: clampedX, y: clampedY, width: clampedWidth, height: clampedHeight)
+                } else {
+                    let width = min(Theme.Layout.defaultWindowWidth, visibleFrame.width)
+                    let height = min(Theme.Layout.defaultWindowHeight, visibleFrame.height)
+                    targetFrame = NSRect(
+                        x: visibleFrame.midX - width / 2,
+                        y: visibleFrame.midY - height / 2,
+                        width: width,
+                        height: height
+                    )
+                }
+            } else {
+                savedRestoreFrame = current
+                targetFrame = visibleFrame
+            }
+
+            zoomGeneration &+= 1
+            let generation = zoomGeneration
+
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                DesktopWindowResizeCoordinator.shared.beginZoom(for: window)
+                LyricBlurGate.shared.beginArtworkTransition(duration: 0.25)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                window.setFrame(targetFrame, display: true, animate: false)
+                CATransaction.commit()
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self, let window, self.zoomGeneration == generation else { return }
+                    DesktopWindowResizeCoordinator.shared.endZoom(for: window)
+                    self.applyTrafficLightLayout(forceTrackingAreaUpdate: true)
+                    self.refreshWindowVisibility()
+                }
+                return
+            }
+
+            // Signal zoom so off-screen tabs stay hidden, PageSectionView keeps its
+            // cached heights, and Metal fluid drawables pause reallocation, while
+            // letting the visible stage track the live window bounds so vertically
+            // centered split-page artwork glides smoothly without jumping down.
+            DesktopWindowResizeCoordinator.shared.beginZoom(for: window)
+            LyricBlurGate.shared.beginArtworkTransition(duration: 0.35)
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.20
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                window.animator().setFrame(targetFrame, display: true)
+            }, completionHandler: { [weak self, weak window] in
+                Task { @MainActor [weak self, weak window] in
+                    guard let self, let window, self.zoomGeneration == generation else { return }
+                    DesktopWindowResizeCoordinator.shared.endZoom(for: window)
+                    self.applyTrafficLightLayout(forceTrackingAreaUpdate: true)
+                    self.refreshWindowVisibility()
+                }
+            })
+        }
+
+        private weak var originalZoomTarget: AnyObject?
+        private var originalZoomAction: Selector?
+
+        @objc private func handleZoomButton(_ sender: Any?) {
+            if PlayerService.shared.showNowPlaying,
+               let openFullScreenLyrics = DesktopFullScreenPlayerWindowController.shared.openFromMainWindow {
+                openFullScreenLyrics()
+                return
+            }
+            if let window {
+                if let action = originalZoomAction, let target = originalZoomTarget {
+                    NSApp.sendAction(action, to: target, from: sender)
+                } else {
+                    window.toggleFullScreen(sender)
+                }
             }
         }
 
@@ -1121,6 +2382,24 @@ struct MainWindowConfigurator: NSViewRepresentable {
                     MainActor.assumeIsolated {
                         guard let self, let window, self.window === window else { return }
                         self.refreshWindowVisibility()
+                        if name == NSWindow.didDeminiaturizeNotification {
+                            self.applyTrafficLightLayout()
+                        }
+                    }
+                })
+            }
+            for name in [
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didResignKeyNotification
+            ] {
+                windowObservers.append(center.addObserver(
+                    forName: name,
+                    object: window,
+                    queue: .main
+                ) { [weak self, weak window] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let window, self.window === window else { return }
+                        self.applyTrafficLightLayout()
                     }
                 })
             }
@@ -1163,6 +2442,20 @@ struct MainWindowConfigurator: NSViewRepresentable {
 
         func windowDidResize(_ notification: Notification) {
             forwardee?.windowDidResize?(notification)
+            applyTrafficLightLayout()
+            if let window, !window.inLiveResize, !DesktopWindowResizeCoordinator.shared.isZooming(window) {
+                refreshWindowVisibility()
+            }
+        }
+
+        func windowWillMiniaturize(_ notification: Notification) {
+            applyWindowTitle()
+            forwardee?.windowWillMiniaturize?(notification)
+        }
+
+        func windowDidEndLiveResize(_ notification: Notification) {
+            forwardee?.windowDidEndLiveResize?(notification)
+            applyTrafficLightLayout(forceTrackingAreaUpdate: true)
             refreshWindowVisibility()
         }
 
@@ -1194,12 +2487,12 @@ struct ToastView: View {
 
     var body: some View {
         Text(toast.message)
-            .font(.system(size: 12.5, weight: .medium))
-            .multilineTextAlignment(.leading)
+            .font(.system(size: 13, weight: .medium))
+            .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .compatGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .compatGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
     }
 }
@@ -1244,6 +2537,8 @@ struct SidebarDestinationView: View {
             DownloadedMusicView()
         case .home:
             HomeView()
+        case .explore:
+            ExploreView().id(account.sessionRevision)
         case .fm:
             FMView()
         case .account:
@@ -1252,7 +2547,6 @@ struct SidebarDestinationView: View {
             SettingsView()
                 .navigationTitle("设置")
         case .search:
-            // 探索 (search plus the 精选 shelves) lives in the detail column on both Mac and iPad.
             SearchView(query: "", focusRequested: searchFocusRequested).id(account.sessionRevision)
         case .likedSongs:
             if account.likedSongsPlaylist != nil || !AggregateMode.shared.providers.isEmpty {
@@ -1288,3 +2582,19 @@ struct SidebarDestinationView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+#if DEBUG
+#Preview("主窗口") {
+    #if os(macOS)
+    MainWindow()
+        .environmentObject(PlayerService.shared)
+        .environmentObject(AccountStore.shared)
+        .environmentObject(SettingsManager.shared)
+        .environmentObject(ToastCenter.shared)
+        .tint(Theme.accent)
+        .frame(width: 1000, height: 680)
+    #else
+    IOSMainWindow()
+    #endif
+}
+#endif

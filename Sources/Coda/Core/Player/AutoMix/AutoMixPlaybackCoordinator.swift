@@ -107,7 +107,8 @@ final class AutoMixPlaybackCoordinator {
         outgoingDuration: TimeInterval,
         outgoingProgress: TimeInterval,
         incoming: Track?,
-        configuration: AutoMixConfiguration
+        configuration: AutoMixConfiguration,
+        gaplessOnly: Bool = false
     ) {
         guard isEnabled, isPlaying, !repeatsCurrentSong, !transitionHasBegun,
               let outgoing, let outgoingSource, let incoming, incoming.id != outgoing.id else {
@@ -119,7 +120,7 @@ final class AutoMixPlaybackCoordinator {
 
         if let attempt, attempt != nextAttempt { cancel() }
         latestRemainingTime = remaining
-        latestPreloadLeadTime = configuration.preloadLeadTime
+        latestPreloadLeadTime = gaplessOnly ? 15 : configuration.preloadLeadTime
 
         if plannedTransition?.attempt == nextAttempt {
             prepareDeckIfNeeded()
@@ -129,9 +130,9 @@ final class AutoMixPlaybackCoordinator {
         guard planningTask == nil, deckPreparationTask == nil, preparedContext == nil,
               !engine.hasPreparedAutoMix, attempt != nextAttempt else { return }
 
-        let leadTime = configuration.mode == .smart
-            ? max(configuration.preloadLeadTime, 60)
-            : configuration.preloadLeadTime
+        let leadTime = gaplessOnly
+            ? 15
+            : (configuration.mode == .smart ? max(configuration.preloadLeadTime, 60) : configuration.preloadLeadTime)
         if remaining > leadTime { return }
 
         attempt = nextAttempt
@@ -150,23 +151,28 @@ final class AutoMixPlaybackCoordinator {
                     return
                 }
 
-                let analysis = await self.analysis(
-                    configuration: configuration,
-                    outgoing: outgoing, outgoingSource: outgoingSource,
-                    outgoingSourceIsLocal: outgoingSourceIsLocal, outgoingDuration: outgoingDuration,
-                    incoming: incoming, incomingSource: incomingSource)
-                try Task.checkCancellation()
+                let plan: AutoMixTransitionPlan?
+                if gaplessOnly {
+                    plan = AutoMixTransitionPlan.gapless(outgoingDuration: outgoingDuration)
+                } else {
+                    let analysis = await self.analysis(
+                        configuration: configuration,
+                        outgoing: outgoing, outgoingSource: outgoingSource,
+                        outgoingSourceIsLocal: outgoingSourceIsLocal, outgoingDuration: outgoingDuration,
+                        incoming: incoming, incomingSource: incomingSource)
+                    try Task.checkCancellation()
+                    plan = AutoMixTransitionPlanner.makePlan(
+                        configuration: configuration,
+                        outgoingDuration: outgoingDuration,
+                        incomingDuration: Self.duration(of: incoming, source: incomingSource),
+                        analysis: analysis)
+                }
 
-                guard generation == self.preparationGeneration,
-                      let plan = AutoMixTransitionPlanner.makePlan(
-                          configuration: configuration,
-                          outgoingDuration: outgoingDuration,
-                          incomingDuration: Self.duration(of: incoming, source: incomingSource),
-                          analysis: analysis) else {
+                guard generation == self.preparationGeneration, let plan else {
                     self.discard(incomingSource)
                     return
                 }
-                PlaybackDiagnostics.note("automix plan \(outgoing.id)->\(incoming.id) \(plan.kind.rawValue) "
+                PlaybackDiagnostics.note("\(gaplessOnly ? "gapless" : "automix") plan \(outgoing.id)->\(incoming.id) \(plan.kind.rawValue) "
                     + "out=\(Int(plan.outgoingStartTime)) in=\(Int(plan.incomingStartTime)) "
                     + "len=\(String(format: "%.1f", plan.duration))")
                 self.plannedTransition = PlannedTransition(
@@ -198,6 +204,16 @@ final class AutoMixPlaybackCoordinator {
         preparedContext = plannedTransition.context
         let generation = preparationGeneration
         let incoming = plannedTransition.context.source
+        if plannedTransition.plan.isGapless,
+           incoming.source.url.isFileURL || incoming.streamCache == nil,
+           self.engine.queueGapless(incoming.source, identifier: plannedTransition.context.incoming.id) {
+            // Single-engine sample-accurate gapless: incoming plays directly inside
+            // the active AudioPlayer's ring buffer (0ms gap, zero extra AVAudioEngine).
+            incoming.spectrumChannel = nil
+            incoming.streamCache?.cancel()
+            incoming.streamCache = nil
+            return
+        }
         deckPreparationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { if generation == self.preparationGeneration { self.deckPreparationTask = nil } }
@@ -207,6 +223,9 @@ final class AutoMixPlaybackCoordinator {
                 identifier: plannedTransition.context.incoming.id,
                 plan: plannedTransition.plan,
                 httpDataSink: writer.map { writer in { chunk in writer.receive(chunk) } },
+                cachedChunkReader: writer.map { writer in
+                    { offset, maxLength in writer.readCached(from: offset, maxLength: maxLength) }
+                },
                 sampleSink: incoming.spectrumChannel?.sink)
             if Task.isCancelled { return }
             guard generation == self.preparationGeneration else { return }
@@ -221,6 +240,12 @@ final class AutoMixPlaybackCoordinator {
     func cancelPreparation() {
         guard !transitionHasBegun, attempt != nil || preparedContext != nil || plannedTransition != nil else { return }
         cancel()
+    }
+
+    /// Promotes a ready standby deck immediately when the user manually skips to that track.
+    func promotePreparedIfReady(for trackID: Int, wantsPlayback: Bool) -> Bool {
+        guard !transitionHasBegun, preparedContext?.incoming.id == trackID else { return false }
+        return engine.promotePreparedGapless(for: trackID, wantsPlayback: wantsPlayback)
     }
 
     /// Drops any preparation. A hand-over that already gave playback to the
@@ -278,10 +303,11 @@ final class AutoMixPlaybackCoordinator {
             self.onTransitionProgress?(min(max(progress, 0), 1))
         }
         engine.onAutoMixPlaybackHandoff = { [weak self] identifier in
-            guard let self, let context = self.preparedContext, self.transitionHasBegun,
+            guard let self, let context = self.preparedContext,
                   context.incoming.id == identifier else { return }
             // The player adopts the song and its resources here; preparation
-            // stays blocked until the outgoing fade has finished.
+            // stays blocked until the outgoing hand-over has finished.
+            self.transitionHasBegun = true
             self.hasHandedOff = true
             self.onPlaybackHandoff?(context)
         }
@@ -296,6 +322,20 @@ final class AutoMixPlaybackCoordinator {
             self.hasHandedOff = false
             self.latestRemainingTime = .infinity
             self.latestPreloadLeadTime = 0
+            self.onTransitionCompleted?(context)
+        }
+        engine.onGaplessAdvanced = { [weak self] identifier in
+            guard let self, let context = self.preparedContext, context.incoming.id == identifier else { return }
+            self.planningTask = nil
+            self.deckPreparationTask = nil
+            self.attempt = nil
+            self.plannedTransition = nil
+            self.preparedContext = nil
+            self.transitionHasBegun = false
+            self.hasHandedOff = false
+            self.latestRemainingTime = .infinity
+            self.latestPreloadLeadTime = 0
+            self.onPlaybackHandoff?(context)
             self.onTransitionCompleted?(context)
         }
         engine.onAutoMixPreparationFailed = { [weak self] identifier, error in

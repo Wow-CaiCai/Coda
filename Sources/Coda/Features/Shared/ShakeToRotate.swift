@@ -30,13 +30,13 @@ public final class ShakeOrientationController {
     nonisolated fileprivate static let cooldown: TimeInterval = 1.2
 
     private let motion = CMMotionManager()
-    /// Samples are analysed here, so the 50 Hz stream never touches the main
-    /// thread and cannot compete with the rotation animation.
+    /// Samples are analysed here, so the 40 Hz accelerometer stream never
+    /// touches the main thread and cannot compete with the rotation animation.
     private let motionQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "Coda.ShakeToRotate"
         queue.maxConcurrentOperationCount = 1
-        queue.qualityOfService = .userInteractive
+        queue.qualityOfService = .userInitiated
         return queue
     }()
     private let detector = ShakeDetector()
@@ -131,22 +131,34 @@ public final class ShakeOrientationController {
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
             generatesOrientationNotifications = true
         }
-        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
-        haptics.prepare()
+        guard motion.isAccelerometerAvailable, !motion.isAccelerometerActive else { return }
         let detector = detector
         motionQueue.addOperation { detector.reset() }
-        motion.deviceMotionUpdateInterval = 1.0 / 50.0
-        motion.startDeviceMotionUpdates(to: motionQueue) { data, _ in
-            guard let data, detector.isShake(data) else { return }
-            let gravityX = data.gravity.x, time = data.timestamp
-            DispatchQueue.main.async {
-                ShakeOrientationController.shared.toggleOrientation(gravityX: gravityX, at: time)
+        // Pure 3-axis accelerometer at 40 Hz avoids powering the high-drain
+        // 3-axis MEMS gyroscope and 6-axis sensor fusion while capturing narrow
+        // wrist-flick peaks cleanly.
+        motion.accelerometerUpdateInterval = 1.0 / 40.0
+        motion.startAccelerometerUpdates(to: motionQueue) { data, _ in
+            guard let data else { return }
+            switch detector.process(data) {
+            case .none:
+                return
+            case .firstJolt:
+                // Pre-warm Taptic Engine only once a shake begins (zero idle draw).
+                DispatchQueue.main.async {
+                    ShakeOrientationController.shared.haptics.prepare()
+                }
+            case .shake:
+                let gravityX = detector.gravityX, time = data.timestamp
+                DispatchQueue.main.async {
+                    ShakeOrientationController.shared.toggleOrientation(gravityX: gravityX, at: time)
+                }
             }
         }
     }
 
     private func stop() {
-        if motion.isDeviceMotionActive { motion.stopDeviceMotionUpdates() }
+        if motion.isAccelerometerActive { motion.stopAccelerometerUpdates() }
         if generatesOrientationNotifications {
             UIDevice.current.endGeneratingDeviceOrientationNotifications()
             generatesOrientationNotifications = false
@@ -233,18 +245,26 @@ public final class ShakeOrientationController {
 /// Counts jolts in the motion stream. Used only on the controller's serial
 /// motion queue, so its state needs no further synchronisation.
 private final class ShakeDetector: @unchecked Sendable {
+    enum DetectionResult {
+        case none
+        case firstJolt
+        case shake
+    }
+
     /// Peak user acceleration, in g, that counts as one jolt of a shake.
-    private static let joltThreshold = 1.1
+    private static let joltThreshold = 0.95
     /// Jolts needed inside `shakeWindow` to count as a shake.
     private static let joltsPerShake = 2
-    private static let shakeWindow: TimeInterval = 0.6
+    private static let shakeWindow: TimeInterval = 0.55
     /// Minimum gap between jolts, so one spike over several samples counts once.
-    private static let joltSpacing: TimeInterval = 0.08
+    private static let joltSpacing: TimeInterval = 0.07
 
     private var jolts: [TimeInterval] = []
     private var lastShake: TimeInterval = 0
     private let lock = NSLock()
     private var latestGravityX: Double = 0
+    private var gravity = CMAcceleration(x: 0, y: 0, z: 0)
+    private var hasGravitySeed = false
 
     /// Latest sideways gravity, read on the main thread for the system shake path.
     var gravityX: Double {
@@ -252,22 +272,45 @@ private final class ShakeDetector: @unchecked Sendable {
         return latestGravityX
     }
 
-    func reset() { jolts.removeAll() }
+    func reset() {
+        jolts.removeAll()
+        hasGravitySeed = false
+    }
 
-    func isShake(_ data: CMDeviceMotion) -> Bool {
-        lock.lock(); latestGravityX = data.gravity.x; lock.unlock()
-        let a = data.userAcceleration
-        let magnitude = (a.x * a.x + a.y * a.y + a.z * a.z).squareRoot()
+    func process(_ data: CMAccelerometerData) -> DetectionResult {
+        let raw = data.acceleration
+        if hasGravitySeed {
+            // Adaptive gravity low-pass filter: track gentle tilt normally (alpha = 0.88),
+            // but slow gravity adaptation during high-G flicks (alpha = 0.96) so the
+            // filter does not swallow the shake peak while remaining drift-proof.
+            let rawMag = (raw.x * raw.x + raw.y * raw.y + raw.z * raw.z).squareRoot()
+            let alpha = abs(rawMag - 1.0) > 0.35 ? 0.96 : 0.88
+            gravity = CMAcceleration(
+                x: alpha * gravity.x + (1 - alpha) * raw.x,
+                y: alpha * gravity.y + (1 - alpha) * raw.y,
+                z: alpha * gravity.z + (1 - alpha) * raw.z
+            )
+        } else {
+            gravity = raw
+            hasGravitySeed = true
+        }
+        lock.lock(); latestGravityX = gravity.x; lock.unlock()
+        let ax = raw.x - gravity.x
+        let ay = raw.y - gravity.y
+        let az = raw.z - gravity.z
+        let magnitude = (ax * ax + ay * ay + az * az).squareRoot()
         let now = data.timestamp
         guard now - lastShake > ShakeOrientationController.cooldown,
-              magnitude > Self.joltThreshold else { return false }
-        if let last = jolts.last, now - last < Self.joltSpacing { return false }
+              magnitude > Self.joltThreshold else { return .none }
+        if let last = jolts.last, now - last < Self.joltSpacing { return .none }
         jolts.append(now)
         jolts.removeAll { now - $0 > Self.shakeWindow }
-        guard jolts.count >= Self.joltsPerShake else { return false }
-        jolts.removeAll()
-        lastShake = now
-        return true
+        if jolts.count >= Self.joltsPerShake {
+            jolts.removeAll()
+            lastShake = now
+            return .shake
+        }
+        return jolts.count == 1 ? .firstJolt : .none
     }
 }
 

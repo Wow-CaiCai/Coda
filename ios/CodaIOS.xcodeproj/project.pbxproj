@@ -11,6 +11,7 @@
 		0A2B4E3E38405A59DBC1AEA2 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9612D317EF476475C29BFEED /* PrivacyInfo.xcprivacy */; };
 		57693DB7F4AAC2DDA7D8A62E /* CodaIOSUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5155B9FE65F4DACE335B77B /* CodaIOSUITests.swift */; };
 		579F287B9B2563ECED9A522E /* CodaIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB6F43736A7C81331ED98F6A /* CodaIOSApp.swift */; };
+		C4A1D9E27B3F48019E5A1B2D /* Intents.intentdefinition in Sources */ = {isa = PBXBuildFile; fileRef = C4A1D9E27B3F48019E5A1B2C /* Intents.intentdefinition */; };
 		7DAEE54849166791FB0DD0E9 /* CodaCore in Frameworks */ = {isa = PBXBuildFile; productRef = B4D0112AD2834F6706463FCF /* CodaCore */; };
 		9A106882EF37DD3B21B5269C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5AAAA9C1D5EBB7F61ACFB5B0 /* Assets.xcassets */; };
 		B110ACC32CC00FF008127E5A /* COPYING in Resources */ = {isa = PBXBuildFile; fileRef = F5E2B88CF2AA16179D9F69E8 /* COPYING */; };
@@ -41,6 +42,7 @@
 		AC5271E2EF9EB2DAABE700F6 /* ThirdPartyNotices */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ThirdPartyNotices; path = ../ThirdPartyNotices; sourceTree = SOURCE_ROOT; };
 		B00277ADAC538A9623C07E30 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
 		BB6F43736A7C81331ED98F6A /* CodaIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodaIOSApp.swift; sourceTree = "<group>"; };
+		C4A1D9E27B3F48019E5A1B2C /* Intents.intentdefinition */ = {isa = PBXFileReference; lastKnownFileType = file.intentdefinition; path = Intents.intentdefinition; sourceTree = "<group>"; };
 		C5155B9FE65F4DACE335B77B /* CodaIOSUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodaIOSUITests.swift; sourceTree = "<group>"; };
 		DE922B3FD74800DAA3596CB9 /* Tests.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Tests.xcconfig; sourceTree = "<group>"; };
 		E2D57F7E6C3F5136DAF6322F /* LICENSE */ = {isa = PBXFileReference; path = LICENSE; sourceTree = "<group>"; };
@@ -172,6 +174,7 @@
 			isa = PBXGroup;
 			children = (
 				5AAAA9C1D5EBB7F61ACFB5B0 /* Assets.xcassets */,
+				C4A1D9E27B3F48019E5A1B2C /* Intents.intentdefinition */,
 			);
 			path = CodaIOS;
 			sourceTree = "<group>";
@@ -328,6 +331,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				579F287B9B2563ECED9A522E /* CodaIOSApp.swift in Sources */,
+				C4A1D9E27B3F48019E5A1B2D /* Intents.intentdefinition in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

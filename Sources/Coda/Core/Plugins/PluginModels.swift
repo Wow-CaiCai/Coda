@@ -18,6 +18,7 @@ enum PluginModels {
     static let creatorNameKey = "_creatorName"
     static let creatorAvatarKey = "_creatorAvatar"
     static let kindKey = "_kind"
+    static let releaseDateKey = "_releaseDateMS"
     /// Lists the account cannot save to its library (generated or AI lists).
     static let fixedKey = "_fixed"
 
@@ -32,12 +33,17 @@ enum PluginModels {
             data[artistsKey] = .array(artists.map { ["id": $0.id.map(JSONValue.string) ?? .null, "name": .string($0.name)] })
         }
         var albumName = ""
+        var albumReleaseMS: Int?
         switch object["album"] {
         case .string(let name): albumName = name
         case .object(let album):
             albumName = album["name"]?.string ?? album["title"]?.string ?? ""
             if let albumID = album["id"]?.string, !albumID.isEmpty { data[albumKey] = ["id": .string(albumID), "name": .string(albumName)] }
+            albumReleaseMS = releaseDateMS(album["releaseDate"] ?? album["publishDate"] ?? album["publishTime"])
         default: break
+        }
+        if let releaseMS = releaseDateMS(object["releaseDate"] ?? object["publishDate"] ?? object["publishTime"]) ?? albumReleaseMS {
+            data[releaseDateKey] = .number(Double(releaseMS))
         }
         let fee = object["fee"]?.int ?? (object["vip"]?.bool == true ? 1 : 0)
         if let kind = object["kind"]?.string, !kind.isEmpty { data[kindKey] = .string(kind) }
@@ -88,7 +94,30 @@ enum PluginModels {
         }
         return ProviderAlbum(id: id, name: object["title"]?.string ?? object["name"]?.string ?? "", artistName: artist,
                              coverURL: url(object["coverUrl"]), source: provider, trackCount: object["trackCount"]?.int,
-                             releaseType: object["releaseType"]?.string, releaseDateMS: object["releaseDate"]?.int)
+                             releaseType: object["releaseType"]?.string,
+                             releaseDateMS: releaseDateMS(object["releaseDate"] ?? object["publishDate"] ?? object["publishTime"]))
+    }
+
+    static func releaseDateMS(_ value: JSONValue?) -> Int? {
+        if let ms = value?.int, ms > 0 { return ms }
+        if let text = value?.string { return parseReleaseDateString(text) }
+        return nil
+    }
+
+    static func parseReleaseDateString(_ text: String) -> Int? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let ms = Int(trimmed), ms > 9_999 { return ms }
+        let parts = trimmed.split(whereSeparator: { $0 == "-" || $0 == "/" || $0 == "." })
+        guard let yearPart = parts.first, yearPart.count == 4, let year = Int(yearPart), year > 0 else { return nil }
+        let month = parts.count >= 2 ? Int(parts[1]) ?? 1 : 1
+        let day = parts.count >= 3 ? Int(parts[2].prefix(2)) ?? 1 : 1
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600) ?? .gmt
+        let components = DateComponents(year: year, month: month, day: day)
+        guard let date = calendar.date(from: components) else { return nil }
+        let ms = Int((date.timeIntervalSince1970 * 1000).rounded())
+        return ms > 0 ? ms : nil
     }
 
     static func albums(_ value: JSONValue?, provider: MusicProvider) -> [ProviderAlbum] {

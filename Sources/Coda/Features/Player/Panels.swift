@@ -1,9 +1,26 @@
+import Combine
 import SwiftUI
 
 // MARK: - Lyrics panel
 
+/// Observes only lyrics & track identity so playback-clock updates never rebuild
+/// the scrolling mini lyrics list at 10–30 Hz.
+@MainActor
+private final class LyricsPanelModel: ObservableObject {
+    @Published private(set) var lyrics: ParsedLyrics?
+    @Published private(set) var trackID: Int?
+
+    init() {
+        let player = PlayerService.shared
+        lyrics = player.lyrics
+        trackID = player.currentTrack?.id
+        player.$lyrics.removeDuplicates().assign(to: &$lyrics)
+        player.$currentTrack.map(\.?.id).removeDuplicates().assign(to: &$trackID)
+    }
+}
+
 struct LyricsPanel: View {
-    @EnvironmentObject private var player: PlayerService
+    @StateObject private var model = LyricsPanelModel()
     @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     @EnvironmentObject private var settings: SettingsManager
 
@@ -19,7 +36,8 @@ struct LyricsPanel: View {
         .frame(width: 320)
         .frame(maxHeight: .infinity)
         .blocksTouchPassThrough(in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
-        .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        // Non-interactive glass avoids per-mouse-move hover spotlight redraws while scrolling.
+        .compatGlass(interactive: false, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
@@ -32,7 +50,7 @@ struct LyricsPanel: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text("歌词")
                     .font(Theme.Typography.cardTitle)
-                if let contributor = player.lyrics?.contributor {
+                if let contributor = model.lyrics?.contributor {
                     Text("贡献者：\(contributor)")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.tertiary)
@@ -40,15 +58,28 @@ struct LyricsPanel: View {
             }
             Spacer()
             Button {
-                player.activePanel = nil
+                PlayerService.shared.activePanel = nil
             } label: {
+                #if os(iOS)
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(.primary.opacity(0.08), in: Circle())
+                    .frame(width: 40, height: 40)
+                    .contentShape(Circle())
+                    .padding(-6)
+                #else
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
                     .background(.primary.opacity(0.06), in: Circle())
+                    .contentShape(Circle())
+                #endif
             }
             .buttonStyle(.pressable)
+            .accessibilityLabel("关闭")
         }
         .padding(.horizontal, Theme.Spacing.component)
         .padding(.vertical, Theme.Spacing.component)
@@ -56,14 +87,20 @@ struct LyricsPanel: View {
 
     @ViewBuilder
     private var content: some View {
-        if let lyrics = player.lyrics, !lyrics.isEmpty {
+        if let lyrics = model.lyrics, !lyrics.isEmpty {
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.component) {
                         Color.clear.frame(height: 120)
                         ForEach(lyrics.lines) { line in
-                            lyricLine(line, isActive: lyricsCursor.activeIndices.contains(line.id))
-                                .id(line.id)
+                            LyricsPanelRow(
+                                line: line,
+                                isActive: lyricsCursor.activeIndices.contains(line.id),
+                                annotation: settings.lyricsAnnotation,
+                                showTranslation: settings.showLyricsTranslation
+                            )
+                            .equatable()
+                            .id(line.id)
                         }
                         Color.clear.frame(height: 160)
                     }
@@ -80,7 +117,7 @@ struct LyricsPanel: View {
                 .onAppear {
                     adoptCursor(proxy: proxy)
                 }
-                .onChange(of: player.currentTrack?.id) { _ in
+                .onChange(of: model.trackID) { _ in
                     activeIndex = nil
                     proxy.scrollTo(0, anchor: .top)
                 }
@@ -92,9 +129,9 @@ struct LyricsPanel: View {
                     }
                 }
             }
-        } else if player.lyrics?.isInstrumental == true {
+        } else if model.lyrics?.isInstrumental == true {
             EmptyStateView(icon: "music.quarternote.3", title: "纯音乐", subtitle: "请欣赏")
-        } else if player.hasCurrentTrack {
+        } else if model.trackID != nil {
             VStack(spacing: Theme.Spacing.control) {
                 ProgressView().controlSize(.small)
                 Text("歌词加载中…")
@@ -120,38 +157,48 @@ struct LyricsPanel: View {
             proxy.scrollTo(index, anchor: .center)
         }
     }
+}
 
-    private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
+private struct LyricsPanelRow: View, Equatable {
+    let line: LyricLine
+    let isActive: Bool
+    let annotation: LyricsAnnotation
+    let showTranslation: Bool
+
+    var body: some View {
         Button {
+            let player = PlayerService.shared
             player.seek(to: line.time - player.lyricsTimeOffset)
         } label: {
             VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
+                if annotation == .romaji, let romaji = line.romaji {
                     Text(romaji)
-                        .font(.system(size: isActive ? 12 : 11))
-                        .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
                 }
+                // Keep a single stable font across active/inactive states so line
+                // wrapping never reflows or snaps `.medium -> .bold`; use a clear
+                // GPU scale (1.0 vs 0.82) + opacity contrast for crisp hierarchy.
                 LyricText(
                     line: line,
-                    size: isActive ? 16 : 14,
-                    weight: isActive ? .bold : .medium,
-                    // Core Text needs a resolved colour, so the hierarchical
-                    // styles the other rows use are spelled out here.
-                    color: isActive ? .primary : .secondary
+                    size: 17,
+                    weight: .semibold,
+                    color: .primary
                 )
-                if settings.showLyricsTranslation, let translation = line.translation {
+                if showTranslation, let translation = line.translation {
                     Text(translation)
-                        .font(.system(size: isActive ? 13 : 12))
-                        .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(.secondary)
                 }
             }
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .opacity(isActive ? 1 : 0.72)
+            .opacity(isActive ? 1.0 : 0.36)
+            .scaleEffect(isActive ? 1.0 : 0.82, anchor: .leading)
         }
         .buttonStyle(.plain)
-        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: isActive)
+        .animation(.easeOut(duration: 0.28), value: isActive)
     }
 }
 
@@ -216,13 +263,26 @@ struct QueuePanel: View {
             Button {
                 player.activePanel = nil
             } label: {
+                #if os(iOS)
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(.primary.opacity(0.08), in: Circle())
+                    .frame(width: 40, height: 40)
+                    .contentShape(Circle())
+                    .padding(-6)
+                #else
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
                     .background(.primary.opacity(0.06), in: Circle())
+                    .contentShape(Circle())
+                #endif
             }
             .buttonStyle(.pressable)
+            .accessibilityLabel("关闭")
         }
         .padding(.horizontal, Theme.Spacing.component)
         .padding(.vertical, Theme.Spacing.component)
@@ -244,11 +304,21 @@ private struct QueueRow: View {
 
     private var player: PlayerService { .shared }
     @State private var isHovering = false
+    @ObservedObject private var downloadState: TrackDownloadState
+
+    init(track: Track, isCurrent: Bool, upcomingIndex: Int? = nil) {
+        self.track = track
+        self.isCurrent = isCurrent
+        self.upcomingIndex = upcomingIndex
+        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
+    }
+
+    private var needsNetwork: Bool { !isCurrent && downloadState.needsNetwork }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.small) {
             Button {
-                guard !isCurrent else { return }
+                guard !isCurrent, !needsNetwork else { return }
                 if let upcomingIndex { player.jumpToUpcoming(at: upcomingIndex, matching: track.id) }
                 else { player.jumpTo(track) }
             } label: {
@@ -271,6 +341,10 @@ private struct QueueRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .opacity(needsNetwork ? 0.38 : 1)
+            .saturation(needsNetwork ? 0.25 : 1)
+            .disabled(needsNetwork)
+            .allowsHitTesting(!needsNetwork)
 
             #if os(macOS)
             TrackDownloadButton(track: track, isVisible: isHovering)

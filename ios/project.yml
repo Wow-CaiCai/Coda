@@ -17,6 +17,7 @@ targets:
     platform: iOS
     sources:
       - path: "../Sources/iOS&iPadOS/CodaIOSApp.swift"
+      - path: CodaIOS/Intents.intentdefinition
       - path: CodaIOS/Assets.xcassets
         buildPhase: resources
       - path: ../ThirdPartyNotices

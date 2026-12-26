@@ -10,7 +10,7 @@ struct AutoMixSettingsSection: View {
     var body: some View {
         Section {
             Toggle(isOn: $settings.automixEnabled) {
-                caption("AutoMix", detail: String(localized: "在歌曲之间平滑过渡，不再生硬切歌。"))
+                caption("AutoMix", detail: String(localized: "在歌曲之间智能平滑过渡。"))
             }
             .accessibilityIdentifier("autoMixEnabled")
             if settings.automixEnabled {
@@ -35,7 +35,7 @@ struct AutoMixSettingsSection: View {
                 Button("恢复默认设置") { preferences.reset() }
             }
         } header: {
-            SettingsPageHeader("AutoMix")
+            SettingsPageHeader("歌曲过渡")
         } footer: {
             if settings.automixEnabled {
                 Text(footer)

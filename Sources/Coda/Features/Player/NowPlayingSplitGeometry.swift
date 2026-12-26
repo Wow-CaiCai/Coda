@@ -22,8 +22,15 @@ struct NowPlayingSplitGeometry: Equatable {
         8
     }
     var verticalInset: CGFloat { Self.verticalInset(height: size.height) }
+    var bottomInset: CGFloat {
+        #if os(macOS)
+        return verticalInset * 2
+        #else
+        return verticalInset
+        #endif
+    }
     var top: CGFloat { verticalInset + Self.handleHeight + handleToContentSpacing }
-    var contentHeight: CGFloat { max(0, size.height - top - verticalInset) }
+    var contentHeight: CGFloat { max(0, size.height - top - bottomInset) }
     // The shared visual handle is centered; its leading edge is the divider.
     var halfWidth: CGFloat { max(0, (size.width - handleWidth) * 0.5) }
     var horizontalInset: CGFloat {
@@ -56,6 +63,12 @@ struct NowPlayingSplitColumnPlan: Equatable {
     static let referenceCover: CGFloat = 420
     static let minimumScale: CGFloat = 0.9
     static let maximumScale: CGFloat = 1.2
+    #if os(macOS)
+    static let desktopMaximumScale: CGFloat = 1.05
+    static let maximumCover: CGFloat = 560
+    static let fullScreenMaximumScale: CGFloat = 1.12
+    static let fullScreenMaximumCover: CGFloat = 612
+    #endif
     static let baseMetadataHeight: CGFloat = 56
     static let baseProgressHeight: CGFloat = 52
     static let baseTransportHeight: CGFloat = 64
@@ -102,12 +115,23 @@ struct NowPlayingSplitColumnPlan: Equatable {
     ///   - metadataHeight: the metadata row height at scale 1, including Dynamic Type.
     ///   - allowsHidingVolume: true where the system provides another volume control.
     init(size: CGSize, metadataHeight: CGFloat = Self.baseMetadataHeight,
-         allowsHidingVolume: Bool = false) {
+         allowsHidingVolume: Bool = false, isFullScreen: Bool = false) {
         let base = NowPlayingSplitGeometry(size: size, reservedLeftHeight: 0)
         let content = base.contentHeight
         let half = base.halfWidth
         let preferredInset = min(72, max(24, size.width * 0.05))
         let minimumInset = min(preferredInset, max(32, size.width * 0.03))
+        #if os(macOS)
+        let usesDesktopCap = allowsHidingVolume || isFullScreen
+        let resolvedMaxScale = isFullScreen
+            ? Self.fullScreenMaximumScale
+            : (usesDesktopCap ? Self.desktopMaximumScale : Self.maximumScale)
+        let resolvedMaxCover: CGFloat? = isFullScreen
+            ? Self.fullScreenMaximumCover
+            : (usesDesktopCap ? Self.maximumCover : nil)
+        #else
+        let resolvedMaxScale = Self.maximumScale
+        #endif
 
         func stack(_ s: CGFloat, volume: Bool) -> CGFloat {
             let rows = metadataHeight + Self.baseProgressHeight + Self.baseTransportHeight
@@ -117,7 +141,7 @@ struct NowPlayingSplitColumnPlan: Equatable {
             return (rows + gaps) * s + Self.minimumFooterGap + Self.footerHeight
         }
         func clampScale(_ cover: CGFloat) -> CGFloat {
-            min(Self.maximumScale, max(Self.minimumScale, cover / Self.referenceCover))
+            min(resolvedMaxScale, max(Self.minimumScale, cover / Self.referenceCover))
         }
         func cover(scale s: CGFloat, volume: Bool) -> CGFloat {
             let heightLimit = content - stack(s, volume: volume)
@@ -125,7 +149,15 @@ struct NowPlayingSplitColumnPlan: Equatable {
             // Grow into the leftover height beyond a comfortable margin.
             let growth = max(0, heightLimit - preferred - Self.comfortableSurplus)
             let widest = half - minimumInset * 2
-            return max(0, min(widest, heightLimit, preferred + growth))
+            let solved = max(0, min(widest, heightLimit, preferred + growth))
+            #if os(macOS)
+            if let resolvedMaxCover {
+                return min(solved, resolvedMaxCover)
+            }
+            return solved
+            #else
+            return solved
+            #endif
         }
         func solve(volume: Bool) -> (cover: CGFloat, scale: CGFloat) {
             // Cover and scale depend on each other; the loop contracts quickly
@@ -178,9 +210,18 @@ private struct NowPlayingFlushPanelEdgesKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct NowPlayingHeaderSpacingKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
 extension EnvironmentValues {
     var nowPlayingFlushPanelEdges: Bool {
         get { self[NowPlayingFlushPanelEdgesKey.self] }
         set { self[NowPlayingFlushPanelEdgesKey.self] = newValue }
+    }
+
+    var nowPlayingHeaderSpacing: CGFloat? {
+        get { self[NowPlayingHeaderSpacingKey.self] }
+        set { self[NowPlayingHeaderSpacingKey.self] = newValue }
     }
 }

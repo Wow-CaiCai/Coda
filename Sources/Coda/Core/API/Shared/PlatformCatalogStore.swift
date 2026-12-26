@@ -117,10 +117,12 @@ final class PlatformCatalogStore {
         let url = self.url
         let snapshot = self.catalog
         catalogWriter.async { [weak self] in
-            do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
-            } catch { /* Metadata can be rehydrated from a Track or the next service response. */ }
+            autoreleasepool {
+                do {
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                } catch { /* Metadata can be rehydrated from a Track or the next service response. */ }
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isWriting = false
@@ -462,7 +464,7 @@ final class PlatformCatalogStore {
 
     /// NetEase draws 「我喜欢」 as its first song's cover with a heart; the
     /// other platforms get the same artwork, composed by `ImageCache`.
-    private func likedCover(for id: Int) -> String? {
+    func likedCover(for id: Int) -> String? {
         guard let cover = catalog.likedCovers?[id], let url = URL(string: cover) else { return nil }
         return url.markedAsLikedPlaylistCover.absoluteString
     }

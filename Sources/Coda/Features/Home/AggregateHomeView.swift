@@ -31,7 +31,7 @@ struct AggregateHomeView: View {
                     } else {
                         AggregateFeaturedRow(slots: slots, resetKey: providerKey)
                             .equatable()
-                            .pageSection(kind: "home-featured", estimatedHeight: 380)
+                            .pageSection(kind: "home-featured", estimatedHeight: FeaturedCard.height)
                             .pageHeaderTopPadding(8)
                         // One flat list, one view per section: platforms that expand into a
                         // changing number of rows make the lazy stack lose track of its rows.
@@ -70,7 +70,7 @@ struct AggregateHomeView: View {
     }
 }
 
-/// 「专属精选推荐」: one row of tall cards across all platforms.
+/// Featured row of tall cards across all platforms.
 private struct AggregateFeaturedRow: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.slots == rhs.slots && lhs.resetKey == rhs.resetKey
@@ -87,34 +87,29 @@ private struct AggregateFeaturedRow: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-            Text("专属精选推荐")
-                .font(Theme.Typography.sectionTitle.bold())
-                .accessibilityAddTraits(.isHeader)
-                .padding(.horizontal, phoneLayout.contentInset)
-            HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
-                                       pageSize: 10, horizontalInset: phoneLayout.contentInset,
-                                       spacing: Theme.Spacing.control,
-                                       paginatesLocally: false) { visibleCount in
-                LazyHStack(spacing: Theme.Spacing.control) {
-                    ForEach(slots.prefix(visibleCount)) { slot in
-                        if let feature = slot.feature {
-                            AggregateFeatureCard(feature: feature)
-                                .equatable()
-                        } else {
-                            SkeletonView(cornerRadius: Theme.Radius.cover)
-                                .frame(width: FeaturedCard.width, height: FeaturedCard.height)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel("正在加载推荐卡片")
-                        }
+        HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
+                                   pageSize: 10, horizontalInset: phoneLayout.contentInset,
+                                   spacing: Theme.Spacing.control,
+                                   paginatesLocally: false) { visibleCount in
+            LazyHStack(spacing: Theme.Spacing.control) {
+                ForEach(slots.prefix(visibleCount)) { slot in
+                    if let feature = slot.feature {
+                        AggregateFeatureCard(feature: feature)
+                            .equatable()
+                    } else {
+                        SkeletonView(cornerRadius: Theme.Radius.featured)
+                            .frame(width: FeaturedCard.width, height: FeaturedCard.height)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("正在加载推荐卡片")
                     }
                 }
-                .frame(height: FeaturedCard.height)
-            } placeholder: {
-                EmptyView()
             }
-            .compatScrollClipDisabled()
+            .compatScrollTargetLayout()
+            .frame(height: FeaturedCard.height)
+        } placeholder: {
+            EmptyView()
         }
+        .compatScrollClipDisabled()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("aggregateFeaturedRow")
     }
@@ -284,6 +279,8 @@ private struct AggregateSection: Identifiable, Equatable {
                 } else {
                     content = discovery.loadingSlots.contains(slot) && discovery.isLoading ? .loading(title: home.provider.homeTitle(for: slot)) : nil
                 }
+            case .discovery(.radios):
+                content = nil
             case .discovery(let slot):
                 content = shelves[slot].map { .playlists($0, slot: slot) }
             }
@@ -355,7 +352,7 @@ private struct AggregateSectionView: View, Equatable {
                 NavigationLink(value: Destination.album(album.id)) {
                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
                                   subtitle: album.artistName, size: HomeLayout.coverSize,
-                                  cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true)
+                                  cornerRadius: HomeLayout.coverCornerRadius)
                 }
                 .buttonStyle(.interactiveCard)
             }
@@ -486,6 +483,11 @@ struct AggregatePageView: View {
         }
     }
 
+    private var isArtistsPage: Bool {
+        if case .artists = page { return true }
+        return false
+    }
+
     private var grid: some View {
         ScenePreservingScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.component) {
@@ -493,7 +495,7 @@ struct AggregatePageView: View {
                     PlatformMark(provider: page.provider, size: 32)
                     Text(page.title).font(Theme.Typography.detailTitle).lineLimit(1)
                 }
-                CardGrid { cards }
+                CardGrid(compactColumns: isArtistsPage ? 3 : 2) { cards }
                 PlayerClearanceSpacer()
             }
             .padding(.horizontal, Theme.Layout.contentInset)
@@ -536,8 +538,11 @@ private struct AggregateSongsPage: View {
     let home: AggregateProviderHome?
     let tracks: [Track]
     @State private var filter = ""
-    @State private var sort: MusicLibrarySort = .original
+    @AppStorage("sort.aggregateSongs") private var sort: MusicLibrarySort = .original
     @State private var searchFocused = false
+    @State private var showSearch = false
+    private var phoneLayout = PhonePageLayout()
+    private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
     private let player = PlayerService.shared
 
     init(page: AggregatePage, home: AggregateProviderHome?, tracks: [Track]) {
@@ -591,18 +596,47 @@ private struct AggregateSongsPage: View {
                 MusicTrackPanel(
                     tracks: displayed,
                     showsLikeButton: true,
+                    showsAlbumSubtitle: !usesPhoneHeader,
+                    showsMoreMenu: true,
                     recommendationContext: isDaily && page.provider.supports(.recommendationFeedback) ? .daily : nil,
                     onRecommendationReduced: { home?.replaceDaily($0, with: $1) }
                 )
             }
         }
+        #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
+        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
+        #endif
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: page.title, tracks: tracks, isLoading: isLoading && error == nil, cover: nil, source: .none, context: nil)
-        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
+        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
         .musicLibraryNavigationTitle(page.title, enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
+        .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $filter, prompt: String(localized: "在推荐中搜索")))
+        .toolbar {
+            if usesPhoneHeader && !isLoading {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
+                            }
+                        } label: {
+                            Label("在推荐中搜索", systemImage: "magnifyingglass")
+                        }
+                        aggregateMoreMenuItems
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("aggregateMoreActions")
+                }
+            }
+        }
         #endif
     }
 
@@ -615,29 +649,51 @@ private struct AggregateSongsPage: View {
             metadataText: [String(localized: "\(tracks.count) 首歌曲"), isDaily ? page.provider.descriptor.dailySongsRefreshNote : nil]
                 .compactMap { $0 }.joined(separator: " · "),
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "在推荐中搜索")
+            searchPlaceholder: String(localized: "在推荐中搜索"),
+            fullBleedArtwork: true,
+            showsInlineSearch: false,
+            scrollBlurStyle: .album
         ) {
             PlaylistPrimaryActions(
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty, isSaving: false,
                 onToggleSaved: {},
                 onPlayAll: { player.play(tracks: displayed, source: .none) },
-                showsSaveButton: false
+                onShufflePlay: { player.playShuffled(tracks: displayed, source: .none) },
+                showsSaveButton: false,
+                showsSaveInTrailingSlot: true
             ) {
                 Menu {
-                    Menu {
-                        Picker("排序方式", selection: $sort) {
-                            ForEach(MusicLibrarySort.allCases, id: \.self) { order in
-                                Text(LocalizedStringKey(order.rawValue)).tag(order)
+                    #if os(iOS)
+                    if usesPhoneHeader {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
                             }
+                        } label: {
+                            Label("在推荐中搜索", systemImage: "magnifyingglass")
                         }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
-                    DownloadCollectionButton(tracks: tracks, owner: "aggregate:\(page):\(SidebarResources.dailyPeriod())",
-                                             name: page.title, enabled: !tracks.isEmpty, menuPresentation: true)
+                    }
+                    #endif
+                    aggregateMoreMenuItems
                 } label: { PlaylistMoreLabel() }
+                .tint(.primary)
                 .accessibilityLabel("更多操作")
             }
         }
+    }
+
+    @ViewBuilder
+    private var aggregateMoreMenuItems: some View {
+        Menu {
+            Picker("排序方式", selection: $sort) {
+                ForEach(MusicLibrarySort.allCases, id: \.self) { order in
+                    Text(LocalizedStringKey(order.rawValue)).tag(order)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
+        DownloadCollectionButton(tracks: tracks, owner: "aggregate:\(page):\(SidebarResources.dailyPeriod())",
+                                 name: page.title, enabled: !tracks.isEmpty, menuPresentation: true)
     }
 }

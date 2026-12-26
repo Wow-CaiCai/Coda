@@ -94,8 +94,31 @@ private final class PlayerPanelState: ObservableObject {
 
 struct PlayerChromeModifier: ViewModifier {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
+    #if os(iOS)
+    @Environment(\.iPadChrome) private var iPadChrome
+    @Environment(\.legacyIPadSystemInsets) private var legacySystemInsets
+    #endif
     @ObservedObject private var panelState = PlayerPanelState.shared
     let geometry: MainColumnGeometry
+
+    private var rightPanelTopPadding: CGFloat {
+        #if os(iOS)
+        let systemTop = iPadChrome == .legacy && !compactWindowLayout ? legacySystemInsets.top : 0
+        let chromeTop = compactWindowLayout ? 6 : DesktopChromeLayout.topInset
+        return systemTop + chromeTop + 6
+        #else
+        return DesktopChromeLayout.topInset + 6
+        #endif
+    }
+
+    private var rightPanelBottomPadding: CGFloat {
+        #if os(iOS)
+        let systemBottom = iPadChrome == .legacy && !compactWindowLayout ? legacySystemInsets.bottom : 0
+        return systemBottom + LandscapeChromeBar.clearance + 10
+        #else
+        return LandscapeChromeBar.clearance + 10
+        #endif
+    }
 
     func body(content: Content) -> some View {
         content
@@ -116,8 +139,8 @@ struct PlayerChromeModifier: ViewModifier {
                     QueuePanel()
                 }
             }
-            .padding(.top, DesktopChromeLayout.topInset + 6)
-            .padding(.bottom, LandscapeChromeBar.clearance + 10)
+            .padding(.top, rightPanelTopPadding)
+            .padding(.bottom, rightPanelBottomPadding)
             .padding(.trailing, 16)
             .transition(.move(edge: .trailing).combined(with: .opacity))
         }
@@ -126,13 +149,15 @@ struct PlayerChromeModifier: ViewModifier {
 
 #if !os(macOS)
 private enum DesktopChromeLayout {
-    static let topInset: CGFloat = 6
+    // Clear the floating top glass buttons (8pt top inset + 44pt button diameter + 6pt gap).
+    static let topInset: CGFloat = 58
 }
 #endif
 
 enum SidebarItem: Hashable {
     case downloaded
     case home
+    case explore
     case fm
     case search
     case account
@@ -160,6 +185,7 @@ enum Destination: Hashable {
     case newAlbums
     case recommendedArtists
     case recents
+    case likedSongs
     case playRanking
     case listeningReport
     case collections
@@ -171,6 +197,7 @@ enum Destination: Hashable {
     case exploreCategory(String)
     case aggregate(AggregatePage)
     case platformPlaylists(MusicProvider)
+    case recentCollections
 }
 
 extension Destination {
@@ -280,6 +307,8 @@ struct DestinationsModifier: ViewModifier {
             HomeBrowseView(kind: .artists)
         case .recents:
             RecentsView()
+        case .likedSongs:
+            LikedSongsView()
         case .playRanking:
             AccountDetailsView(rankingOnly: true)
         case .listeningReport:
@@ -302,6 +331,8 @@ struct DestinationsModifier: ViewModifier {
             AggregatePageView(page: page)
         case .platformPlaylists(let provider):
             PlatformPlaylistsView(provider: provider)
+        case .recentCollections:
+            RecentCollectionsView()
         }
     }
 }
@@ -645,6 +676,7 @@ private extension UIResponder {
 final class PlayerChromeState: ObservableObject {
     static let shared = PlayerChromeState()
     @Published private(set) var hasCurrentTrack: Bool
+    @Published private(set) var isPlaying: Bool
     /// Settable so presentations bind to `$playerChrome.showNowPlaying`: a real
     /// `ObservedObject` projection keeps the transaction of a system dismissal
     /// (zoom swipe, cover close), which a hand-written `Binding(get:set:)` drops,
@@ -663,9 +695,12 @@ final class PlayerChromeState: ObservableObject {
     private init() {
         let player = PlayerService.shared
         hasCurrentTrack = player.hasCurrentTrack
+        isPlaying = player.isPlaying
         showNowPlaying = player.showNowPlaying
         player.$currentTrack.map { $0 != nil }.removeDuplicates()
             .assign(to: &$hasCurrentTrack)
+        player.$isPlaying.removeDuplicates()
+            .assign(to: &$isPlaying)
         player.$showNowPlaying.removeDuplicates()
             .sink { [weak self] value in
                 guard let self, self.showNowPlaying != value else { return }
@@ -682,8 +717,14 @@ final class PlayerChromeState: ObservableObject {
 struct PlayerClearanceSpacer: View {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
     @ObservedObject private var player = PlayerChromeState.shared
+    @Environment(\.detailPageTint) private var pageTint
 
     var body: some View {
+        spacer
+    }
+
+    @ViewBuilder
+    private var spacer: some View {
         if compactWindowLayout {
             Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
         } else {
@@ -692,8 +733,10 @@ struct PlayerClearanceSpacer: View {
             Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
         } else if #available(iOS 26.0, *) {
             // On iOS 26+, the native TabView bottom accessory automatically
-            // expands the content safe area insets; keep only the breathing margin.
-            Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
+            // expands the content safe area insets. Artwork-tinted detail pages
+            // get a bit more breathing room so bottom cover shelves clear the
+            // dark bottom-edge fade cleanly.
+            Color.clear.frame(height: pageTint != nil ? 24 : Theme.Layout.scrollBreathingMargin)
         } else {
             // On iOS < 26, customTabInterface floats above content and requires
             // explicit bottom clearance.

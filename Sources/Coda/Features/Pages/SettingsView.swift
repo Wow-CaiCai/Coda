@@ -8,7 +8,9 @@ enum SettingsPage: Hashable {
     #if os(macOS)
     case shortcuts
     #endif
+    case audioAndCache
     case autoMix
+    case labs
     case customSources
     case plugins
     case storage
@@ -21,6 +23,7 @@ enum SettingsPage: Hashable {
 /// The settings root: account management in place, everything else one level down.
 struct SettingsView: View {
     @StateObject private var accountsPresentation = MusicAccountsPresentation()
+    @ObservedObject private var settings = SettingsManager.shared
     #if os(iOS)
     /// Edit mode for the Form, read by the account cards.
     @State private var editMode: EditMode = .inactive
@@ -48,7 +51,11 @@ struct SettingsView: View {
                 #else
                 SettingsPageLink(page: .general, title: "通用", systemImage: "gearshape")
                 #endif
+                SettingsPageLink(page: .audioAndCache, title: "音质与缓存", systemImage: "hifispeaker") {
+                    Text(settings.usesCellularQuality ? settings.cellularPlaybackQuality.title : settings.wifiPlaybackQuality.title)
+                }
                 AutoMixSettingsLink()
+                SettingsPageLink(page: .labs, title: "实验性功能", systemImage: "flask")
             }
 
             Section {
@@ -84,7 +91,9 @@ struct SettingsPageView: View {
         #if os(macOS)
         case .shortcuts: ShortcutSettingsView()
         #endif
+        case .audioAndCache: AudioAndCacheSettingsPage()
         case .autoMix: AutoMixSettingsPage()
+        case .labs: LabsSettingsPage()
         case .customSources: CustomSourcesSettingsPage()
         case .plugins: PluginsView()
         case .storage: StorageSettingsPage()
@@ -127,8 +136,8 @@ private struct AutoMixSettingsLink: View {
     @EnvironmentObject private var settings: SettingsManager
 
     var body: some View {
-        SettingsPageLink(page: .autoMix, title: "AutoMix", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
-            Text(settings.automixEnabled ? "已开启" : "已关闭")
+        SettingsPageLink(page: .autoMix, title: "歌曲过渡", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
+            Text(settings.automixEnabled ? "AutoMix" : "已关闭")
         }
     }
 }
@@ -202,9 +211,10 @@ private struct GeneralSettingsPage: View {
                 Toggle("桌面歌词", isOn: $settings.showDesktopLyrics)
                 if settings.showDesktopLyrics {
                     Toggle("桌面歌词水平居中", isOn: $settings.desktopLyricsCentered)
+                    Toggle("锁定桌面歌词", isOn: $settings.desktopLyricsLocked)
                 }
             } footer: {
-                Text("在屏幕上悬浮显示当前歌词，可拖动调整位置")
+                Text("在屏幕上悬浮显示当前歌词，可拖动调整位置；锁定后鼠标将直接穿透，可在菜单栏、播放栏右键或此处解锁")
             }
         }
         .settingsPageTitle("外观")
@@ -213,6 +223,7 @@ private struct GeneralSettingsPage: View {
             Section { themePicker }
             Section {
                 toggle("播放页常亮", detail: "停留在播放页时屏幕不会自动锁定", isOn: $settings.keepNowPlayingAwake)
+                toggle("锁屏歌词", detail: "在锁屏、控制中心与车载歌名位置实时显示当前歌词", isOn: $settings.showLockScreenLyrics)
                 toggle("允许与其他应用同时播放", detail: "锁屏、控制中心与车载将不显示播放的歌曲", isOn: $settings.mixWithOtherApps)
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
@@ -220,12 +231,37 @@ private struct GeneralSettingsPage: View {
             }
             if UIDevice.current.userInterfaceIdiom == .phone {
                 Section {
-                    toggle("动态封面", detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示", isOn: $settings.motionCoverEnabled)
-                } header: {
-                    Text("实验性功能")
+                    toggle(
+                        "动态封面",
+                        detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页、竖屏专辑页与歌手页、锁屏中显示",
+                        isOn: $settings.motionCoverEnabled
+                    )
+                    if settings.motionCoverEnabled {
+                        Picker("动态封面使用网络", selection: $settings.motionCoverDataSaverEnabled) {
+                            Text("常开").tag(false)
+                            Text("仅 Wi-Fi").tag(true)
+                        }
+                        .accessibilityIdentifier("motionCoverNetworkPicker")
+                    }
                 } footer: {
-                    Text("每张专辑的视频约 10 MB，仅下载一次，低数据模式下不下载。匹配不到时显示静态封面。")
+                    Text("每个视频约 10 MB，仅下载一次。选择「仅 Wi-Fi」时，蜂窝网络与个人热点下只显示已下载的动态封面；低数据模式下始终不下载。匹配不到时显示静态封面。")
                 }
+            }
+            Section {
+                let diagnostics = SiriCapabilityDiagnostics.shared
+                HStack {
+                    Text("控制中心媒体建议")
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(diagnostics.status == .ready ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(diagnostics.statusLabel)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text(SiriCapabilityDiagnostics.shared.detailMessage)
             }
         }
         .settingsPageTitle("通用")
@@ -256,10 +292,88 @@ private struct GeneralSettingsPage: View {
     #endif
 }
 
+private struct AudioAndCacheSettingsPage: View {
+    @ObservedObject private var settings = SettingsManager.shared
+
+    var body: some View {
+        SettingsPageForm {
+            SettingsPageHeader("音质与缓存")
+
+            PlaybackSourceModeSection()
+
+            Section {
+                #if os(macOS)
+                Picker("默认播放音质", selection: $settings.wifiPlaybackQuality) {
+                    ForEach(PlaybackQualityLevel.allCases) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                #else
+                Picker("Wi-Fi 播放音质", selection: $settings.wifiPlaybackQuality) {
+                    ForEach(PlaybackQualityLevel.allCases) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                Picker("移动网络播放音质", selection: $settings.cellularPlaybackQuality) {
+                    ForEach(PlaybackQualityLevel.allCases) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                #endif
+                Toggle(isOn: $settings.preferSpatialAudio) {
+                    Label("优先全景声", systemImage: "headphones")
+                }
+                .accessibilityIdentifier("preferSpatialAudio")
+            } header: {
+                Text("播放音质")
+            } footer: {
+                #if os(macOS)
+                Text("音源达不到期望音质时，自动选用可播放的最高音质。")
+                #else
+                Text("按当前网络环境自动选择期望音质；音源达不到期望音质时，自动选用可播放的最高音质。")
+                #endif
+            }
+
+            Section {
+                #if os(macOS)
+                Picker("默认预缓存", selection: $settings.wifiPrefetchCount) {
+                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                    }
+                }
+                .disabled(!settings.enableAudioCache)
+                #else
+                Picker("Wi-Fi 预缓存", selection: $settings.wifiPrefetchCount) {
+                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                    }
+                }
+                .disabled(!settings.enableAudioCache)
+                Picker("移动网络预缓存", selection: $settings.cellularPrefetchCount) {
+                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                    }
+                }
+                .disabled(!settings.enableAudioCache)
+                #endif
+            } header: {
+                Text("自动预缓存")
+            } footer: {
+                #if os(macOS)
+                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存时不触发。")
+                #else
+                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存或低电量模式下不触发。")
+                #endif
+            }
+        }
+        .navigationTitle("音质与缓存")
+    }
+}
+
 private struct AutoMixSettingsPage: View {
     var body: some View {
         SettingsPageForm { AutoMixSettingsSection() }
-            .settingsPageTitle("AutoMix")
+            .settingsPageTitle("歌曲过渡")
     }
 }
 
@@ -282,17 +396,35 @@ private struct StorageSettingsPage: View {
     @StateObject private var model = StorageSpaceModel()
     @State private var pendingDeletion: StorageItem?
     @State private var automaticLimitMB: Int?
+    #if os(macOS)
+    @StateObject private var directoryController = MacDownloadDirectoryController()
+    #endif
     @Environment(\.openDestination) private var openDestination
 
     var body: some View {
         SettingsPageForm {
             // On iPhone the sheet's openDestination closes settings first.
+            #if os(macOS)
+            StorageSpaceSections(model: model, pendingDeletion: $pendingDeletion,
+                                 automaticLimitMB: automaticLimitMB,
+                                 directoryController: directoryController) {
+                openDestination(.downloaded)
+            }
+            #else
             StorageSpaceSections(model: model, pendingDeletion: $pendingDeletion,
                                  automaticLimitMB: automaticLimitMB) {
                 openDestination(.downloaded)
             }
+            #endif
         }
-        .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion, automaticLimitMB: $automaticLimitMB)
+        #if os(macOS)
+        .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion,
+                          automaticLimitMB: $automaticLimitMB,
+                          directoryController: directoryController)
+        #else
+        .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion,
+                          automaticLimitMB: $automaticLimitMB)
+        #endif
         .settingsPageTitle("存储空间")
     }
 }

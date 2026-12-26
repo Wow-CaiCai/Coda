@@ -19,6 +19,6 @@ enum CodaIdentity {
     static var syncDirectoryName: String { syncDirectoryName(for: Bundle.main.bundleIdentifier) }
     static func keychainService(_ purpose: String) -> String { namespace + "." + purpose }
     static var releaseRepository: String {
-        Bundle.main.object(forInfoDictionaryKey: "CodaReleaseRepository") as? String ?? "Wow-CaiCai/Coda"
+        Bundle.main.object(forInfoDictionaryKey: "CodaReleaseRepository") as? String ?? "zhay1/Coda-Public"
     }
 }

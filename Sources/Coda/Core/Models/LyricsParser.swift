@@ -23,6 +23,13 @@ struct LyricLine: Identifiable, Hashable {
     /// Background vocals sung alongside this line (TTML `x-bg`), shown
     /// smaller under the main text.
     var background: LyricBackground?
+    /// Vocalist identity & side alignment from TTML `ttm:agent` or LRC/YRC duet
+    /// tags. `.flipped` aligns the row to the trailing edge (Apple Music style).
+    var agent: LyricAgent?
+
+    var isTrailingAligned: Bool {
+        agent?.alignment == .flipped
+    }
 }
 
 struct LyricBackground: Hashable {
@@ -31,17 +38,47 @@ struct LyricBackground: Hashable {
     let translation: String?
 
     /// The background part as a line of its own, for the shared renderer.
-    func line(id: Int, time: TimeInterval) -> LyricLine {
-        LyricLine(id: id, time: time, text: text, words: words)
+    func line(id: Int, time: TimeInterval, agent: LyricAgent? = nil) -> LyricLine {
+        LyricLine(id: id, time: time, text: text, words: words, agent: agent)
     }
 }
 
 struct ParsedLyrics: Hashable {
-    var lines: [LyricLine] = []
+    var lines: [LyricLine] = [] {
+        didSet { updateAnnotationFlags() }
+    }
     var isInstrumental = false
     var contributor: String?
     var translationContributor: String?
     var timeline: [TimedLyricLine]?
+    private(set) var hasRomaji = false
+    private(set) var hasTranslation = false
+
+    init(
+        lines: [LyricLine] = [],
+        isInstrumental: Bool = false,
+        contributor: String? = nil,
+        translationContributor: String? = nil,
+        timeline: [TimedLyricLine]? = nil
+    ) {
+        self.lines = lines
+        self.isInstrumental = isInstrumental
+        self.contributor = contributor
+        self.translationContributor = translationContributor
+        self.timeline = timeline
+        updateAnnotationFlags()
+    }
+
+    private mutating func updateAnnotationFlags() {
+        hasRomaji = lines.contains { line in
+            guard let romaji = line.romaji else { return false }
+            return !romaji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        hasTranslation = lines.contains { line in
+            guard let translation = line.translation else { return false }
+            return !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 
     var synchronizedLines: [TimedLyricLine] {
         timeline ?? lines.map { line in
@@ -88,7 +125,8 @@ enum LyricsParser {
             words: words(line.syllables),
             background: line.backgroundVocal.map {
                 LyricBackground(text: $0.text, words: words($0.syllables), translation: $0.translation)
-            })
+            },
+            agent: line.agent)
     }
 
     /// Credit and notice lines ("作词：X", "Producer: Y", "Lyrics by Z",
@@ -184,7 +222,7 @@ enum LyricsParser {
         return lines.indices.filter { !drop.contains($0) }.map { lines[$0] }.joined(separator: "\n")
     }
 
-    static func parse(_ response: LyricResponse, track: Track? = nil) -> ParsedLyrics {
+    static func parse(_ response: LyricResponse, track: Track? = nil, includeAnnotations: Bool = true) -> ParsedLyrics {
         let lrc = removingCredits(fromLRC: response.lrc?.lyric ?? "")
         // Netease writes only credit lines as JSON inside YRC.
         let yrc = (response.yrc?.lyric ?? "").components(separatedBy: .newlines)
@@ -198,15 +236,12 @@ enum LyricsParser {
             translatedLRC: response.tlyric?.lyric ?? "",
             romanizedYRC: response.yromalrc?.lyric ?? "",
             romanizedLRC: response.romalrc?.lyric ?? "")
-        var result = ParsedLyrics()
-        result.isInstrumental = response.pureMusic == true
-        result.contributor = response.lyricUser?.nickname
-        result.translationContributor = response.transUser?.nickname
+        var isInstrumental = response.pureMusic == true
         // Preserve the provider's instrumental designation, which is outside
         // synchronization and is used by track matching and the empty state.
         let markers = ["纯音乐，请欣赏", "没有填词的纯音乐"]
         if native.count <= 10, native.contains(where: { line in markers.contains(where: line.text.contains) }) {
-            result.isInstrumental = true
+            isInstrumental = true
             native.removeAll { line in markers.contains(where: line.text.contains)
                 || line.text.range(of: #"^作(词|曲)\s*[:：]"#, options: .regularExpression) != nil }
         }
@@ -215,18 +250,25 @@ enum LyricsParser {
         if let track, let first = native.first, isTitleHeader(first.text, track: track) {
             native.removeFirst()
         }
-        result.timeline = native
-        result.lines = native.enumerated().map { adapt($0.element, id: $0.offset, wordTiming: true) }
-        if RomajiTranscriber.isJapanese(result.lines.map(\.text)) {
-            for index in result.lines.indices {
-                if result.lines[index].romaji == nil {
-                    result.lines[index].romaji = RomajiTranscriber.transcribe(result.lines[index].text)
+        var lines = native.enumerated().map { adapt($0.element, id: $0.offset, wordTiming: true) }
+        if includeAnnotations {
+            if RomajiTranscriber.isJapanese(lines.map(\.text)) {
+                for index in lines.indices {
+                    if lines[index].romaji == nil {
+                        lines[index].romaji = RomajiTranscriber.transcribe(lines[index].text)
+                    }
+                    lines[index].furigana = Furigana.segments(for: lines[index].text)
                 }
-                result.lines[index].furigana = Furigana.segments(for: result.lines[index].text)
+            } else {
+                for index in lines.indices { lines[index].romaji = nil }
             }
-        } else {
-            for index in result.lines.indices { result.lines[index].romaji = nil }
         }
-        return result
+        return ParsedLyrics(
+            lines: lines,
+            isInstrumental: isInstrumental,
+            contributor: response.lyricUser?.nickname,
+            translationContributor: response.transUser?.nickname,
+            timeline: native
+        )
     }
 }

@@ -6,11 +6,11 @@ import SwiftUI
 struct PlaybackHandoffBanner: View {
     @ObservedObject private var sync = SyncService.shared
     @ObservedObject private var account = AccountStore.shared
-    @ObservedObject private var player = PlayerService.shared
+    @ObservedObject private var chrome = PlayerChromeState.shared
     @State private var dismissedRecordID: UUID?
 
     private var activeSessionRecord: SyncRecord<PlaybackCheckpoint>? {
-        guard !player.hasCurrentTrack,
+        guard !chrome.hasCurrentTrack,
               let accountID = account.authenticatedAccountID else { return nil }
         return sync.sessions.first { record in
             guard let session = record.payload, session.accountID == accountID else { return false }

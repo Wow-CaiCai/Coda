@@ -10,11 +10,32 @@ extension AggregateMode {
     }
 }
 
-/// Keeps one loader per 「我喜欢」 list, so switching platforms keeps what loaded.
+/// Keeps one loader per 「我喜欢」 list, so switching platforms keeps what loaded,
+/// and memoizes the merged/sorted/filtered arrays so tab switches never rebuild
+/// thousands of rows or trigger a fresh `trackVersions` environment dictionary.
 @MainActor
 private final class LikedSongsSources: ObservableObject {
+    struct DerivedKey: Equatable {
+        let sourceIDs: [Int]
+        let counts: [Int]
+        let firstIDs: [Int?]
+        let lastIDs: [Int?]
+        let sort: MusicLibrarySort
+        let filter: String
+        let includesPlatformBadges: Bool
+    }
+
+    struct Derived {
+        let tracks: [Track]
+        let queue: [Track]
+        let displayed: [Track]
+        let versions: [Int: [AggregateSearch.Hit<Track>]]
+    }
+
     private var contents: [Int: PlaylistContent] = [:]
     private var subscriptions: [Int: AnyCancellable] = [:]
+    private var cachedKey: DerivedKey?
+    private var cachedDerived: Derived?
 
     func content(for id: Int) -> PlaylistContent {
         if let content = contents[id] { return content }
@@ -23,6 +44,35 @@ private final class LikedSongsSources: ObservableObject {
         subscriptions[id] = content.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         return content
     }
+
+    func derived(
+        sourceIDs: [Int],
+        trackLists: [[Track]],
+        sort: MusicLibrarySort,
+        filter: String,
+        includesPlatformBadges: Bool
+    ) -> Derived {
+        let key = DerivedKey(
+            sourceIDs: sourceIDs,
+            counts: trackLists.map(\.count),
+            firstIDs: trackLists.map { $0.first?.id },
+            lastIDs: trackLists.map { $0.last?.id },
+            sort: sort,
+            filter: filter,
+            includesPlatformBadges: includesPlatformBadges
+        )
+        if key == cachedKey, let cachedDerived {
+            return cachedDerived
+        }
+        let tracks = LikedSongsView.merge(trackLists)
+        let queue = sort.tracks(tracks, matching: "")
+        let displayed = MusicLibrarySort.filter(queue, matching: filter)
+        let versions = includesPlatformBadges ? LikedSongsView.platforms(tracks) : [:]
+        let result = Derived(tracks: tracks, queue: queue, displayed: displayed, versions: versions)
+        cachedKey = key
+        cachedDerived = result
+        return result
+    }
 }
 
 /// Every platform's liked songs together, or one platform's.
@@ -30,10 +80,18 @@ struct LikedSongsView: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var sources = LikedSongsSources()
-    /// Nil lists every platform.
+    /// Nil lists every platform. Shared with Cover Flow on iOS so switching platforms stays in sync.
+    #if os(iOS)
+    @ObservedObject private var flowCenter = PhoneFlowCenter.shared
+    private var selection: MusicProvider? { flowCenter.likedSongsProvider }
+    private var selectionBinding: Binding<MusicProvider?> { $flowCenter.likedSongsProvider }
+    #else
     @State private var selection: MusicProvider?
+    private var selectionBinding: Binding<MusicProvider?> { $selection }
+    #endif
     @State private var filter = ""
-    @State private var sort: MusicLibrarySort = .original
+    @State private var showSearch = false
+    @AppStorage("sort.likedSongs") private var sort: MusicLibrarySort = .original
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 
@@ -53,15 +111,27 @@ struct LikedSongsView: View {
         let provider = selection.flatMap { selected in lists.contains { $0.provider == selected } ? selected : nil }
         let shown = lists.filter { provider == nil || $0.provider == provider }
             .map { Source(provider: $0.provider, summary: $0.summary, content: sources.content(for: $0.summary.id)) }
-        let tracks = Self.merge(shown.map(\.content.orderedTracks))
+        let derived = sources.derived(
+            sourceIDs: shown.map(\.summary.id),
+            trackLists: shown.map(\.content.orderedTracks),
+            sort: sort,
+            filter: filter,
+            includesPlatformBadges: provider == nil && shown.count > 1
+        )
+        let tracks = derived.tracks
         // Search narrows the rows; playback still queues the whole sorted list.
-        let queue = sort.tracks(tracks, matching: "")
-        let displayed = sort.tracks(tracks, matching: filter)
+        let queue = derived.queue
+        let displayed = derived.displayed
         let isLoading = shown.contains { $0.content.isLoading } && tracks.isEmpty
         let error = shown.compactMap { source in
             source.content.errorMessage.map { shown.count > 1 ? "\(source.provider.name)：\($0)" : $0 }
         }.joined(separator: "\n")
         let single = provider.flatMap { _ in shown.first }
+        let downloadConfig = MusicLibraryDownloadConfig(
+            owner: single.map { "playlist:\($0.summary.id)" } ?? "liked:all",
+            name: single?.summary.name ?? String(localized: "我喜欢的音乐"),
+            enabled: !tracks.isEmpty && !isLoading
+        )
 
         SongCollectionSplitPage {
             if isLoading && provider == nil {
@@ -70,14 +140,28 @@ struct LikedSongsView: View {
                 MusicLibraryHeader(title: String(localized: "我喜欢的音乐"), icon: "heart.fill",
                                    tracks: tracks, subtitle: provider?.name ?? String(localized: "全部平台"),
                                    filter: $filter, sort: $sort,
-                                   historySource: $selection, historyProviders: lists.map(\.provider),
+                                   downloadCollection: downloadConfig,
+                                   historySource: selectionBinding, historyProviders: lists.map(\.provider),
                                    historyAll: (String(localized: "全部平台"), "heart.fill",
-                                                String(localized: "红心来源"), "likedSourceMenu")) {
+                                                String(localized: "红心来源"), "likedSourceMenu"),
+                                   historyAllButtonIcon: "line.3.horizontal.decrease",
+                                   movesMoreToTopBarOnPhone: true,
+                                   showSearch: $showSearch,
+                                   onShufflePlay: {
+                                       if let single {
+                                           player.playShuffled(tracks: queue, source: .playlist(single.summary.id),
+                                                               context: .playlist(id: single.summary.id, name: single.summary.name))
+                                       } else {
+                                           player.playShuffled(tracks: queue, source: .none)
+                                           RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
+                                       }
+                                   }) {
                     if let single {
                         player.play(tracks: queue, source: .playlist(single.summary.id),
                                     context: .playlist(id: single.summary.id, name: single.summary.name))
                     } else {
                         player.play(tracks: queue, source: .none)
+                        RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
                     }
                 }
             }
@@ -102,11 +186,24 @@ struct LikedSongsView: View {
                     source: single.map { .playlist($0.summary.id) } ?? .none,
                     context: single.map { .playlist(id: $0.summary.id, name: $0.summary.name) },
                     playbackQueue: queue,
-                    showsLikeButton: false
+                    showsLikeButton: false,
+                    showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
+                    showsMoreMenu: true,
+                    onUnlike: { track in
+                        Task { await unlike(track, in: shown) }
+                    },
+                    onPlayTrack: single == nil ? {
+                        RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
+                    } : nil
                 )
             }
         }
-        .environment(\.trackVersions, provider == nil && shown.count > 1 ? Self.platforms(tracks) : [:])
+        #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, trackLayout.phoneLayout.isEnabled)
+        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
+        #endif
+        .environment(\.trackVersions, derived.versions)
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: String(localized: "我喜欢的音乐"), tracks: queue, isLoading: isLoading, cover: nil,
                         source: single.map { .playlist($0.summary.id) } ?? .none,
@@ -115,9 +212,35 @@ struct LikedSongsView: View {
         .musicLibraryNavigationTitle(String(localized: "我喜欢的音乐"), enabled: trackLayout.usesPanel)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
+        .toolbar {
+            if trackLayout.phoneLayout.isEnabled && !(isLoading && provider == nil) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        MusicLibraryMoreMenuItems(
+                            tracks: tracks,
+                            sort: $sort,
+                            downloadCollection: downloadConfig,
+                            showSearch: $showSearch
+                        )
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("likedMoreActions")
+                }
+            }
+        }
         #endif
         .panelRefresh(key: "liked:\(account.libraryRevision):" + shown.map { "\($0.provider.rawValue):\($0.summary.id)" }.joined(separator: ",")) { _ in
             await load(shown)
+        }
+        .onChange(of: tracks.count) { count in
+            if provider == nil && count > 0 {
+                RecentCollectionHistory.shared.updateLikedSongsCount(count)
+            }
         }
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: tracks.isEmpty || error.isEmpty ? nil : error) { Task { await load(shown) } }
@@ -132,8 +255,30 @@ struct LikedSongsView: View {
         }
     }
 
+    private func unlike(_ track: Track, in shown: [Source]) async {
+        let trackProvider = account.provider(for: track)
+        guard trackProvider.supportsFavoriteChanges else { return }
+        if account.isLiked(track.id) {
+            await account.toggleLike(trackID: track.id)
+        } else {
+            do {
+                try await MusicProviderContext.scope(trackProvider) {
+                    try await MusicLibrary.likeTrack(id: track.id, like: false)
+                }
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+                return
+            }
+        }
+        guard !account.isLiked(track.id) else { return }
+        if let source = shown.first(where: { $0.provider == trackProvider }) {
+            await source.content.remove(track)
+        }
+        ToastCenter.shared.show(String(localized: "已移除\(trackProvider.name)喜欢"))
+    }
+
     /// Each platform lists its latest likes first, so the lists are taken side by side.
-    private static func merge(_ lists: [[Track]]) -> [Track] {
+    static func merge(_ lists: [[Track]]) -> [Track] {
         var seen = Set<Int>()
         var merged: [Track] = []
         for rank in 0..<(lists.map(\.count).max() ?? 0) {
@@ -145,7 +290,7 @@ struct LikedSongsView: View {
     }
 
     /// Marks each song with its platform where several are listed together.
-    private static func platforms(_ tracks: [Track]) -> [Int: [AggregateSearch.Hit<Track>]] {
+    static func platforms(_ tracks: [Track]) -> [Int: [AggregateSearch.Hit<Track>]] {
         Dictionary(tracks.map { ($0.id, [.init(provider: $0.provider, item: $0)]) }, uniquingKeysWith: { first, _ in first })
     }
 }

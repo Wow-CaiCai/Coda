@@ -9,27 +9,25 @@ struct MotionCover: Equatable {
 
     /// The video's bottom edge, darkened until white text reads on it.
     static func load(_ url: URL) async -> MotionCover? {
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-        generator.maximumSize = CGSize(width: 240, height: 320)
-        guard let frame = try? await generator.image(at: .zero).image else { return nil }
-        let strip = CGRect(x: 0, y: frame.height * 9 / 10, width: frame.width, height: max(1, frame.height / 10))
-        var pixel = [UInt8](repeating: 0, count: 4)
-        guard let edge = frame.cropping(to: strip),
-              let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        context.interpolationQuality = .medium
-        context.draw(edge, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        return MotionCover(url: url, base: readable(pixel.prefix(3).map { Double($0) / 255 }))
+        guard let frame = await ArtworkBottomEdgeSampler.extractRepresentativeFrame(from: url),
+              let sample = ArtworkBottomEdgeSampler.averageBottomStrip(of: frame) else {
+            return nil
+        }
+        let dark = ArtworkBottomEdgeSampler.readableDarkRGB(sample)
+        return MotionCover(
+            url: url,
+            base: Color(.sRGB, red: dark.red, green: dark.green, blue: dark.blue, opacity: 1)
+        )
     }
 
     /// Scales the colour down to a relative luminance of 0.16, where white
     /// text keeps a contrast of 5:1. Darker colours stay as they are.
     static func readable(_ rgb: [Double]) -> Color {
-        let linear = rgb.map { pow($0, 2.2) }
-        let luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
-        let scale = luminance > 0.16 ? pow(0.16 / luminance, 1 / 2.2) : 1
-        return Color(red: rgb[0] * scale, green: rgb[1] * scale, blue: rgb[2] * scale)
+        guard rgb.count >= 3 else { return .black }
+        let dark = ArtworkBottomEdgeSampler.readableDarkRGB(
+            .init(red: rgb[0], green: rgb[1], blue: rgb[2])
+        )
+        return Color(.sRGB, red: dark.red, green: dark.green, blue: dark.blue, opacity: 1)
     }
 }
 
@@ -114,7 +112,7 @@ struct NowPlayingMotionCover: View {
     }
 }
 
-private struct LoopingVideo: UIViewRepresentable {
+struct LoopingVideo: UIViewRepresentable {
     let url: URL
     let playing: Bool
     let onReady: () -> Void

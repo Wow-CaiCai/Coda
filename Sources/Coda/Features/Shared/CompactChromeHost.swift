@@ -7,6 +7,7 @@ import SwiftUI
 struct CompactChromeHost<Content: View, Chrome: View>: UIViewControllerRepresentable {
     let chromeHeight: CGFloat
     var onPageBackgroundChange: (Color?) -> Void = { _ in }
+    var onPageColorSchemeChange: (ColorScheme?) -> Void = { _ in }
     @ViewBuilder var content: () -> Content
     @ViewBuilder var chrome: () -> Chrome
     @Environment(\.self) private var environment
@@ -18,7 +19,10 @@ struct CompactChromeHost<Content: View, Chrome: View>: UIViewControllerRepresent
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.update(
             content: AnyView(content().environment(\.self, environment)
-                .onPreferenceChange(AppPageBackgroundKey.self, perform: onPageBackgroundChange)),
+                .onPreferenceChange(AppPageBackgroundKey.self, perform: onPageBackgroundChange)
+                .onPreferenceChange(AppPageColorSchemeKey.self) { chrome in
+                    if !chrome.isPending { onPageColorSchemeChange(chrome.scheme) }
+                }),
             chrome: AnyView(chrome().environment(\.self, environment).ignoresSafeArea()),
             height: chromeHeight
         )
@@ -98,6 +102,7 @@ struct WideChromeHost<Content: View, TopLeading: View, TopTrailing: View, Bottom
     let bottomHeight: CGFloat
     let bottomOffset: CGFloat
     var onPageBackgroundChange: (Color?) -> Void = { _ in }
+    var onPageColorSchemeChange: (ColorScheme?) -> Void = { _ in }
     @ViewBuilder var content: () -> Content
     @ViewBuilder var topLeading: () -> TopLeading
     @ViewBuilder var topTrailing: () -> TopTrailing
@@ -109,7 +114,10 @@ struct WideChromeHost<Content: View, TopLeading: View, TopTrailing: View, Bottom
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.update(
             content: AnyView(content().environment(\.self, environment)
-                .onPreferenceChange(AppPageBackgroundKey.self, perform: onPageBackgroundChange)),
+                .onPreferenceChange(AppPageBackgroundKey.self, perform: onPageBackgroundChange)
+                .onPreferenceChange(AppPageColorSchemeKey.self) { chrome in
+                    if !chrome.isPending { onPageColorSchemeChange(chrome.scheme) }
+                }),
             topLeading: AnyView(topLeading().environment(\.self, environment)),
             topTrailing: AnyView(topTrailing().environment(\.self, environment)),
             bottom: AnyView(bottom().environment(\.self, environment).ignoresSafeArea()),

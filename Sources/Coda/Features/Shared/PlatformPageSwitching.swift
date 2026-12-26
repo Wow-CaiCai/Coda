@@ -40,11 +40,18 @@ struct PlatformPageMenu: View {
                 ForEach(providers) { provider in
                     let missing = pages.isMissing(page, on: provider)
                     Button { open(provider) } label: {
+                        #if os(iOS)
+                        PlatformMenuLabel(
+                            provider: provider,
+                            title: missing ? missingTitle(provider) : (provider == page.provider ? "\(provider.name)（当前）" : provider.name)
+                        )
+                        #else
                         if provider == page.provider {
                             Label(provider.name, systemImage: "checkmark")
                         } else {
                             Text(missing ? missingTitle(provider) : provider.name)
                         }
+                        #endif
                     }
                     .disabled(missing)
                 }
@@ -67,6 +74,68 @@ struct PlatformPageMenu: View {
         }
     }
 }
+
+#if os(iOS)
+/// Standalone navigation-bar platform switcher displaying the active platform's mark.
+/// Hidden automatically when only a single platform is available for the page.
+struct PlatformSwitchToolbarMenu: View {
+    let page: PlatformPage
+    let replace: (Destination) -> Void
+    @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var pages = PlatformPages.shared
+
+    @MainActor
+    static func isAvailable(for page: PlatformPage) -> Bool {
+        PlatformPages.shared.providers(for: page).contains(where: { $0 != page.provider })
+    }
+
+    var body: some View {
+        let providers = pages.providers(for: page)
+        if providers.contains(where: { $0 != page.provider }) {
+            Menu {
+                ForEach(providers) { provider in
+                    let missing = pages.isMissing(page, on: provider)
+                    Button { open(provider) } label: {
+                        PlatformMenuLabel(
+                            provider: provider,
+                            title: missing ? missingTitle(provider) : (provider == page.provider ? "\(provider.name)（当前）" : provider.name)
+                        )
+                    }
+                    .disabled(missing)
+                }
+            } label: {
+                Group {
+                    if pages.switchingTo != nil {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(uiImage: PlatformMark.menuImage(for: page.provider, size: 19))
+                            .renderingMode(.template)
+                    }
+                }
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+            }
+            .tint(.primary)
+            .disabled(pages.switchingTo != nil)
+            .accessibilityLabel("切换平台")
+            .accessibilityValue(page.provider.name)
+            .accessibilityIdentifier("pagePlatformToolbarMenu")
+        }
+    }
+
+    private func missingTitle(_ provider: MusicProvider) -> String {
+        page.kind == .album ? String(localized: "\(provider.name)（暂无此专辑）") : String(localized: "\(provider.name)（暂无此歌手）")
+    }
+
+    private func open(_ provider: MusicProvider) {
+        Task {
+            guard let id = await pages.switchPage(page, to: provider) else { return }
+            replace(page.kind == .album ? .album(id) : .artist(id))
+        }
+    }
+}
+#endif
 
 extension View {
     /// Finds the page on the other platforms once it has stayed open for a moment.

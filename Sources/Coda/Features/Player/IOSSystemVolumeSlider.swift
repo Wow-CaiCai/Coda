@@ -3,17 +3,40 @@ import AVFAudio
 import MediaPlayer
 import SwiftUI
 
+/// Reference-counted gate that lets the native iOS system volume HUD appear
+/// whenever the in-app volume bar is obscured (e.g., behind the equalizer sheet).
+@MainActor
+final class IOSSystemVolumeHUDCoordinator: ObservableObject {
+    static let shared = IOSSystemVolumeHUDCoordinator()
+    @Published private(set) var passthroughCount = 0
+
+    var isPassthroughActive: Bool { passthroughCount > 0 }
+
+    func beginPassthrough() {
+        passthroughCount += 1
+    }
+
+    func endPassthrough() {
+        passthroughCount = max(0, passthroughCount - 1)
+    }
+}
+
 /// Native volume interaction with the player's existing compact artwork.
 struct IOSSystemVolumeSlider: View {
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var showsLevelIcon = false
+    var yieldsSystemHUD = false
     @StateObject private var volume = SystemVolume()
+    @ObservedObject private var hudCoordinator = IOSSystemVolumeHUDCoordinator.shared
 
     var body: some View {
         HStack(spacing: Theme.Spacing.control) {
-            SystemVolumeBridge(trackHeight: trackHeight)
-                .frame(maxWidth: .infinity)
-                .layoutPriority(1)
+            SystemVolumeBridge(
+                trackHeight: trackHeight,
+                yieldsSystemHUD: yieldsSystemHUD || hudCoordinator.isPassthroughActive
+            )
+            .frame(maxWidth: .infinity)
+            .layoutPriority(1)
             if showsLevelIcon {
                 PlayerVolumeIcon(volume: volume.fraction)
             }
@@ -38,12 +61,16 @@ struct IOSSystemVolumeSlider: View {
 
     private struct SystemVolumeBridge: UIViewRepresentable {
         let trackHeight: CGFloat
+        let yieldsSystemHUD: Bool
 
         func makeUIView(context: Context) -> CompactVolumeView {
-            CompactVolumeView(trackHeight: trackHeight)
+            let view = CompactVolumeView(trackHeight: trackHeight)
+            view.setYieldsSystemHUD(yieldsSystemHUD)
+            return view
         }
 
         func updateUIView(_ view: CompactVolumeView, context: Context) {
+            view.setYieldsSystemHUD(yieldsSystemHUD)
             view.applyStyle(trackHeight: trackHeight)
         }
 
@@ -72,6 +99,7 @@ struct IOSSystemVolumeSlider: View {
         private weak var trackedSlider: UISlider?
         private var volumeObservation: NSKeyValueObservation?
         private var lastSliderChange = Date.distantPast
+        private var isTrackingSlider = false
 
         init(trackHeight: CGFloat) {
             self.trackHeight = trackHeight
@@ -87,14 +115,23 @@ struct IOSSystemVolumeSlider: View {
             rail.layer.addSublayer(trackLayer)
             rail.layer.addSublayer(fillLayer)
             addSubview(rail)
+            hideRouteLabels()
             applyStyle(trackHeight: trackHeight)
             volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) {
                 [weak self] _, _ in
-                DispatchQueue.main.async { self?.updateRail() }
+                DispatchQueue.main.async { self?.updateRail(animated: true) }
             }
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func didAddSubview(_ subview: UIView) {
+            super.didAddSubview(subview)
+            if subview is UILabel {
+                subview.isHidden = true
+                subview.alpha = 0
+            }
+        }
 
         override func volumeSliderRect(forBounds bounds: CGRect) -> CGRect {
             bounds.insetBy(dx: -Self.thumbWidth / 2, dy: 0)
@@ -104,12 +141,27 @@ struct IOSSystemVolumeSlider: View {
             super.layoutSubviews()
             sendSubviewToBack(rail)
             rail.frame = bounds
+            hideRouteLabels()
             if let slider = volumeSlider, slider !== trackedSlider {
                 trackedSlider = slider
                 slider.addTarget(self, action: #selector(sliderValueChanged), for: .valueChanged)
+                slider.addTarget(self, action: #selector(sliderTouchDown), for: .touchDown)
+                slider.addTarget(self, action: #selector(sliderTouchEnded), for: [.touchUpInside, .touchUpOutside, .touchCancel])
                 slider.accessibilityLabel = "音量"
             }
-            updateRail()
+            updateRail(animated: false)
+        }
+
+        func setYieldsSystemHUD(_ yields: Bool) {
+            let shouldShowSlider = !yields
+            guard showsVolumeSlider != shouldShowSlider else { return }
+            showsVolumeSlider = shouldShowSlider
+            if shouldShowSlider {
+                styledTrackHeight = nil
+                applyStyle(trackHeight: trackHeight)
+            }
+            hideRouteLabels()
+            updateRail(animated: false)
         }
 
         func applyStyle(trackHeight: CGFloat) {
@@ -130,18 +182,36 @@ struct IOSSystemVolumeSlider: View {
             setNeedsLayout()
         }
 
+        private func hideRouteLabels() {
+            for subview in subviews where subview is UILabel {
+                subview.isHidden = true
+                subview.alpha = 0
+            }
+        }
+
         private var volumeSlider: UISlider? {
             subviews.compactMap { $0 as? UISlider }.first
         }
 
         @objc private func sliderValueChanged() {
             lastSliderChange = Date()
-            updateRail()
+            updateRail(animated: false)
         }
 
-        private func updateRail() {
+        @objc private func sliderTouchDown() {
+            isTrackingSlider = true
+            updateRail(animated: true)
+        }
+
+        @objc private func sliderTouchEnded() {
+            isTrackingSlider = false
+            updateRail(animated: true)
+        }
+
+        private func updateRail(animated: Bool = false) {
             let width = bounds.width
-            let height = min(trackHeight, bounds.height)
+            let baseHeight = min(trackHeight, bounds.height)
+            let height = isTrackingSlider ? min(baseHeight + 2.5, bounds.height) : baseHeight
             let y = (bounds.height - height) / 2
             // While dragging (and briefly after, until the session catches up) the
             // slider leads the system volume; otherwise follow the session so
@@ -156,13 +226,20 @@ struct IOSSystemVolumeSlider: View {
             }
             let fraction = CGFloat(value.isFinite ? min(max(value, 0), 1) : 0)
             let filled = fillEnd(fraction: fraction, width: width)
+            let shouldAnimate = animated && width > 0 && !UIAccessibility.isReduceMotionEnabled
             CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            if shouldAnimate {
+                CATransaction.setDisableActions(false)
+                CATransaction.setAnimationDuration(0.18)
+                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            } else {
+                CATransaction.setDisableActions(true)
+            }
             trackLayer.frame = CGRect(x: 0, y: y, width: width, height: height)
             trackLayer.cornerRadius = height / 2
             fillLayer.frame = CGRect(x: 0, y: y, width: filled, height: height)
             fillLayer.cornerRadius = min(filled, height) / 2
-            fillLayer.isHidden = fraction <= 0 || filled <= 0
+            fillLayer.opacity = (fraction <= 0 || filled <= 0) ? 0 : 1
             CATransaction.commit()
         }
 

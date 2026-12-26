@@ -24,6 +24,23 @@ enum CodaPaths {
         networkCache.appendingPathComponent("motion-covers", isDirectory: true)
     }
 
+    /// Compiled CoreML vocal-separation models (excluded from iCloud/iTunes backup).
+    static var vocalModels: URL {
+        applicationSupport.appendingPathComponent("Models/VocalSeparation", isDirectory: true)
+    }
+
+    /// Temporary precomputed instrumental PCM files for zero-latency Seek & ANE sleep.
+    static var vocalStemCache: URL {
+        networkCache.appendingPathComponent("vocal-stems", isDirectory: true)
+    }
+
+    #if os(iOS)
+    /// Persistent downsampled thumbnails for Control Center media suggestion cards.
+    static var controlCenterArtwork: URL {
+        applicationSupport.appendingPathComponent("ControlCenterArtwork", isDirectory: true)
+    }
+    #endif
+
     static var isOfflineUITest: Bool {
         #if DEBUG
         return Bundle.main.object(forInfoDictionaryKey: "CodaTestingDirectory") is String
@@ -41,8 +58,8 @@ enum CodaPaths {
     }
 
     /// Where downloaded songs live under readable names: on iOS a folder in
-    /// Documents, which the Files app shows under On My iPhone ▸ Coda. The
-    /// Mac keeps them in the private store.
+    /// Documents, which the Files app shows under On My iPhone ▸ Coda. On macOS,
+    /// returns the user-chosen folder if configured, otherwise nil (private store).
     static var publicDownloads: URL? {
         #if os(iOS)
         if isOfflineUITest { return nil }
@@ -54,7 +71,10 @@ enum CodaPaths {
         }
         return documents.appendingPathComponent(String(localized: "下载"), isDirectory: true)
         #else
-        return nil
+        if isOfflineUITest { return nil }
+        guard let path = UserDefaults.standard.string(forKey: "settings.customDownloadDirectory"),
+              !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
         #endif
     }
 

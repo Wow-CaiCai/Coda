@@ -21,6 +21,20 @@
     <array>
         <string>audio</string>
     </array>
+    <key>NSUserActivityTypes</key>
+    <array>
+        <string>INPlayMediaIntent</string>
+    </array>
+    <key>INIntentsSupported</key>
+    <array>
+        <string>INPlayMediaIntent</string>
+    </array>
+    <key>INSupportedMediaCategories</key>
+    <array>
+        <string>INMediaCategoryMusic</string>
+    </array>
+    <key>NSSiriUsageDescription</key>
+    <string>用于在控制中心展示继续播放与常用歌单快捷入口。</string>
     <!-- .codaplugin packages (Settings ▸ 插件 ▸ 从文件安装). Without this the
          file picker sees them as an unknown type and greys them out. -->
     <key>UTExportedTypeDeclarations</key>

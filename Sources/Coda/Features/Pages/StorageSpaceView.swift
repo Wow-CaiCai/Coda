@@ -1,4 +1,142 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
+
+#if os(macOS)
+/// Coordinates picking, opening, restoring, and migrating macOS's custom download
+/// directory. Shared by Settings › 存储空间 and 已下载 · 本地's more menu.
+@MainActor
+final class MacDownloadDirectoryController: ObservableObject {
+    @Published var pendingDirectory: URL?? = nil
+    @Published var showsChangeAlert = false
+    @Published var isMigrating = false
+
+    var currentDirectoryURL: URL {
+        if let path = SettingsManager.shared.customDownloadDirectoryPath, !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return CodaPaths.applicationSupport.appendingPathComponent("Offline", isDirectory: true)
+    }
+
+    func openCurrentDirectory() {
+        let url = currentDirectoryURL
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    func chooseDirectory() {
+        guard !isMigrating else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = String(localized: "选择")
+        panel.message = String(localized: "选择歌曲下载保存目录")
+        panel.directoryURL = currentDirectoryURL
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let defaultOffline = CodaPaths.applicationSupport.appendingPathComponent("Offline", isDirectory: true).standardizedFileURL
+        let picked = url.standardizedFileURL
+        if picked == defaultOffline {
+            if SettingsManager.shared.customDownloadDirectoryPath != nil {
+                requestRestoreDefault()
+            }
+            return
+        }
+        if picked.path == SettingsManager.shared.customDownloadDirectoryPath { return }
+        pendingDirectory = .some(picked)
+        showsChangeAlert = true
+    }
+
+    func requestRestoreDefault() {
+        guard !isMigrating, SettingsManager.shared.customDownloadDirectoryPath != nil else { return }
+        pendingDirectory = .some(nil)
+        showsChangeAlert = true
+    }
+
+    func apply(
+        _ url: URL?,
+        migrateExisting: Bool,
+        onCompleted: (@MainActor () async -> Void)? = nil
+    ) {
+        guard !isMigrating else { return }
+        isMigrating = true
+        Task {
+            defer { isMigrating = false }
+            do {
+                let preferredNames = DownloadManager.shared.preferredDownloadFileNames()
+                let moved = try await OfflineStore.shared.updatePublicDirectory(
+                    url,
+                    migrateExisting: migrateExisting,
+                    preferredNames: preferredNames
+                )
+                SettingsManager.shared.customDownloadDirectoryPath = url?.standardizedFileURL.path
+                LocalImportedMusic.shared.resetForDirectoryChange()
+                await DownloadManager.shared.refreshLibrary()
+                if url != nil, SettingsManager.shared.autoScanLocalMusic {
+                    _ = await DownloadManager.shared.scanLocalImportedMusic()
+                }
+                await onCompleted?()
+                if url == nil {
+                    if migrateExisting, moved > 0 {
+                        ToastCenter.shared.show(String(localized: "已恢复默认下载目录并迁移 \(moved) 首歌曲"))
+                    } else if migrateExisting {
+                        ToastCenter.shared.show(String(localized: "已恢复默认下载目录"))
+                    } else {
+                        ToastCenter.shared.show(String(localized: "已恢复默认下载目录，新下载将保存到默认位置"))
+                    }
+                } else {
+                    if migrateExisting, moved > 0 {
+                        ToastCenter.shared.show(String(localized: "已更改下载目录并迁移 \(moved) 首歌曲"))
+                    } else if migrateExisting {
+                        ToastCenter.shared.show(String(localized: "已更改下载目录"))
+                    } else {
+                        ToastCenter.shared.show(String(localized: "已更改下载目录，新下载将保存到新位置"))
+                    }
+                }
+            } catch {
+                ToastCenter.shared.show(String(localized: "更改下载目录失败：\(error.localizedDescription)"))
+            }
+        }
+    }
+}
+
+/// Hosts the migration confirmation alert on the enclosing page or Form.
+struct MacDownloadDirectoryAlertModifier: ViewModifier {
+    @ObservedObject var controller: MacDownloadDirectoryController
+    var onCompleted: (@MainActor () async -> Void)? = nil
+
+    func body(content: Content) -> some View {
+        let isRestoringDefault: Bool = {
+            if case .some(nil) = controller.pendingDirectory { return true }
+            return false
+        }()
+        content.alert(
+            isRestoringDefault ? "恢复默认下载目录" : "更改下载目录",
+            isPresented: $controller.showsChangeAlert
+        ) {
+            Button("仅新下载使用") {
+                if let target = controller.pendingDirectory {
+                    controller.apply(target, migrateExisting: false, onCompleted: onCompleted)
+                }
+                controller.pendingDirectory = nil
+            }
+            Button("迁移已有歌曲") {
+                if let target = controller.pendingDirectory {
+                    controller.apply(target, migrateExisting: true, onCompleted: onCompleted)
+                }
+                controller.pendingDirectory = nil
+            }
+            Button("取消", role: .cancel) {
+                controller.pendingDirectory = nil
+            }
+        } message: {
+            Text("是否将已下载的歌曲迁移到新目录？选择“仅新下载使用”时，原有歌曲仍保留在原位置并可正常播放。")
+        }
+    }
+}
+#endif
 
 /// The content of Settings › 存储空间. Dialogs and lifecycle work are
 /// hosted on the Form by `storageSpaceHost`, since iOS dismisses Section-hosted
@@ -8,6 +146,9 @@ struct StorageSpaceSections: View {
     @ObservedObject var model: StorageSpaceModel
     @Binding var pendingDeletion: StorageItem?
     var automaticLimitMB: Int?
+    #if os(macOS)
+    @ObservedObject var directoryController: MacDownloadDirectoryController
+    #endif
     let onManageDownloads: () -> Void
     @EnvironmentObject private var settings: SettingsManager
 
@@ -46,12 +187,17 @@ struct StorageSpaceSections: View {
 
                 Button(action: onManageDownloads) {
                     HStack {
-                        Label("已下载", systemImage: "arrow.down.circle")
+                        Label {
+                            Text("已下载")
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "arrow.down.circle")
+                                .foregroundStyle(Theme.accent)
+                        }
                         Spacer()
                         Text(size(.downloads)).foregroundStyle(.secondary).monospacedDigit()
                         DisclosureChevron()
                     }
-                    .foregroundStyle(.primary)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -65,6 +211,32 @@ struct StorageSpaceSections: View {
                     Label("下载音质", systemImage: "waveform")
                 }
                 .accessibilityIdentifier("storageDownloadQuality")
+
+                #if os(macOS)
+                macDownloadDirectoryRow
+                #endif
+
+                Toggle(isOn: $settings.autoScanLocalMusic) {
+                    Label {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                            Text("自动扫描本地音乐")
+                            #if os(iOS)
+                            Text("进入「已下载」页面时自动扫描「文件 - Coda」中的本地音频")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            #else
+                            Text("进入「已下载」页面时自动扫描自定义下载目录中的本地音频")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            #endif
+                        }
+                    } icon: {
+                        Image(systemName: "folder.badge.gearshape")
+                    }
+                }
+                .accessibilityIdentifier("storageAutoScanLocalMusic")
 
                 ForEach(StorageItem.visible, id: \.self) { item in
                     itemRow(item)
@@ -103,6 +275,54 @@ struct StorageSpaceSections: View {
             }
         }
     }
+
+    #if os(macOS)
+    private var macDownloadDirectoryRow: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+            HStack(alignment: .center, spacing: Theme.Spacing.small) {
+                Label {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                        Text(settings.customDownloadDirectoryPath == nil ? "下载目录（默认）" : "下载目录")
+                        Text(directoryController.currentDirectoryURL.path)
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
+                } icon: {
+                    Image(systemName: "folder")
+                }
+                Spacer(minLength: 8)
+                if directoryController.isMigrating {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("打开") {
+                        directoryController.openCurrentDirectory()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("更改…") {
+                        directoryController.chooseDirectory()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            if settings.customDownloadDirectoryPath != nil && !directoryController.isMigrating {
+                Button("恢复默认目录") {
+                    directoryController.requestRestoreDefault()
+                }
+                .buttonStyle(.borderless)
+                .font(Theme.Typography.caption)
+                .foregroundStyle(Theme.accent)
+                .padding(.leading, 26)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("storageDownloadDirectory")
+    }
+    #endif
 
     private var busy: Bool { model.isLoading || model.isClearing }
     /// Tag 0 is the automatic limit; the rest are megabytes.
@@ -193,6 +413,9 @@ private struct StorageSpaceHost: ViewModifier {
     @ObservedObject var model: StorageSpaceModel
     @Binding var pendingDeletion: StorageItem?
     @Binding var automaticLimitMB: Int?
+    #if os(macOS)
+    @ObservedObject var directoryController: MacDownloadDirectoryController
+    #endif
     @EnvironmentObject private var settings: SettingsManager
     @Environment(\.scenePhase) private var scenePhase
 
@@ -206,6 +429,11 @@ private struct StorageSpaceHost: ViewModifier {
             } message: { item in
                 Text(item.detail)
             }
+            #if os(macOS)
+            .modifier(MacDownloadDirectoryAlertModifier(controller: directoryController) {
+                await model.reload()
+            })
+            #endif
             .task(id: scenePhase) {
                 if scenePhase == .active, !model.isClearing {
                     await model.reload()
@@ -223,10 +451,20 @@ private struct StorageSpaceHost: ViewModifier {
 }
 
 extension View {
+    #if os(macOS)
+    func storageSpaceHost(model: StorageSpaceModel, pendingDeletion: Binding<StorageItem?>,
+                          automaticLimitMB: Binding<Int?>,
+                          directoryController: MacDownloadDirectoryController) -> some View {
+        modifier(StorageSpaceHost(model: model, pendingDeletion: pendingDeletion,
+                                  automaticLimitMB: automaticLimitMB,
+                                  directoryController: directoryController))
+    }
+    #else
     func storageSpaceHost(model: StorageSpaceModel, pendingDeletion: Binding<StorageItem?>,
                           automaticLimitMB: Binding<Int?>) -> some View {
         modifier(StorageSpaceHost(model: model, pendingDeletion: pendingDeletion, automaticLimitMB: automaticLimitMB))
     }
+    #endif
 }
 
 extension StorageItem {
@@ -273,11 +511,11 @@ extension AppDataKind {
 
     var detail: String {
         switch self {
-        case .temporary: String(localized: "未完成或中断的网络下载、上传等临时文件，可放心删除。")
+        case .temporary: String(localized: "未完成的网络下载以及实时人声分离生成的临时伴奏缓存，可放心删除。")
         case .library: String(localized: "已打开歌单与平台曲库目录的本地副本，用于加快加载和离线浏览。删除后联网时重新获取。")
         case .networkCache: String(localized: "系统保存的接口响应。删除后部分页面首次加载会稍慢。")
         case .analysis: String(localized: "自动混音为播放过的歌曲计算的节拍与响度分析。删除后在需要时重新分析。")
-        case .models: String(localized: "已停用的增强过渡曾下载的模型文件，可放心删除。")
+        case .models: String(localized: "已导入的实时人声分离神经网络模型，删除后需重新导入或下载才能使用唱歌模式。")
         case .diagnostics: String(localized: "播放过渡采样、调试记录与登录诊断，仅用于排查问题。")
         case .offlineIndex: String(localized: "已下载歌曲的索引、歌词与封面，删除下载时一并移除。")
         case .account: String(localized: "登录凭据、账号信息与设备标识，退出登录后删除。")

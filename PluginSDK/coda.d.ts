@@ -138,6 +138,12 @@ export interface Artist {
   /** The artist's whole catalog, not just the songs returned here. */
   songCount?: number;
   albumCount?: number;
+  /** Optional structured profile metadata shown on the artist bio sheet. */
+  birthday?: string;
+  genre?: string;
+  origin?: string;
+  metadata?: Array<{ label: string; value: string }>;
+  sections?: Array<{ title: string; body: string }>;
 }
 
 export interface Page<T> { items: T[]; total?: number; hasMore?: boolean }

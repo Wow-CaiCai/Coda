@@ -23,12 +23,20 @@ struct ByteRangePlanner {
         cachedRanges = mergedRanges(cachedRanges + [range])
     }
 
+    var cachedByteCount: Int64 {
+        cachedRanges.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
+    }
+
     mutating func finish(_ scheduledRangeID: UUID) {
         inFlightRanges.removeValue(forKey: scheduledRangeID)
     }
 
     func cachedRange(containing offset: Int64) -> Range<Int64>? {
         cachedRanges.first { $0.lowerBound <= offset && offset < $0.upperBound }
+    }
+
+    func missingRanges(in requestedRange: Range<Int64>) -> [Range<Int64>] {
+        subtract(cachedRanges, from: requestedRange)
     }
 
     func isComplete(contentLength: Int64) -> Bool {

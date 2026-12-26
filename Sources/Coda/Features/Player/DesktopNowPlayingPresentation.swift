@@ -2,6 +2,30 @@
 import SwiftUI
 import QuartzCore
 
+/// Coordinates instantaneous in-window player handoffs (e.g., entering or exiting
+/// the dedicated full-screen lyrics Space) without running the mini-player zoom
+/// animation or stalling lyrics blur/karaoke.
+@MainActor
+enum DesktopNowPlayingPresentationControl {
+    private(set) static var isSuppressingTransition = false
+    private static var suppressNext = false
+
+    static func setShowNowPlayingWithoutTransition(_ presented: Bool) {
+        guard PlayerService.shared.showNowPlaying != presented else { return }
+        let previous = isSuppressingTransition
+        isSuppressingTransition = true
+        suppressNext = true
+        defer { isSuppressingTransition = previous }
+        PlayerService.shared.showNowPlaying = presented
+    }
+
+    static func consumeSuppressNextTransition() -> Bool {
+        guard suppressNext else { return false }
+        suppressNext = false
+        return true
+    }
+}
+
 /// Lets the player's handle drag the presented surface down to dismiss it.
 /// `ended` returns true when the drag went far or fast enough to close.
 struct DesktopNowPlayingDrag {
@@ -73,6 +97,7 @@ struct DesktopNowPlayingPresentation<Content: View>: NSViewRepresentable {
         private var awaitingFirstLayout = false
         private var reduceMotion = false
         private var lastContentScheme: ColorScheme?
+        private var resizeObservers: [NSObjectProtocol] = []
         var onDismissed: (() -> Void)?
 
         override init(frame: NSRect) {
@@ -86,14 +111,70 @@ struct DesktopNowPlayingPresentation<Content: View>: NSViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+        deinit {
+            for observer in resizeObservers { NotificationCenter.default.removeObserver(observer) }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            for observer in resizeObservers { NotificationCenter.default.removeObserver(observer) }
+            resizeObservers.removeAll()
+            guard let window else { return }
+            let center = NotificationCenter.default
+            resizeObservers.append(center.addObserver(
+                forName: .desktopWindowResizeDidStart,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.presented else { return }
+                    self.needsLayout = true
+                    self.layoutSubtreeIfNeeded()
+                }
+            })
+            resizeObservers.append(center.addObserver(
+                forName: .desktopWindowResizeDidEnd,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.presented else { return }
+                    self.needsLayout = true
+                    self.layoutSubtreeIfNeeded()
+                }
+            })
+        }
+
         override func hitTest(_ point: NSPoint) -> NSView? {
-            presented ? super.hitTest(point) : nil
+            guard presented, frame.contains(point) else { return nil }
+            if DesktopHoverDispatch.isDispatchingOuterMouseMove {
+                // MainWindow's outer HoverEventDispatcher only needs to know that
+                // the opaque Now Playing overlay covers `point`; `hosting` handles
+                // hover inside Now Playing directly through its own NSTrackingArea.
+                return self
+            }
+            return super.hitTest(point)
         }
 
         override func layout() {
             super.layout()
             // Moving the ancestor layer never changes these layout frames.
-            if surface.frame != bounds { surface.frame = bounds }
+            // During animated titlebar zoom, keep the hosted Now Playing tree at the
+            // coordinator's frozen size (pinned to the top edge) so it lays out once
+            // instead of ~25 times across intermediate frames.
+            let targetSurfaceFrame: CGRect
+            if let frozen = DesktopWindowResizeCoordinator.shared.frozenContentSize(for: window),
+               presented, !awaitingFirstLayout, !dragging {
+                targetSurfaceFrame = CGRect(
+                    x: 0,
+                    y: bounds.height - frozen.height,
+                    width: frozen.width,
+                    height: frozen.height
+                )
+            } else {
+                targetSurfaceFrame = bounds
+            }
+            if surface.frame != targetSurfaceFrame { surface.frame = targetSurfaceFrame }
             if let hosting, hosting.frame != surface.bounds { hosting.frame = surface.bounds }
             if awaitingFirstLayout, bounds.height > 0, bounds.width > 0 {
                 awaitingFirstLayout = false
@@ -120,10 +201,40 @@ struct DesktopNowPlayingPresentation<Content: View>: NSViewRepresentable {
                 hosting.rootView = makeContent()
             }
             guard presented != isPresented else { return }
+            let immediate = DesktopNowPlayingPresentationControl.consumeSuppressNextTransition()
             presented = isPresented
             dragging = false
             generation += 1
             let token = generation
+
+            if immediate {
+                awaitingFirstLayout = false
+                surface.layer?.removeAllAnimations()
+                maskLayer.removeAllAnimations()
+                if isPresented {
+                    if hosting == nil {
+                        lastContentScheme = contentScheme
+                        let host = NSHostingView(rootView: makeContent())
+                        host.sizingOptions = []
+                        hosting = host
+                        surface.addSubview(host)
+                    }
+                    surface.isHidden = false
+                    if surface.frame != bounds { surface.frame = bounds }
+                    if let hosting, hosting.frame != surface.bounds { hosting.frame = surface.bounds }
+                    settleExpanded()
+                    needsLayout = true
+                    layoutSubtreeIfNeeded()
+                    hosting?.layoutSubtreeIfNeeded()
+                } else {
+                    surface.isHidden = true
+                    settleExpanded()
+                    hosting?.removeFromSuperview()
+                    hosting = nil
+                    onDismissed?()
+                }
+                return
+            }
 
             if isPresented, hosting == nil {
                 lastContentScheme = contentScheme

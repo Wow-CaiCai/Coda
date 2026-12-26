@@ -110,9 +110,10 @@ final class AutoMixDeckTransitionController {
         identifier: Int,
         plan: AutoMixTransitionPlan,
         httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
+        cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil,
         sampleSink: ((AVAudioPCMBuffer) -> Void)?
     ) async {
-        guard plan.duration > 0 else { return }
+        guard plan.duration > 0 || plan.isGapless else { return }
         preparationGeneration += 1
         let generation = preparationGeneration
         clearStandbyDeck()
@@ -121,6 +122,7 @@ final class AutoMixDeckTransitionController {
         deckGains[deckIndex] = 0
         applyOutputVolumes()
         deck.httpDataSink = httpDataSink
+        deck.cachedChunkReader = cachedChunkReader
         deck.sampleSink = sampleSink
         let ready = await deck.load(
             source.url, identifier: identifier, startAt: plan.incomingStartTime,
@@ -202,7 +204,7 @@ final class AutoMixDeckTransitionController {
 
     func resumeIncomingIfNeeded() {
         wantsPlayback = true
-        guard let activeTransition else {
+        guard let activeTransition, !activeTransition.plan.isGapless else {
             return
         }
         let progress = currentProgress(
@@ -225,6 +227,14 @@ final class AutoMixDeckTransitionController {
         )
     }
 
+    /// True during the final 1.5s before a prepared transition so the engine clock
+    /// can tighten its polling interval for accurate gapless wake-up.
+    var isNearPreparedStart: Bool {
+        guard activeTransition == nil, let preparedTransition,
+              let current = activeDeck.currentPlaybackTime else { return false }
+        return preparedTransition.plan.outgoingStartTime - current <= 1.5
+    }
+
     func startIfNeeded(wantsPlayback: Bool) {
         self.wantsPlayback = wantsPlayback
         guard activeTransition == nil, let preparedTransition, wantsPlayback,
@@ -237,9 +247,61 @@ final class AutoMixDeckTransitionController {
 
     func finishIfOutgoingEnded(at deckIndex: Int, wantsPlayback: Bool) -> Bool {
         self.wantsPlayback = wantsPlayback
-        guard let activeTransition, activeTransition.outgoingDeckIndex == deckIndex else { return false }
-        finish(activeTransition, wantsPlayback: wantsPlayback)
+        if let activeTransition, activeTransition.outgoingDeckIndex == deckIndex {
+            if activeTransition.plan.isGapless {
+                finishGapless(activeTransition)
+            } else {
+                finish(activeTransition, wantsPlayback: wantsPlayback)
+            }
+            return true
+        }
+        if activeTransition == nil,
+           let prepared = preparedTransition,
+           prepared.plan.isGapless,
+           deckIndex == activeDeckIndex,
+           prepared.deckIndex == standbyDeckIndex,
+           decks[prepared.deckIndex].isReady,
+           decks[prepared.deckIndex].itemID == prepared.itemID {
+            handoffGapless(prepared, wantsPlayback: wantsPlayback)
+            return true
+        }
+        return false
+    }
+
+    /// Immediately promotes a ready standby deck (used for zero-latency manual next-track).
+    func promotePreparedGapless(for identifier: Int, wantsPlayback: Bool) -> Bool {
+        self.wantsPlayback = wantsPlayback
+        guard activeTransition == nil,
+              let prepared = preparedTransition,
+              prepared.identifier == identifier,
+              prepared.deckIndex == standbyDeckIndex,
+              decks[prepared.deckIndex].isReady,
+              decks[prepared.deckIndex].itemID == prepared.itemID else {
+            return false
+        }
+        handoffGapless(prepared, wantsPlayback: wantsPlayback)
         return true
+    }
+
+    private func handoffGapless(_ prepared: PreparedTransition, wantsPlayback: Bool) {
+        let outgoingIndex = activeDeckIndex
+        let incomingIndex = prepared.deckIndex
+        preparedTransition = nil
+        resetAutoMixEqualizers()
+        deckGains[outgoingIndex] = 0
+        deckGains[incomingIndex] = 1
+        activeDeckIndex = incomingIndex
+        applyOutputVolumes()
+        if wantsPlayback {
+            decks[incomingIndex].play(atRate: 1)
+        } else {
+            decks[incomingIndex].pause()
+        }
+        decks[outgoingIndex].pause()
+        decks[outgoingIndex].clear()
+        onActiveDeckChanged?()
+        onPlaybackHandoff?(prepared.identifier)
+        onTransitionCompleted?(prepared.identifier)
     }
 
     private func start(
@@ -250,6 +312,10 @@ final class AutoMixDeckTransitionController {
               decks[prepared.deckIndex]
                 .itemID
                 == prepared.itemID else {
+            return
+        }
+        if prepared.plan.isGapless {
+            startGapless(prepared)
             return
         }
         let outgoingPosition =
@@ -281,10 +347,12 @@ final class AutoMixDeckTransitionController {
         deckGains[
             transition.incomingDeckIndex
         ] = 0
-        applyAutoMixEqualizer(
-            progress: 0,
-            transition: transition
-        )
+        if !transition.plan.isGapless {
+            applyAutoMixEqualizer(
+                progress: 0,
+                transition: transition
+            )
+        }
         applyOutputVolumes()
         decks[transition.incomingDeckIndex].play(
                 atRate:
@@ -293,11 +361,69 @@ final class AutoMixDeckTransitionController {
                         progress: 0
                     )
             )
-        onTransitionBegan?(
-            transition.identifier,
-            transition.plan
-        )
+        if !transition.plan.isGapless {
+            onTransitionBegan?(
+                transition.identifier,
+                transition.plan
+            )
+        }
         runEnvelope(transition)
+    }
+
+    /// Dedicated gapless hand-over: wakes the incoming deck at full volume and
+    /// fades out & clears the outgoing deck without ever touching `outgoing.rate`
+    /// or `outgoing.play()` (which would restart a `.stopped` deck from 0:00).
+    private func startGapless(_ prepared: PreparedTransition) {
+        let outgoingIndex = activeDeckIndex
+        let incomingIndex = prepared.deckIndex
+        let transition = ActiveTransition(
+            identifier: prepared.identifier,
+            outgoingDeckIndex: outgoingIndex,
+            incomingDeckIndex: incomingIndex,
+            plan: prepared.plan,
+            outgoingStartPosition: activeDeck.currentPlaybackTime ?? prepared.plan.outgoingStartTime,
+            incomingStartPosition: 0
+        )
+        transition.hasHandedOff = true
+        preparedTransition = nil
+        activeTransition = transition
+        resetAutoMixEqualizers()
+
+        deckGains[incomingIndex] = 1
+        activeDeckIndex = incomingIndex
+        applyOutputVolumes()
+        if wantsPlayback {
+            decks[incomingIndex].play(atRate: 1)
+        } else {
+            decks[incomingIndex].pause()
+        }
+        onActiveDeckChanged?()
+        onPlaybackHandoff?(prepared.identifier)
+
+        // Use sample-accurate render gain ramp on the outgoing deck instead of
+        // stepped AVAudioMixerNode outputVolume updates to avoid digital clicks.
+        let fadeDuration: TimeInterval = 0.08
+        decks[outgoingIndex].fadeOut(duration: fadeDuration)
+
+        envelopeTask?.cancel()
+        envelopeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled, self.activeTransition === transition else { return }
+            self.finishGapless(transition)
+        }
+    }
+
+    private func finishGapless(_ transition: ActiveTransition) {
+        envelopeTask?.cancel()
+        envelopeTask = nil
+        activeTransition = nil
+        deckGains[transition.outgoingDeckIndex] = 0
+        deckGains[transition.incomingDeckIndex] = 1
+        applyOutputVolumes()
+        decks[transition.outgoingDeckIndex].pause()
+        decks[transition.outgoingDeckIndex].clear()
+        onTransitionCompleted?(transition.identifier)
     }
 
     private func runEnvelope(
@@ -328,10 +454,12 @@ final class AutoMixDeckTransitionController {
                 self.deckGains[
                     current.incomingDeckIndex
                 ] = gains.incoming
-                self.applyAutoMixEqualizer(
-                    progress: progress,
-                    transition: current
-                )
+                if !current.plan.isGapless {
+                    self.applyAutoMixEqualizer(
+                        progress: progress,
+                        transition: current
+                    )
+                }
                 self.applyOutputVolumes()
 
                 let outgoingPlayer =
@@ -361,10 +489,12 @@ final class AutoMixDeckTransitionController {
                         incomingPlayer.pause()
                     }
                 }
-                self.publishProgressIfNeeded(
-                    progress,
-                    transition: current
-                )
+                if !current.plan.isGapless {
+                    self.publishProgressIfNeeded(
+                        progress,
+                        transition: current
+                    )
+                }
                 self.handoffIfNeeded(current, progress: progress)
                 guard self.activeTransition === current else { return }
                 if progress >= 1 {

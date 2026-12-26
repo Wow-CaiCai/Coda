@@ -458,7 +458,7 @@ private struct ReportSongRow: View {
             CachedAsyncImage(url: song.track.album.picUrl?.resizedImageURL(featured ? 240 : 128))
                 .frame(width: featured ? 64 : 44, height: featured ? 64 : 44)
                 .clipShape(RoundedRectangle(cornerRadius: featured ? 12 : Theme.Radius.standard, style: .continuous))
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 if featured {
                     Text("最爱单曲")
                         .font(.caption2.weight(.bold))

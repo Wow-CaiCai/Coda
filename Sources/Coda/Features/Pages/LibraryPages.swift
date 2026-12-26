@@ -332,7 +332,11 @@ private struct CloudList: View {
                                    historySource: $selection, historyProviders: providers,
                                    historyAll: (String(localized: "全部云盘"), "icloud.fill",
                                                 String(localized: "云盘来源"), "cloudSourceMenu"),
-                                   showSearch: $showSearch) {
+                                   movesMoreToTopBarOnPhone: true,
+                                   showSearch: $showSearch,
+                                   onShufflePlay: {
+                                       player.playShuffled(tracks: displayed, source: .cloud, context: .cloud)
+                                   }) {
                     player.play(tracks: displayed, source: .cloud, context: .cloud)
                 }
             }
@@ -395,6 +399,27 @@ private struct CloudList: View {
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
+        .toolbar {
+            if trackLayout.phoneLayout.isEnabled && !(provider == nil && isLoading && isEmpty) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        MusicLibraryMoreMenuItems(
+                            tracks: tracks,
+                            sort: $sort,
+                            uploadTargets: uploadTargets,
+                            upload: { pickUploads(to: $0) },
+                            isUploading: isUploading,
+                            showSearch: $showSearch
+                        )
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("cloudMoreActions")
+                }
+            }
+        }
         #endif
         .filePickerHost(filePicker)
         .alert("从云盘中删除？", isPresented: $showsDeleteConfirmation, presenting: pendingDeletion) { track in

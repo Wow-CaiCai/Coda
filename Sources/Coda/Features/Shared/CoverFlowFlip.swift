@@ -550,7 +550,7 @@ struct CoverFlowCaption: View {
     var body: some View {
         let floor = CoverFlowReflection.floor(colorScheme)
         let ink = Self.ink(floor: floor)
-        VStack(spacing: 3) {
+        VStack(spacing: Theme.Spacing.micro) {
             Text(title)
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(Color(white: ink.title))

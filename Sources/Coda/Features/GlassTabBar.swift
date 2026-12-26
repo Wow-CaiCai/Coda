@@ -1156,7 +1156,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             if hasArtist {
                 let titleH: CGFloat = 17
                 let artistH: CGFloat = 14
-                let gapY: CGFloat = 1
+                let gapY: CGFloat = Theme.Spacing.micro
                 let totalH = titleH + gapY + artistH
                 let topY = (bounds.height - totalH) / 2
                 titleLine.frame = CGRect(x: textX, y: topY, width: textW, height: titleH)
@@ -1292,7 +1292,7 @@ private struct MiniPlayerCurrentRow: View, Equatable {
 
             SyncedMarqueePair(
                 resetKey: "\(track.id)-\(track.name)-\(track.artistNames)-\(isInline)",
-                spacing: 0,
+                spacing: Theme.Spacing.micro,
                 alignment: .leading,
                 showsSecondary: !isInline
             ) {

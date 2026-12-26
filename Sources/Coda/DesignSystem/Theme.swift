@@ -47,8 +47,8 @@ enum Theme {
         static let cover: CGFloat = 22
         /// Tighter cover radius for 3-column library grids on iOS.
         static let compactCover: CGFloat = 14
-        /// Cover radius for 2.5-card horizontal library shelves on compact iOS.
-        static let shelfCover: CGFloat = 18
+        /// Cover radius for compact horizontal library shelves on iOS.
+        static let shelfCover: CGFloat = 16
         /// Tall featured / radar cards on the home top row.
         static let featured: CGFloat = 22
         /// Small square artist portraits (shelves, grids, report tiles).
@@ -82,9 +82,17 @@ enum Theme {
         static let detailTitle: Font = .title2.bold()
         static let cardTitle: Font = .headline
         static let coverCardTitle: Font = .subheadline.weight(.medium)
+        static let shelfCardTitle: Font = .footnote.weight(.medium)
+        static let shelfCardSubtitle: Font = .caption
         static let body: Font = .body
         static let trackTitle: Font = .body.weight(.medium)
         static let secondary: Font = .subheadline
+        static var trackRowTitle: Font {
+            UIDevice.current.userInterfaceIdiom == .phone ? .subheadline.weight(.medium) : trackTitle
+        }
+        static var trackRowSubtitle: Font {
+            UIDevice.current.userInterfaceIdiom == .phone ? .footnote : secondary
+        }
         static let caption: Font = .footnote
         static let badge: Font = .caption2.weight(.medium)
         #else
@@ -93,9 +101,13 @@ enum Theme {
         static let detailTitle: Font = .system(size: 22, weight: .bold)
         static let cardTitle: Font = .system(size: 15, weight: .semibold)
         static let coverCardTitle: Font = .system(size: 13, weight: .medium)
+        static let shelfCardTitle: Font = coverCardTitle
+        static let shelfCardSubtitle: Font = caption
         static let body: Font = .system(size: 13)
         static let trackTitle: Font = .system(size: 13, weight: .medium)
         static let secondary: Font = .system(size: 12)
+        static let trackRowTitle: Font = trackTitle
+        static let trackRowSubtitle: Font = secondary
         static let caption: Font = .system(size: 11)
         static let badge: Font = .system(size: 10, weight: .medium)
         #endif
@@ -113,10 +125,23 @@ enum Theme {
         static let emptyStateInset: CGFloat = 40
         static let controlHeight: CGFloat = 44
         static let detailActionHeight: CGFloat = 56
+        #if os(iOS)
+        static var trackRowHeight: CGFloat {
+            UIDevice.current.userInterfaceIdiom == .phone ? 51 : 56
+        }
+        static var trackArtworkSize: CGFloat {
+            UIDevice.current.userInterfaceIdiom == .phone ? 44 : 48
+        }
+        /// Home song shelves pack their rows closer than library lists.
+        static var denseTrackRowHeight: CGFloat {
+            UIDevice.current.userInterfaceIdiom == .phone ? 51 : 56
+        }
+        #else
         static let trackRowHeight: CGFloat = 64
         static let trackArtworkSize: CGFloat = 48
         /// Home song shelves pack their rows closer than library lists.
         static let denseTrackRowHeight: CGFloat = 56
+        #endif
         static let denseTrackArtworkSize: CGFloat = 44
         static let trackRowHorizontalInset = Spacing.control
         /// Align row content, including its internal inset, to the page edge.
@@ -130,12 +155,14 @@ enum Theme {
         }
         /// Cover cards everywhere match the home radar cards.
         static let cardSize: CGFloat = 178
-        /// 2.5 cards across on compact portrait iOS so the third card peeks in as a
+        /// Horizontal spacing between cards on compact iOS cover shelves.
+        static let compactShelfCardSpacing: CGFloat = Spacing.control
+        /// ~2.15 cards across on compact portrait iOS so the third card peeks in as a
         /// horizontal scroll cue, capped at `cardSize` on wide compact layouts (e.g. iPhone landscape).
         static func compactShelfCardWidth(in containerWidth: CGFloat, inset: CGFloat = contentInset) -> CGFloat {
-            guard containerWidth > 0 else { return 136 }
-            let usable = containerWidth - inset - Spacing.component * 2
-            return min(cardSize, max(124, floor(usable / 2.5)))
+            guard containerWidth > 0 else { return 160 }
+            let usable = containerWidth - inset - compactShelfCardSpacing * 2
+            return min(cardSize, max(140, floor(usable / 2.15)))
         }
         /// Row height for a shelf of cover cards: artwork, then up to two lines
         /// of title and one of subtitle.

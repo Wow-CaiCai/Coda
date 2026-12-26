@@ -7,16 +7,18 @@ struct TrackDownloadButton: View {
     let track: Track
     var isVisible = true
     var showsCompleted = true
+    var reservesSpace = true
 
     @ObservedObject private var state: TrackDownloadState
     @State private var isSubmitting = false
     @State private var confirmRemoval = false
     @State private var isRemoving = false
 
-    init(track: Track, state: TrackDownloadState? = nil, isVisible: Bool = true, showsCompleted: Bool = true) {
+    init(track: Track, state: TrackDownloadState? = nil, isVisible: Bool = true, showsCompleted: Bool = true, reservesSpace: Bool = true) {
         self.track = track
         self.isVisible = isVisible
         self.showsCompleted = showsCompleted
+        self.reservesSpace = reservesSpace
         _state = ObservedObject(wrappedValue: state ?? DownloadManager.shared.trackState(for: track.id))
     }
 
@@ -25,11 +27,12 @@ struct TrackDownloadButton: View {
             && (isVisible || state.status != nil || (showsCompleted && state.isDownloaded) || isSubmitting || confirmRemoval || isRemoving)
     }
 
+    @ViewBuilder
     var body: some View {
         if showsControl {
             TrackDownloadControl(track: track, state: state,
                                  isSubmitting: $isSubmitting, confirmRemoval: $confirmRemoval, isRemoving: $isRemoving)
-        } else {
+        } else if reservesSpace {
             Color.clear
                 .frame(width: 24, height: 24)
                 .accessibilityHidden(true)

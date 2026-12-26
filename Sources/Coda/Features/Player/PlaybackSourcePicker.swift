@@ -28,7 +28,7 @@ struct PlaybackSourcePicker: View {
         NavigationStack {
             Form {
                 Section {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                         Text(track.name).font(.headline).lineLimit(2)
                         Text(currentDescription).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
                     }

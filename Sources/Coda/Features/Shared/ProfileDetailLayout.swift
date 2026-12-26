@@ -79,14 +79,16 @@ struct ProfileDetailCoverShelf<Content: View>: View {
         #else
         let compactWidth: CGFloat? = nil
         #endif
+        let effectiveSpacing = usesCompactCoverWidth ? Theme.Layout.compactShelfCardSpacing : Theme.Spacing.component
         // An eager HStack so the shelf is as tall as its tallest card: a LazyHStack
         // only measures the first cards, and later two-line titles overflowed onto
         // the next section header. Local windowing keeps long lists cheap.
         HorizontalPagingScrollView(itemCount: itemCount, resetKey: resetKey,
-                                   loading: loading) { visibleCount in
-            HStack(alignment: .top, spacing: Theme.Spacing.component) {
+                                   spacing: effectiveSpacing, loading: loading) { visibleCount in
+            HStack(alignment: .top, spacing: effectiveSpacing) {
                 content(visibleCount)
             }
+            .compatScrollTargetLayout()
             .environment(\.shelfCardWidth, compactWidth)
         } placeholder: {
             HorizontalCardLoadingColumn(width: artistCards ? (layout.isCompact ? 80 : 100) : (compactWidth ?? Theme.Layout.cardSize),

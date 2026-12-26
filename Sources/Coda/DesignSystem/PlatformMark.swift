@@ -1,6 +1,9 @@
 import CoreText
 import os
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 /// The platform's mark as a single-color line drawing, on a 24-point grid.
 struct PlatformGlyph: Shape {
@@ -180,6 +183,26 @@ struct PlatformMark: View {
             cg.setFillColor(UIColor.label.cgColor)
             cg.fillPath()
         }.withRenderingMode(.alwaysTemplate)
+        menuIconCache.withLock { $0[key] = image }
+        return image
+    }
+    #elseif os(macOS)
+    private static let menuIconCache = OSAllocatedUnfairLock<[String: NSImage]>(initialState: [:])
+
+    /// Template NSImage for native AppKit/SwiftUI controls (e.g. segmented `Picker`).
+    static func menuImage(for provider: MusicProvider, size: CGFloat = 16) -> NSImage {
+        let key = "\(provider.rawValue)@\(Int(size))"
+        if let cached = menuIconCache.withLock({ $0[key] }) { return cached }
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { _ in
+            guard let cg = NSGraphicsContext.current?.cgContext else { return false }
+            let scale = size / 24
+            cg.scaleBy(x: scale, y: scale)
+            cg.addPath(PlatformGlyph.drawing(for: provider).cgPath)
+            cg.setFillColor(NSColor.labelColor.cgColor)
+            cg.fillPath()
+            return true
+        }
+        image.isTemplate = true
         menuIconCache.withLock { $0[key] = image }
         return image
     }

@@ -325,13 +325,55 @@ final class SearchSession: ObservableObject {
     }
 }
 
+/// Persisted recent search queries, newest first.
+@MainActor
+final class SearchHistoryStore: ObservableObject {
+    static let shared = SearchHistoryStore()
+    private static let storageKey = "search.history"
+    private static let maxCount = 20
+
+    @Published private(set) var items: [String]
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.items = defaults.stringArray(forKey: Self.storageKey) ?? []
+    }
+
+    func record(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if items.first == trimmed { return }
+        var updated = items.filter { $0 != trimmed }
+        updated.insert(trimmed, at: 0)
+        if updated.count > Self.maxCount {
+            updated = Array(updated.prefix(Self.maxCount))
+        }
+        items = updated
+        defaults.set(updated, forKey: Self.storageKey)
+    }
+
+    func clear() {
+        guard !items.isEmpty else { return }
+        items = []
+        defaults.set([String](), forKey: Self.storageKey)
+    }
+}
+
 struct SearchView: View {
+    private enum ChipMode: Equatable {
+        case history
+        case suggestions
+    }
+
     private var phoneLayout = PhonePageLayout()
     @StateObject private var session: SearchSession
     @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var searchHistory = SearchHistoryStore.shared
     @EnvironmentObject private var account: AccountStore
     @State private var searchText: String = ""
-    @State private var searchKeywords: [String] = []
+    @State private var suggestionKeywords: [String] = []
+    @State private var suppressBlurHistoryRecord = false
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
     #if os(iOS)
@@ -344,9 +386,32 @@ struct SearchView: View {
         _searchText = State(initialValue: query)
     }
 
+    private var trimmedSearchText: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var chipMode: ChipMode {
+        trimmedSearchText.isEmpty ? .history : .suggestions
+    }
+
+    private var displayedKeywords: [String] {
+        switch chipMode {
+        case .history: return searchHistory.items
+        case .suggestions: return suggestionKeywords
+        }
+    }
+
+    private var chipModeAccessibilityLabel: String {
+        switch chipMode {
+        case .history: return String(localized: "搜索历史")
+        case .suggestions: return String(localized: "搜索建议")
+        }
+    }
+
     var body: some View {
         searchPage
         .onSubmit(of: .search) {
+            searchHistory.record(searchText)
             session.setQuery(searchText)
             #if os(iOS)
             if UIDevice.current.userInterfaceIdiom == .pad, iPadChrome == .legacy {
@@ -357,20 +422,31 @@ struct SearchView: View {
         .onChange(of: searchText) { newValue in
             session.setQuery(newValue)
         }
+        .onChange(of: searchFocused) { focused in
+            guard !focused else { return }
+            if suppressBlurHistoryRecord {
+                suppressBlurHistoryRecord = false
+                return
+            }
+            searchHistory.record(searchText)
+        }
+        .onDisappear {
+            searchHistory.record(searchText)
+        }
         .appTabRootNavigationTitle(searchText.isEmpty
                                 ? String(localized: "搜索")
                                 : String(localized: "搜索：\(searchText)"))
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
-        .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText)") {
-            searchKeywords = []
+        .task(id: "\(MusicProviderContext.shared.current.rawValue):suggest:\(trimmedSearchText)") {
+            suggestionKeywords = []
             let provider = MusicProviderContext.shared.current
-            let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard provider.supports(.searchSuggestions) else { return }
+            let keyword = trimmedSearchText
+            guard !keyword.isEmpty, provider.supports(.searchSuggestions) else { return }
             do {
                 try await Task.sleep(for: .milliseconds(250))
                 let items = try await SearchKeywords.load(provider: provider, keyword: keyword)
-                guard !Task.isCancelled, keyword == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-                searchKeywords = Array(items.filter { $0 != keyword }.prefix(8))
+                guard !Task.isCancelled, keyword == trimmedSearchText else { return }
+                suggestionKeywords = Array(items.filter { $0 != keyword }.prefix(8))
             } catch { }
         }
     }
@@ -407,7 +483,10 @@ struct SearchView: View {
                 .textInputAutocapitalization(.never)
                 #endif
                 .autocorrectionDisabled()
-                .onSubmit { searchFocused = false }
+                .onSubmit {
+                    searchHistory.record(searchText)
+                    searchFocused = false
+                }
                 .accessibilityLabel("搜索歌曲、歌手、专辑、歌单")
             if !searchText.isEmpty {
                 Button {
@@ -478,12 +557,12 @@ struct SearchView: View {
                         .aboveHorizontalScroller()
                 }
                 #endif
-                if MusicProviderContext.shared.current.supports(.searchSuggestions) {
+                if !displayedKeywords.isEmpty {
                     keywordChips
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("searchKeywordChips")
-                        .accessibilityLabel(searchText.isEmpty ? "热搜" : "搜索建议")
-                        .accessibilityHidden(searchKeywords.isEmpty)
+                        .accessibilityLabel(chipModeAccessibilityLabel)
+                        .transition(.opacity)
                 }
                 if !searchText.trimmingCharacters(in: .whitespaces).isEmpty {
                     let aggregating = !mode.searchProviders.isEmpty
@@ -506,6 +585,7 @@ struct SearchView: View {
                 PlayerClearanceSpacer()
             }
             .appTabRootTitleLift()
+            .animation(.easeOut(duration: 0.2), value: displayedKeywords.isEmpty)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -513,47 +593,63 @@ struct SearchView: View {
     /// Shared scrolling gives the row room for a finger's contact radius on
     /// iPadOS 16; the minimum width and spacing keep one finger contact from
     /// also covering the neighbouring chip, which iOS 16 resolves as no tap.
-    /// The row always keeps one chip's height, so loading or clearing the
-    /// keywords never shifts the content below it.
     private var keywordChips: some View {
-        ZStack(alignment: .leading) {
-            // An invisible chip sizes the row while no keywords are shown.
-            #if os(iOS)
-            Text("热搜")
-                .font(.system(size: 13, weight: .medium))
-                .padding(.horizontal, 14)
-                .frame(minWidth: 52, minHeight: 34)
-                .hidden()
-            #else
-            Button("热搜") {}.buttonStyle(.bordered).hidden()
-            #endif
-            ScenePreservingScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    ForEach(searchKeywords, id: \.self) { keyword in
-                        #if os(iOS)
-                        Button { applyKeyword(keyword) } label: {
-                            Text(keyword)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 14)
-                                .frame(minWidth: 52, minHeight: 34)
-                                .libraryGlass(in: Capsule())
-                        }
-                        .buttonStyle(.pressable)
-                        #else
-                        Button { applyKeyword(keyword) } label: {
-                            Text(keyword).frame(minWidth: 52)
-                        }
-                        .buttonStyle(.bordered)
-                        #endif
+        let items = displayedKeywords
+        let showsClearHistory = chipMode == .history && !items.isEmpty
+        return ScenePreservingScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                ForEach(items, id: \.self) { keyword in
+                    #if os(iOS)
+                    Button { applyKeyword(keyword) } label: {
+                        Text(keyword)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 14)
+                            .frame(minWidth: 52, minHeight: 34)
+                            .libraryGlass(in: Capsule())
+                            .contentShape(Capsule())
                     }
+                    .buttonStyle(.pressable)
+                    #else
+                    Button { applyKeyword(keyword) } label: {
+                        Text(keyword).frame(minWidth: 52)
+                    }
+                    .buttonStyle(.bordered)
+                    #endif
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
+                if showsClearHistory {
+                    #if os(iOS)
+                    Button { searchHistory.clear() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 12, weight: .medium))
+                            Text("清空")
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: 52, minHeight: 34)
+                        .libraryGlass(in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("清空搜索历史")
+                    #else
+                    Button { searchHistory.clear() } label: {
+                        Label("清空", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("清空搜索历史")
+                    #endif
+                }
             }
+            .padding(.horizontal, Theme.Layout.contentInset)
         }
         .fixedSize(horizontal: false, vertical: true)
-        .animation(.easeOut(duration: 0.2), value: searchKeywords)
+        .animation(.easeOut(duration: 0.2), value: items)
+        .animation(.easeOut(duration: 0.2), value: chipMode)
     }
 
     private func resultsSource(aggregating: Bool) -> SearchKindRoute.Source {
@@ -565,16 +661,26 @@ struct SearchView: View {
     /// End text input before replacing the query: an active iPad input
     /// session can otherwise keep its own text and swallow the chip tap.
     private func applyKeyword(_ keyword: String) {
+        if searchFocused { suppressBlurHistoryRecord = true }
         searchFocused = false
         searchText = keyword
         session.setQuery(keyword)
+        searchHistory.record(keyword)
     }
 
     private var scopePicker: some View {
         Picker("", selection: $session.scope) {
             Text("综合").tag(SearchSession.Scope.all)
             ForEach(mode.searchProviders) { provider in
-                Text(provider.shortName).tag(SearchSession.Scope.platform(provider))
+                #if os(iOS)
+                Image(uiImage: PlatformMark.menuImage(for: provider, size: 18))
+                    .accessibilityLabel(provider.name)
+                    .tag(SearchSession.Scope.platform(provider))
+                #else
+                Image(nsImage: PlatformMark.menuImage(for: provider, size: 16))
+                    .accessibilityLabel(provider.name)
+                    .tag(SearchSession.Scope.platform(provider))
+                #endif
             }
         }
         .pickerStyle(.segmented)

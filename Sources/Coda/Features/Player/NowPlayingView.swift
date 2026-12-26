@@ -1045,7 +1045,7 @@ struct NowPlayingView: View {
                                        largeMetadata: true, movesMoreToDeviceRow: true,
                                        showsMoreBesideFavorite: true,
                                        metadataWidth: max(0, coverSize - portraitMetadataActionsWidth),
-                                       metadataLineSpacing: 1,
+                                       metadataLineSpacing: Theme.Spacing.micro,
                                        onAddToPlaylist: togglePlaylistPanel)
                     .frame(width: coverSize, height: iPadMetadataHeight)
                     .offset(y: -rowBottomInset)
@@ -1800,7 +1800,7 @@ private struct NowPlayingTrackInfoRow: View {
             if let availableWidth = metadataWidth, availableWidth > 0 {
                 SyncedMarqueePair(
                     resetKey: "\(trackID)-\(trackName)-\(artistNames)-\(usesQueueRowSizing)",
-                    spacing: metadataLineSpacing ?? (usesQueueRowSizing ? Theme.Spacing.tight : 1),
+                    spacing: metadataLineSpacing ?? Theme.Spacing.micro,
                     alignment: alignment,
                     showsSecondary: player.currentTrack != nil,
                     isActive: isMarqueeActive
@@ -1821,7 +1821,7 @@ private struct NowPlayingTrackInfoRow: View {
                 }
                 .frame(width: availableWidth, alignment: Alignment(horizontal: alignment, vertical: .center))
             } else {
-                VStack(alignment: alignment, spacing: metadataLineSpacing ?? (usesPortraitHeaderSizing ? 1 : Theme.Spacing.tight)) {
+                VStack(alignment: alignment, spacing: metadataLineSpacing ?? Theme.Spacing.micro) {
                     HStack(spacing: 6) {
                         Text(trackName)
                             .font(titleFont)

@@ -20,11 +20,13 @@ struct AlbumRef: Codable, Hashable, Identifiable {
     let id: Int
     let name: String
     let picUrl: String?
+    let publishTime: Int
 
-    init(id: Int, name: String, picUrl: String?) {
+    init(id: Int, name: String, picUrl: String?, publishTime: Int = 0) {
         self.id = id
         self.name = name
         self.picUrl = picUrl
+        self.publishTime = publishTime
     }
 
     init(from decoder: Decoder) throws {
@@ -32,6 +34,7 @@ struct AlbumRef: Codable, Hashable, Identifiable {
         id = (try? c.decode(Int.self, forKey: .id)) ?? 0
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         picUrl = try? c.decode(String.self, forKey: .picUrl)
+        publishTime = (try? c.decode(Int.self, forKey: .publishTime)) ?? 0
     }
 }
 
@@ -50,6 +53,7 @@ struct Track: Codable, Hashable, Identifiable {
     let mvID: Int
     let trackNo: Int
     let disc: String?
+    let publishTime: Int
     let noCopyright: Bool
     /// Cloud-disk song marker (`pc` field present).
     let isCloud: Bool
@@ -61,6 +65,12 @@ struct Track: Codable, Hashable, Identifiable {
     var artistNames: String { artists.map(\.name).joined(separator: " / ") }
     var duration: TimeInterval { TimeInterval(durationMS) / 1000 }
     var subtitle: String? { transNames.first ?? alias.first }
+    var publishYear: String? {
+        let ms = publishTime > 0 ? publishTime : album.publishTime
+        guard ms > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000)
+        return String(Calendar.current.component(.year, from: date))
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, platformSong
@@ -68,7 +78,7 @@ struct Track: Codable, Hashable, Identifiable {
         case al, album
         case dt, duration
         case alia, alias
-        case tns, fee, mv, no, cd, noCopyrightRcmd, pc, privilege
+        case tns, fee, mv, no, cd, publishTime, noCopyrightRcmd, pc, privilege
     }
 
     init(id: Int, song: ProviderSong, artists: [ArtistRef], album: AlbumRef) {
@@ -84,6 +94,11 @@ struct Track: Codable, Hashable, Identifiable {
         mvID = 0
         trackNo = 0
         disc = nil
+        if case .plugin(_, let data) = song.reference, let ms = data[PluginModels.releaseDateKey]?.int, ms > 0 {
+            publishTime = ms
+        } else {
+            publishTime = album.publishTime
+        }
         noCopyright = false
         isCloud = song.kugou?.cloud != nil
         embeddedPrivilege = nil
@@ -103,6 +118,7 @@ struct Track: Codable, Hashable, Identifiable {
         mvID = 0
         trackNo = 0
         disc = nil
+        publishTime = 0
         noCopyright = false
         isCloud = false
         embeddedPrivilege = nil
@@ -128,6 +144,7 @@ struct Track: Codable, Hashable, Identifiable {
         mvID = (try? c.decode(Int.self, forKey: .mv)) ?? 0
         trackNo = (try? c.decode(Int.self, forKey: .no)) ?? 0
         disc = try? c.decode(String.self, forKey: .cd)
+        publishTime = (try? c.decode(Int.self, forKey: .publishTime)) ?? 0
         noCopyright = c.contains(.noCopyrightRcmd)
             && (try? c.decodeNil(forKey: .noCopyrightRcmd)) == false
         isCloud = c.contains(.pc) && (try? c.decodeNil(forKey: .pc)) == false
@@ -148,6 +165,7 @@ struct Track: Codable, Hashable, Identifiable {
         try c.encode(mvID, forKey: .mv)
         try c.encode(trackNo, forKey: .no)
         try c.encodeIfPresent(disc, forKey: .cd)
+        if publishTime > 0 { try c.encode(publishTime, forKey: .publishTime) }
         if isCloud { try c.encode([String: String](), forKey: .pc) }
         if noCopyright { try c.encode([String: String](), forKey: .noCopyrightRcmd) }
         try c.encodeIfPresent(embeddedPrivilege, forKey: .privilege)

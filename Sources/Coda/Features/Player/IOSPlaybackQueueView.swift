@@ -1,5 +1,6 @@
 import SwiftUI
 #if os(iOS)
+import ObjectiveC
 import UIKit
 #endif
 
@@ -20,6 +21,7 @@ struct IOSInlinePlaybackQueueView: View {
                 Text("\(player.upcomingTracks.count) 首歌曲")
                     .font(Theme.Typography.secondary.weight(.medium))
                     .foregroundStyle(.white.opacity(0.55))
+                    .blendMode(.plusLighter)
             }
             .frame(minHeight: 32, alignment: .center)
             .padding(.horizontal, flushPanelEdges ? 0 : Theme.Spacing.small)
@@ -36,11 +38,22 @@ struct IOSInlinePlaybackQueueView: View {
                         onMoveUp: { moveRow(at: index, to: index - 1) },
                         onMoveDown: { moveRow(at: index, to: index + 2) }
                     )
-                        .listRowInsets(EdgeInsets(top: 7, leading: flushPanelEdges ? 0 : 8, bottom: 7, trailing: flushPanelEdges ? 0 : 8))
+                        .overlay(alignment: .bottom) {
+                            if index + 1 < rows.count {
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.14))
+                                    .blendMode(.plusLighter)
+                                    .frame(height: 0.5)
+                                    .padding(.leading, 48 + Theme.Spacing.control)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .listRowInsets(EdgeInsets(top: 0, leading: flushPanelEdges ? 0 : 8, bottom: 0, trailing: flushPanelEdges ? 0 : 8))
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         #if os(iOS)
-                        .contentShape(.dragPreview, RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .contentShape(.dragPreview, Rectangle())
                         .background(QueueReorderCellAppearance())
                         #endif
                 }
@@ -55,6 +68,7 @@ struct IOSInlinePlaybackQueueView: View {
                     Text(player.currentTrack == nil ? "播放队列是空的" : "没有待播歌曲")
                         .font(Theme.Typography.body)
                         .foregroundStyle(.white.opacity(0.55))
+                        .blendMode(.plusLighter)
                         .frame(maxWidth: .infinity, minHeight: 140)
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
@@ -154,17 +168,19 @@ private struct InlineQueueTrackRow: View {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(144), animated: false)
                     .frame(width: 48, height: 48)
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     Text(track.name)
                         .font(Theme.Typography.body.weight(.medium))
                         .foregroundStyle(.white.opacity(0.95))
                     Text(track.artistNames)
                         .font(Theme.Typography.secondary)
                         .foregroundStyle(.white.opacity(0.55))
+                        .blendMode(.plusLighter)
                 }
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -192,9 +208,9 @@ private struct InlineQueueItem: Identifiable {
 }
 
 #if os(iOS)
-/// Replaces UIKit's default opaque dark-gray sharp-cornered lift/reorder cell
-/// backdrop inside `List` with a soft translucent rounded pill that blends
-/// naturally with the Now Playing artwork background.
+/// Replaces UIKit's default opaque dark-gray lift/reorder cell backdrop and
+/// shadow inside `List` with a flat, sharp-cornered, shadowless translucent
+/// highlight that blends cleanly with the Now Playing artwork background.
 private struct QueueReorderCellAppearance: UIViewRepresentable {
     func makeUIView(context: Context) -> ProbeView { ProbeView() }
     func updateUIView(_ uiView: ProbeView, context: Context) { uiView.configureCellIfNeeded() }
@@ -219,27 +235,95 @@ private struct QueueReorderCellAppearance: UIViewRepresentable {
             var current: UIView? = superview
             while let view = current {
                 if let cell = view as? UICollectionViewCell {
-                    guard configuredCell !== cell else { return }
-                    configuredCell = cell
-                    cell.backgroundColor = .clear
-                    cell.layer.cornerRadius = 12
-                    cell.layer.cornerCurve = .continuous
-                    cell.clipsToBounds = true
-                    cell.configurationUpdateHandler = { cell, state in
-                        var bg = UIBackgroundConfiguration.clear()
-                        bg.cornerRadius = 12
-                        if state.isReordering || state.isSwiped {
-                            bg.backgroundColor = UIColor.white.withAlphaComponent(0.16)
-                        } else {
-                            bg.backgroundColor = .clear
+                    if configuredCell !== cell {
+                        configuredCell = cell
+                        cell.backgroundColor = .clear
+                        cell.layer.cornerRadius = 0
+                        cell.layer.shadowOpacity = 0
+                        cell.layer.shadowRadius = 0
+                        cell.layer.shadowColor = nil
+                        cell.layer.shadowPath = nil
+                        cell.configurationUpdateHandler = { cell, state in
+                            var bg = UIBackgroundConfiguration.clear()
+                            bg.cornerRadius = 0
+                            if state.isReordering || state.isSwiped {
+                                bg.backgroundColor = UIColor.white.withAlphaComponent(0.16)
+                            } else {
+                                bg.backgroundColor = .clear
+                            }
+                            cell.backgroundConfiguration = bg
+                            cell.layer.cornerRadius = 0
+                            cell.layer.shadowOpacity = 0
+                            cell.layer.shadowRadius = 0
+                            cell.layer.shadowColor = nil
+                            cell.layer.shadowPath = nil
                         }
-                        cell.backgroundConfiguration = bg
                     }
+                    configureDragDelegateIfNeeded(for: cell)
                     return
                 }
                 current = view.superview
             }
         }
+
+        private func configureDragDelegateIfNeeded(for cell: UICollectionViewCell) {
+            var current: UIView? = cell.superview
+            while let view = current {
+                if let collectionView = view as? UICollectionView {
+                    guard let existing = collectionView.dragDelegate,
+                          !(existing is QueueDragDelegateProxy) else { return }
+                    let proxy = QueueDragDelegateProxy(original: existing)
+                    objc_setAssociatedObject(
+                        collectionView,
+                        &QueueDragDelegateProxy.associatedKey,
+                        proxy,
+                        .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+                    )
+                    collectionView.dragDelegate = proxy
+                    return
+                }
+                current = view.superview
+            }
+        }
+    }
+}
+
+private final class QueueDragDelegateProxy: NSObject, UICollectionViewDragDelegate {
+    static var associatedKey: UInt8 = 0
+    weak var original: (any UICollectionViewDragDelegate)?
+
+    init(original: any UICollectionViewDragDelegate) {
+        self.original = original
+        super.init()
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+        if aSelector == #selector(UICollectionViewDragDelegate.collectionView(_:dragPreviewParametersForItemAt:)) {
+            return true
+        }
+        return super.responds(to: aSelector) || (original?.responds(to: aSelector) ?? false)
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        original
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        itemsForBeginning session: any UIDragSession,
+                        at indexPath: IndexPath) -> [UIDragItem] {
+        original?.collectionView(collectionView, itemsForBeginning: session, at: indexPath) ?? []
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        dragPreviewParametersForItemAt indexPath: IndexPath) -> UIDragPreviewParameters? {
+        let params = original?.collectionView?(collectionView, dragPreviewParametersForItemAt: indexPath)
+            ?? UIDragPreviewParameters()
+        params.backgroundColor = .clear
+        params.shadowPath = UIBezierPath()
+        if let cell = collectionView.cellForItem(at: indexPath) {
+            params.visiblePath = UIBezierPath(rect: cell.bounds)
+        }
+        return params
     }
 }
 #endif

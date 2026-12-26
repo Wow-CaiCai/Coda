@@ -83,7 +83,7 @@ struct FMView: View {
                 .scaleEffect(player.isPlaying && player.isFMMode ? 1 : 0.94)
                 .animation(AppAnimation.bouncy, value: player.isPlaying && player.isFMMode)
 
-                VStack(spacing: Theme.Spacing.small) {
+                VStack(spacing: Theme.Spacing.micro) {
                     HStack(spacing: Theme.Spacing.small) {
                         Text(track?.name ?? String(localized: "私人漫游"))
                             .font(isPhone && geo.size.height < 520 ? Theme.Typography.cardTitle : Theme.Typography.detailTitle)

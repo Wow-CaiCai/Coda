@@ -1,9 +1,10 @@
 ---
 name: build-ios-ipa
 description: >-
-  Build a signed (using iCloud Drive cert.zip by default) iOS Release .ipa for
-  CodaIOS and sync it to iCloud Drive by default. Use only when the user
-  explicitly asks to compile or package an IPA (e.g. "编译 ipa").
+  Build an unsigned iOS Release .ipa for CodaIOS by default (sign with iCloud
+  Drive cert.zip only when explicitly requested) and sync it to iCloud Drive by
+  default. Use only when the user explicitly asks to compile or package an IPA
+  (e.g. "编译 ipa").
 ---
 
 # Build iOS Release IPA
@@ -23,7 +24,7 @@ description: >-
    cp -R /tmp/coda-ios-ipa-dd/Build/Products/Release-iphoneos/CodaIOS.app /tmp/coda-ios-ipa-payload/Payload/CodaIOS.app
    ```
 
-3. Sign `Payload/CodaIOS.app` using `/Users/zhay/Library/Mobile Documents/com~apple~CloudDocs/cert.zip` via a temporary keychain (unless `cert.zip` is missing or the user explicitly requests an unsigned IPA; try sandbox first and retry with `BypassSandbox: true` if iCloud Drive read / keychain fails in sandbox):
+3. (Optional — skip by default) Only if the user explicitly requests a signed IPA, sign `Payload/CodaIOS.app` using `/Users/zhay/Library/Mobile Documents/com~apple~CloudDocs/cert.zip` via a temporary keychain (try sandbox first and retry with `BypassSandbox: true` if iCloud Drive read / keychain fails in sandbox):
    ```sh
    bash Scripts/sign-ios-ipa.sh /tmp/coda-ios-ipa-payload/Payload/CodaIOS.app
    ```

@@ -717,6 +717,7 @@ struct AccountDetailsView: View {
                 }
                 Button { openDestination(.listeningReport) } label: { Label("听歌报告", systemImage: "chart.pie") }
             } label: { PlaylistMoreLabel() }
+            .tint(.primary)
             .accessibilityLabel("账户选项")
             .accessibilityIdentifier("accountMoreActions")
         }

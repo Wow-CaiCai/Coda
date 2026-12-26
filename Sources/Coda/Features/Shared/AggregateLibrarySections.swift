@@ -551,9 +551,13 @@ private struct AggregatedLikedCard: View {
 
             VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text(title)
-                    .font(Theme.Typography.coverCardTitle)
                     #if os(iOS)
-                    .lineLimit(2, reservesSpace: true)
+                    .font(isCompactPhone && shelfCardWidth != nil ? Theme.Typography.shelfCardTitle : Theme.Typography.coverCardTitle)
+                    #else
+                    .font(Theme.Typography.coverCardTitle)
+                    #endif
+                    #if os(iOS)
+                    .lineLimit(subtitle?.isEmpty == false ? 1 : 2, reservesSpace: subtitle?.isEmpty != false)
                     #else
                     .lineLimit(1)
                     #endif
@@ -563,7 +567,11 @@ private struct AggregatedLikedCard: View {
                     .foregroundStyle(.primary)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
+                        #if os(iOS)
+                        .font(isCompactPhone && shelfCardWidth != nil ? Theme.Typography.shelfCardSubtitle : Theme.Typography.secondary)
+                        #else
                         .font(Theme.Typography.secondary)
+                        #endif
                         .lineLimit(1)
                         .foregroundStyle(.secondary)
                 }
@@ -863,16 +871,15 @@ struct AggregateLibrarySections: View {
 
     private var inset: CGFloat { insetsHeaders ? Theme.Layout.contentInset : 0 }
 
-    /// 2.5 cards across on compact iOS so the third card peeks in as a horizontal scroll cue;
+    /// ~2.15 cards across on compact iOS so the third card peeks in as a horizontal scroll cue;
     /// standard card size elsewhere.
     private var shelfCardWidth: CGFloat {
         #if os(iOS)
-        guard horizontalSizeClass == .compact else { return Theme.Layout.cardSize }
-        guard sectionWidth > 0 else { return 136 }
-        let usable = sectionWidth - inset - Theme.Spacing.component * 2
-        return max(124, floor(usable / 2.5))
+        horizontalSizeClass == .compact
+            ? Theme.Layout.compactShelfCardWidth(in: sectionWidth, inset: inset)
+            : Theme.Layout.cardSize
         #else
-        return Theme.Layout.cardSize
+        Theme.Layout.cardSize
         #endif
     }
 

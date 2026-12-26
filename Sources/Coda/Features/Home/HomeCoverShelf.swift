@@ -32,18 +32,24 @@ struct HomeCoverShelf<Item: Identifiable, Card: View>: View {
         #endif
     }
 
+    private var effectiveSpacing: CGFloat {
+        isCompactPhone ? Theme.Layout.compactShelfCardSpacing : Theme.Spacing.component
+    }
+
     var body: some View {
         let rowCount = effectiveRows
         let width = effectiveCardWidth
+        let cardSpacing = effectiveSpacing
         HorizontalPagingScrollView(itemCount: items.count, resetKey: items.first?.id,
-                                   loading: loading, paginatesLocally: false) { visibleCount in
-            LazyHStack(alignment: .top, spacing: Theme.Spacing.component) {
+                                   spacing: cardSpacing, loading: loading, paginatesLocally: false) { visibleCount in
+            LazyHStack(alignment: .top, spacing: cardSpacing) {
                 ForEach(0..<((visibleCount + rowCount - 1) / rowCount), id: \.self) { column in
                     VStack(alignment: .leading, spacing: Theme.Spacing.group) {
                         ForEach(column * rowCount..<min(column * rowCount + rowCount, visibleCount), id: \.self) { card(items[$0]) }
                     }
                 }
             }
+            .compatScrollTargetLayout()
             .environment(\.shelfCardWidth, isCompactPhone ? width : nil)
         } placeholder: {
             HorizontalCardLoadingColumn(rows: rowCount, width: width, cornerRadius: isCompactPhone ? Theme.Radius.shelfCover : HomeLayout.coverCornerRadius)

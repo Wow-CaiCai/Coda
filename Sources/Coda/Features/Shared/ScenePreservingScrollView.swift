@@ -6,6 +6,8 @@ struct ScenePreservingScrollView<Content: View>: View {
     var axes: Axis.Set = .vertical
     var showsIndicators = true
     var isPrimaryContent = true
+    var snapsToItems = false
+    var horizontalContentMargin: CGFloat? = nil
     @ViewBuilder var content: () -> Content
     @Environment(\.compactWindowLayout) private var compactWindowLayout
     @Environment(\.mainColumnGeometry) private var mainColumnGeometry
@@ -78,11 +80,14 @@ struct ScenePreservingScrollView<Content: View>: View {
     }
 
     init(_ axes: Axis.Set = .vertical, showsIndicators: Bool = true, isPrimaryContent: Bool = true,
+         snapsToItems: Bool = false, horizontalContentMargin: CGFloat? = nil,
          file: StaticString = #fileID, line: UInt = #line,
          @ViewBuilder content: @escaping () -> Content) {
         self.axes = axes
         self.showsIndicators = showsIndicators
         self.isPrimaryContent = isPrimaryContent
+        self.snapsToItems = snapsToItems
+        self.horizontalContentMargin = horizontalContentMargin
         self.content = content
         #if os(iOS)
         _position = StateObject(wrappedValue: SceneScrollPosition(label: "\(file):\(line)"))
@@ -104,6 +109,10 @@ struct ScenePreservingScrollView<Content: View>: View {
                 .padding(.leading, leadingChromeOverflow)
         }
         #if os(iOS)
+        .modifier(HorizontalShelfSnapModifier(
+            enabled: snapsToItems && axes == .horizontal,
+            horizontalMargin: axes == .horizontal ? horizontalContentMargin : nil
+        ))
         .modifier(FingerTouchClearancePadding(clearance: verticalClearance))
         .modifier(TopScrollEdgeGlass(enabled: isPrimaryContent && axes.contains(.vertical), scrollPosition: position))
         #else
@@ -154,6 +163,27 @@ private struct DesktopScrollOverflow: ViewModifier {
 #endif
 
 #if os(iOS)
+private struct HorizontalShelfSnapModifier: ViewModifier {
+    let enabled: Bool
+    let horizontalMargin: CGFloat?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *), enabled {
+            if let horizontalMargin {
+                content
+                    .contentMargins(.horizontal, horizontalMargin, for: .scrollContent)
+                    .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+            } else {
+                content
+                    .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+            }
+        } else {
+            content
+        }
+    }
+}
+
 /// Only wrap horizontal iOS 16 scroll views in negative padding; wrapping a
 /// vertical `ScrollView` in `.padding(.vertical, 0)` prevents it from extending
 /// behind the top safe area for iOS 26 Liquid Glass scroll-edge blur.

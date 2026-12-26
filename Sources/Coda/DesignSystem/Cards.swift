@@ -114,12 +114,13 @@ struct Shelf<Content: View>: View {
         #else
         let compactWidth: CGFloat? = nil
         #endif
+        let effectiveSpacing = usesCompactCoverWidth ? Theme.Layout.compactShelfCardSpacing : spacing
         VStack(alignment: .leading, spacing: Theme.Spacing.component) {
             SectionHeader(title: title, action: seeAll)
                 .padding(.horizontal, Theme.Layout.contentInset)
             HorizontalPagingScrollView(itemCount: itemCount, resetKey: resetKey,
-                                       spacing: spacing, loading: loading) { visibleCount in
-                cards(visibleCount)
+                                       spacing: effectiveSpacing, loading: loading) { visibleCount in
+                cards(visibleCount, spacing: effectiveSpacing)
                     .environment(\.shelfCardWidth, compactWidth)
             } placeholder: {
                 HorizontalCardLoadingColumn(width: compactWidth ?? cardWidth,
@@ -133,16 +134,18 @@ struct Shelf<Content: View>: View {
     }
 
     @ViewBuilder
-    private func cards(_ visibleCount: Int) -> some View {
+    private func cards(_ visibleCount: Int, spacing: CGFloat) -> some View {
         if let rowHeight {
             LazyHStack(alignment: .top, spacing: spacing) {
                 content(visibleCount)
             }
+            .compatScrollTargetLayout()
             .frame(height: rowHeight + 96 * max(0, textScale - 1))
         } else {
             HStack(alignment: .top, spacing: spacing) {
                 content(visibleCount)
             }
+            .compatScrollTargetLayout()
         }
     }
 }

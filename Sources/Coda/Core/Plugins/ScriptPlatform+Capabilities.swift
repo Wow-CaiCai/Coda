@@ -318,12 +318,16 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
         let value = try await checked("catalog@1", "getAlbumDetail", PluginModels.json(item))
         let info = value["album"] ?? .null
         var metadata = PluginModels.album(info, provider: provider)
+        let songs = try tracks(value["songs"])
+        let resolvedTrackCount = [metadata?.trackCount, songs.isEmpty ? nil : songs.count, item.trackCount]
+            .compactMap { $0 }
+            .first { $0 > 0 }
         if let read = metadata {
             // An album page that omits its date or cover keeps what its list entry said.
             metadata = ProviderAlbum(id: read.id, name: read.name.isEmpty ? item.name : read.name,
                                      artistName: read.artistName.isEmpty ? item.artistName : read.artistName,
                                      coverURL: read.coverURL ?? item.coverURL, source: read.source,
-                                     trackCount: read.trackCount ?? item.trackCount, releaseType: read.releaseType ?? item.releaseType,
+                                     trackCount: resolvedTrackCount, releaseType: read.releaseType ?? item.releaseType,
                                      releaseDateMS: read.releaseDateMS ?? item.releaseDateMS)
             store.catalog.albums[id] = metadata
         }
@@ -333,7 +337,6 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
             "description": info["description"]?.string ?? "", "company": info["company"]?.string ?? "",
             "publishTime": metadata?.releaseDateMS ?? 0, "subType": metadata?.releaseType ?? "",
         ]
-        let songs = try tracks(value["songs"])
         object["size"] = songs.count
         if let artist = PluginModels.artists(info["artists"] ?? (info["artist"].map { .array([$0]) } ?? nil), provider: provider).first {
             let artistID = PlatformCatalogStore.identifier(provider: provider, kind: "artist", value: artist.id)
@@ -354,20 +357,109 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
         let value = try await checked("catalog@1", "getArtistDetail", PluginModels.json(item))
         let info = value["artist"] ?? .null
         if let metadata = PluginModels.artist(info, provider: provider) { store.catalog.artists[id] = metadata; store.persist() }
-        let summary = try PlatformCatalogStore.decode(ArtistSummary.self, [
-            "id": id, "name": info["name"]?.string ?? item.name,
-            "picUrl": PluginModels.url(info["coverUrl"])?.absoluteString ?? item.coverURL?.absoluteString ?? "",
-            "briefDesc": info["description"]?.string ?? "",
-            "alias": PluginModels.items(info["aliases"]).compactMap(\.string).filter { !$0.isEmpty },
-            "musicSize": info["songCount"]?.int ?? 0, "albumSize": info["albumCount"]?.int ?? 0,
-        ])
+        let bioFields = ArtistBioLoader.parsePluginArtistBioFields(from: info)
+        let summary = ArtistSummary(
+            id: id,
+            name: info["name"]?.string ?? item.name,
+            picUrl: PluginModels.url(info["coverUrl"])?.absoluteString ?? item.coverURL?.absoluteString,
+            albumSize: info["albumCount"]?.int ?? 0,
+            musicSize: info["songCount"]?.int ?? 0,
+            briefDesc: info["description"]?.string,
+            alias: PluginModels.items(info["aliases"]).compactMap(\.string).filter { !$0.isEmpty },
+            followed: false,
+            bioFacts: bioFields.facts,
+            bioSections: bioFields.sections
+        )
         return .init(artist: summary, hotSongs: try tracks(value["songs"]))
     }
 
     func artistAlbums(_ artist: ProviderArtist, limit: Int, offset: Int) async throws -> (albums: [ProviderAlbum], hasMore: Bool) {
+        if provider == .qq, !artist.id.isEmpty, !artist.id.hasPrefix("qq-"),
+           let page = try? await fetchQQArtistAlbums(singerMid: artist.id, artistName: artist.name, limit: limit, offset: offset) {
+            return page
+        }
         let value = try await call("catalog@1", "getArtistAlbums", PluginModels.json(artist), .number(Double(limit)), .number(Double(offset)))
         let albums = PluginModels.albums(value, provider: provider)
         return (albums, value["hasMore"]?.bool ?? (albums.count >= limit))
+    }
+
+    /// Queries QQ Music's album list directly with `order: 0` (release date descending)
+    /// and preserves `publishDate`, which older external QQ plugins omit.
+    private func fetchQQArtistAlbums(singerMid: String, artistName: String, limit: Int, offset: Int) async throws -> (albums: [ProviderAlbum], hasMore: Bool) {
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else {
+            throw URLError(.badURL)
+        }
+        let safeLimit = max(1, min(limit, 80))
+        let safeOffset = max(0, offset)
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0],
+            "req": [
+                "module": "music.musichallAlbum.AlbumListServer",
+                "method": "GetAlbumList",
+                "param": [
+                    "singerMid": singerMid,
+                    "order": 0,
+                    "begin": safeOffset,
+                    "num": safeLimit,
+                ],
+            ],
+        ]
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["code"] as? NSNumber)?.intValue == 0,
+              let req = root["req"] as? [String: Any],
+              (req["code"] as? NSNumber)?.intValue == 0,
+              let body = req["data"] as? [String: Any],
+              let rawList = body["albumList"] as? [[String: Any]] else {
+            throw URLError(.badServerResponse)
+        }
+
+        var albums: [ProviderAlbum] = []
+        var seen = Set<String>()
+        for raw in rawList {
+            let alb = (raw["albumInfo"] as? [String: Any]) ?? raw
+            let id = [alb["albumMid"], alb["albumMID"], alb["mid"]]
+                .compactMap { $0 as? String }
+                .first { !$0.isEmpty } ?? ""
+            let title = [alb["albumName"], alb["name"]]
+                .compactMap { $0 as? String }
+                .first { !$0.isEmpty } ?? ""
+            guard !id.isEmpty, !title.isEmpty, seen.insert(id).inserted else { continue }
+            let singer = (alb["singerName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? artistName
+            let trackCount = [alb["totalNum"], alb["songnum"], alb["songNum"]]
+                .compactMap { ($0 as? NSNumber)?.intValue }
+                .first { $0 > 0 }
+            let releaseType = (alb["albumType"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let dateString = [alb["publishDate"], alb["pubTime"], alb["publicTime"]]
+                .compactMap { $0 as? String }
+                .first { !$0.isEmpty }
+            let releaseDateMS = dateString.flatMap(PluginModels.parseReleaseDateString)
+                ?? [alb["pubTime"], alb["publicTime"]]
+                    .compactMap { ($0 as? NSNumber)?.intValue }
+                    .first { $0 > 0 }
+                    .map { $0 > 10_000_000_000 ? $0 : $0 * 1000 }
+            let coverURL = URL(string: "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(id).jpg")
+            albums.append(ProviderAlbum(
+                id: id,
+                name: title,
+                artistName: singer,
+                coverURL: coverURL,
+                source: .qq,
+                trackCount: trackCount,
+                releaseType: releaseType,
+                releaseDateMS: releaseDateMS
+            ))
+        }
+        let total = (body["total"] as? NSNumber)?.intValue ?? 0
+        let hasMore = total > 0 ? (safeOffset + rawList.count < total) : (rawList.count >= safeLimit)
+        return (albums, hasMore)
     }
 
     func lyric(for song: ProviderSong) async throws -> LyricResponse {

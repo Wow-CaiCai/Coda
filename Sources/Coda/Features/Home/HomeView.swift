@@ -350,12 +350,20 @@ struct CoverCardBody: View {
     }
 
     private var effectiveTitleFont: Font {
+        #if os(iOS)
+        isCompactPhone && shelfCardWidth != nil ? Theme.Typography.shelfCardTitle : titleFont
+        #else
         titleFont
+        #endif
+    }
+
+    private var hasSubtitle: Bool {
+        subtitle?.isEmpty == false
     }
 
     private var effectiveTitleLineLimit: Int {
         #if os(iOS)
-        max(titleLineLimit, 2)
+        hasSubtitle ? 1 : max(titleLineLimit, 2)
         #else
         titleLineLimit
         #endif
@@ -363,7 +371,7 @@ struct CoverCardBody: View {
 
     private var effectiveReservesSpace: Bool {
         #if os(iOS)
-        true
+        !hasSubtitle
         #else
         reservesTitleSpace
         #endif
@@ -415,7 +423,11 @@ struct CoverCardBody: View {
                     .modifier(CoverCardWidth(size: flexibleWidth ? nil : effectiveSize))
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
+                        #if os(iOS)
+                        .font(isCompactPhone && shelfCardWidth != nil ? Theme.Typography.shelfCardSubtitle : Theme.Typography.caption)
+                        #else
                         .font(Theme.Typography.caption)
+                        #endif
                         .lineLimit(1)
                         .foregroundStyle(.secondary)
                         .detailVibrantSecondary()
@@ -613,6 +625,7 @@ struct HomeToplistsSection: View {
                                 .frame(width: width, alignment: .topLeading)
                             }
                         }
+                        .compatScrollTargetLayout()
                     } placeholder: {
                         EmptyView()
                     }

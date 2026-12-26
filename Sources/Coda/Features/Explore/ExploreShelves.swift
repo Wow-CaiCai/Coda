@@ -44,15 +44,14 @@ struct ExploreShelves: View {
         #endif
     }
 
-    /// Matches Library's 2.5 cards across on compact iOS; full `HomeLayout.coverSize` on iPad regular & macOS.
+    /// Matches Library's compact shelf width on compact iOS; full `HomeLayout.coverSize` on iPad regular & macOS.
     private var shelfCardWidth: CGFloat {
         #if os(iOS)
-        guard isCompactPhone else { return HomeLayout.coverSize }
-        guard sectionWidth > 0 else { return 136 }
-        let usable = sectionWidth - phoneLayout.contentInset - Theme.Spacing.component * 2
-        return max(124, floor(usable / 2.5))
+        isCompactPhone
+            ? Theme.Layout.compactShelfCardWidth(in: sectionWidth, inset: phoneLayout.contentInset)
+            : HomeLayout.coverSize
         #else
-        return HomeLayout.coverSize
+        HomeLayout.coverSize
         #endif
     }
 

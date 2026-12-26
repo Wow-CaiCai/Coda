@@ -229,6 +229,24 @@ private struct GeneralSettingsPage: View {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
                 }
             }
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                Section {
+                    toggle(
+                        "动态封面",
+                        detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页、竖屏专辑页与歌手页、锁屏中显示",
+                        isOn: $settings.motionCoverEnabled
+                    )
+                    if settings.motionCoverEnabled {
+                        Picker("动态封面使用网络", selection: $settings.motionCoverDataSaverEnabled) {
+                            Text("常开").tag(false)
+                            Text("仅 Wi-Fi").tag(true)
+                        }
+                        .accessibilityIdentifier("motionCoverNetworkPicker")
+                    }
+                } footer: {
+                    Text("每个视频约 10 MB，仅下载一次。选择「仅 Wi-Fi」时，蜂窝网络与个人热点下只显示已下载的动态封面；低数据模式下始终不下载。匹配不到时显示静态封面。")
+                }
+            }
             Section {
                 let diagnostics = SiriCapabilityDiagnostics.shared
                 HStack {

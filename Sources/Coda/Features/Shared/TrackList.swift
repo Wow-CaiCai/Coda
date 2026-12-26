@@ -143,6 +143,7 @@ struct TrackRow: View {
     var showsDuration = true
     var showsTrailingActions = true
     var showsAlbumSubtitle = false
+    var customSubtitle: String? = nil
     var showsMoreMenu = false
     var omittedArtistName: String? = nil
     var playability: TrackPlayability = .playable
@@ -186,6 +187,7 @@ struct TrackRow: View {
 
     init(track: Track, index: Int, style: TrackRowStyle = .full, playability: TrackPlayability = .playable,
          highlightsTopRanks: Bool = false, showsDuration: Bool = true, showsTrailingActions: Bool = true, showsLikeButton: Bool = true, showsAlbumSubtitle: Bool = false,
+         customSubtitle: String? = nil,
          showsMoreMenu: Bool = false, omittedArtistName: String? = nil,
          chartRank: Int? = nil, previousChartRank: Int? = nil, chartGrowthRatio: Double? = nil,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
@@ -204,6 +206,7 @@ struct TrackRow: View {
         self.highlightsTopRanks = highlightsTopRanks
         self.showsLikeButton = showsLikeButton
         self.showsAlbumSubtitle = showsAlbumSubtitle
+        self.customSubtitle = customSubtitle
         self.showsMoreMenu = showsMoreMenu
         self.omittedArtistName = omittedArtistName
         self.playability = playability
@@ -249,6 +252,21 @@ struct TrackRow: View {
     }
 
     private var isCompact: Bool { true }
+    private var titleSubtitleSpacing: CGFloat {
+        Theme.Spacing.micro
+    }
+
+    private var rowVerticalPadding: CGFloat {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone && style != .albumTrack {
+            return 3
+        }
+        return (denseRows || style != .albumTrack) ? Theme.Spacing.tight : Theme.Spacing.small
+        #else
+        denseRows ? Theme.Spacing.tight : Theme.Spacing.small
+        #endif
+    }
+
     private var displaysAlbumSubtitle: Bool {
         guard showsAlbumSubtitle, !track.album.name.isEmpty else { return false }
         #if os(iOS)
@@ -269,7 +287,7 @@ struct TrackRow: View {
                 artwork
             }
 
-            VStack(alignment: .leading, spacing: denseRows ? Theme.Spacing.micro : Theme.Spacing.tight) {
+            VStack(alignment: .leading, spacing: titleSubtitleSpacing) {
                 HStack(spacing: 5) {
                     songTitle
                         .lineLimit(1)
@@ -278,9 +296,15 @@ struct TrackRow: View {
                 if showsSubtitleLine {
                     HStack(spacing: Theme.Spacing.tight + 2) {
                         if showsPlatformMarks { PlatformMarkRow(providers: versions.map(\.provider), size: 14) }
-                        if displaysAlbumSubtitle {
+                        if let customSubtitle, !customSubtitle.isEmpty {
+                            Text(customSubtitle)
+                                .font(Theme.Typography.trackRowSubtitle)
+                                .foregroundStyle(.secondary)
+                                .detailVibrantSecondary()
+                                .lineLimit(1)
+                        } else if displaysAlbumSubtitle {
                             Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
-                                .font(Theme.Typography.secondary)
+                                .font(Theme.Typography.trackRowSubtitle)
                                 .foregroundStyle(.secondary)
                                 .detailVibrantSecondary()
                                 .lineLimit(1)
@@ -331,11 +355,10 @@ struct TrackRow: View {
 
             if showsTrailingActions {
                 likeAndDuration
-                    .padding(.leading, Theme.Spacing.control)
             }
         }
         .padding(.horizontal, Theme.Layout.trackRowHorizontalInset)
-        .padding(.vertical, denseRows ? Theme.Spacing.tight : Theme.Spacing.small)
+        .padding(.vertical, rowVerticalPadding)
         // Keep the row and its virtual scroll extent in agreement (#3).
         .frame(height: style == .albumTrack ? nil : rowHeight)
         .opacity(needsNetwork ? 0.38 : (isPlayable ? 1 : 0.45))
@@ -449,7 +472,7 @@ struct TrackRow: View {
     private var artistLinks: some View {
         #if os(iOS)
         Text(track.artistNames)
-            .font(Theme.Typography.secondary)
+            .font(Theme.Typography.trackRowSubtitle)
             .foregroundStyle(.secondary)
             .detailVibrantSecondary()
             .lineLimit(1)
@@ -524,7 +547,7 @@ struct TrackRow: View {
             } else {
                 let isTopRank = highlightsTopRanks && index <= 3
                 Text(String(index))
-                    .font(style == .albumTrack ? Theme.Typography.secondary.monospacedDigit() : .system(size: 12).monospacedDigit())
+                    .font(style == .albumTrack ? Theme.Typography.trackRowSubtitle.monospacedDigit() : .system(size: 12).monospacedDigit())
                     .foregroundStyle(isTopRank ? AnyShapeStyle(Color.red) : (style == .likedMusic || style == .albumTrack ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary)))
                     .detailVibrantSecondary(!isTopRank)
             }
@@ -534,7 +557,7 @@ struct TrackRow: View {
 
     private var songTitle: Text {
         let title = Text(track.name)
-            .font(Theme.Typography.trackTitle)
+            .font(Theme.Typography.trackRowTitle)
             .foregroundColor(isCurrent ? (!isCompact && style == .likedMusic ? Theme.LikedMusic.accent(colorScheme) : Theme.accent) : .primary)
         guard let subtitle = track.subtitle, !subtitle.isEmpty, !isCompact else { return title }
         // One text run truncates once, after giving the main title its full width.
@@ -571,7 +594,7 @@ struct TrackRow: View {
                 localAudioStatusIcon
             }
             #else
-            TrackDownloadButton(track: track, state: downloadState, isVisible: false, showsCompleted: false)
+            TrackDownloadButton(track: track, state: downloadState, isVisible: false, showsCompleted: false, reservesSpace: false)
             if !showsMoreMenu && showsLikeButton {
                 TrackRowFavoriteIcon(track: track)
             }
@@ -1539,6 +1562,7 @@ struct TrackListView: View {
     var style: TrackRowStyle = .full
     var showsLikeButton = true
     var showsAlbumSubtitle = false
+    var customSubtitle: ((Track) -> String?)? = nil
     var showsMoreMenu = false
     var omittedArtistName: String? = nil
     var columns = 1
@@ -1593,6 +1617,7 @@ struct TrackListView: View {
                     .frame(width: horizontalLayout.columnWidth, alignment: .topLeading)
                 }
             }
+            .compatScrollTargetLayout()
         } else {
             switch layout {
             case .stack:
@@ -1666,6 +1691,7 @@ struct TrackListView: View {
             style: style,
             showsLikeButton: showsLikeButton,
             showsAlbumSubtitle: showsAlbumSubtitle,
+            customSubtitle: customSubtitle?(track),
             showsMoreMenu: showsMoreMenu,
             omittedArtistName: omittedArtistName,
             trailingText: trailingText?(track),

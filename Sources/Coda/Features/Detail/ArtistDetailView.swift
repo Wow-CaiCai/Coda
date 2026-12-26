@@ -6,12 +6,27 @@ struct ArtistDetailView: View {
     @State private var artist: ArtistSummary?
     @State private var hotSongs: [Track] = []
     @StateObject private var albumPages = HorizontalPageSource<AlbumSummary>(pageSize: 60)
-    private var albums: [AlbumSummary] { albumPages.items.filter { !$0.isEPOrSingle } }
-    private var epsAndSingles: [AlbumSummary] { albumPages.items.filter { $0.isEPOrSingle } }
+    private var albums: [AlbumSummary] {
+        albumPages.items.filter { !$0.isEPOrSingle }.sorted { $0.publishTime > $1.publishTime }
+    }
+    private var epsAndSingles: [AlbumSummary] {
+        albumPages.items.filter { $0.isEPOrSingle }.sorted { $0.publishTime > $1.publishTime }
+    }
+    /// Most recent release across albums, EPs, and singles.
+    private var latestRelease: AlbumSummary? {
+        guard !albumPages.items.isEmpty else { return nil }
+        return albumPages.items.enumerated().max { lhs, rhs in
+            if lhs.element.publishTime != rhs.element.publishTime {
+                return lhs.element.publishTime < rhs.element.publishTime
+            }
+            return lhs.offset > rhs.offset
+        }?.element
+    }
     @State private var similar: [ArtistSummary] = []
     @State private var isFollowed = false
     @State private var isUpdatingFollow = false
     @State private var isLoadingFollow = true
+    @State private var isLoadingAlbums = true
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var refreshGate = PanelRefreshGate()
@@ -19,7 +34,10 @@ struct ArtistDetailView: View {
     #if os(iOS)
     @State private var motionCoverURL: URL?
     @State private var artistLogoURL: URL?
+    @StateObject private var bioPresentation = ArtistBioPresentation()
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var aggregateMode = AggregateMode.shared
+    @ObservedObject private var platformPages = PlatformPages.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #endif
 
@@ -59,6 +77,25 @@ struct ArtistDetailView: View {
                 SongCollectionSplitPage {
                     profileHeader(artist)
                 } content: {
+                    #if os(iOS)
+                    if usesFullBleedHero {
+                        Group {
+                            if let latest = latestRelease {
+                                ArtistLatestReleaseCard(album: latest)
+                                    .padding(.horizontal, layout.contentInset)
+                                    .transition(.opacity)
+                            } else if isLoadingAlbums {
+                                ArtistLatestReleaseCardSkeleton()
+                                    .padding(.horizontal, layout.contentInset)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .animation(
+                            reduceMotion ? nil : .easeInOut(duration: 0.25),
+                            value: "\(latestRelease?.id.description ?? "none"):\(isLoadingAlbums)"
+                        )
+                    }
+                    #endif
                     if !hotSongs.isEmpty {
                         SectionHeader(title: "热门单曲", action: {
                             openDestination(.artistSection(artistID, .songs))
@@ -73,6 +110,12 @@ struct ArtistDetailView: View {
                 SongCollectionSplitPage {
                     loadingHeader
                 } content: {
+                    #if os(iOS)
+                    if usesFullBleedHero {
+                        ArtistLatestReleaseCardSkeleton()
+                            .padding(.horizontal, layout.contentInset)
+                    }
+                    #endif
                     SkeletonView(cornerRadius: 4)
                         .frame(width: 100, height: 22)
                         .padding(.horizontal, layout.contentInset)
@@ -113,18 +156,17 @@ struct ArtistDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if usesPhoneHeader, let artist {
+                let artistPage = page(artist)
+                let showsPlatformSwitch = platformPages.providers(for: artistPage).contains(where: { $0 != artistPage.provider })
                 ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        PlatformPageMenu(page: page(artist), replace: replaceDestination)
-                        DownloadCollectionButton(tracks: hotSongs, owner: "artist:\(artistID)",
-                                                 name: "\(artist.name) · 热门单曲", menuPresentation: true)
-                    } label: {
-                        Image(systemName: "ellipsis")
+                    if showsPlatformSwitch {
+                        HStack(spacing: 4) {
+                            PlatformSwitchToolbarMenu(page: artistPage, replace: replaceDestination)
+                            artistMoreMenu(artist: artist, artistPage: artistPage, compact: true)
+                        }
+                    } else {
+                        artistMoreMenu(artist: artist, artistPage: artistPage, compact: false)
                     }
-                    .tint(.primary)
-                    .preparesPlatforms(of: page(artist))
-                    .accessibilityLabel("更多操作")
-                    .accessibilityIdentifier("artistMoreActions")
                 }
             }
         }
@@ -133,6 +175,14 @@ struct ArtistDetailView: View {
             await load(force: $0)
         }
         #if os(iOS)
+        // Host the sheet in a tiny isolated observer outside `.panelRefresh` so:
+        // 1. Opening the bio sheet never invalidates/re-diffs `ArtistDetailView`
+        //    (avoiding main-thread stutter and blur flicker).
+        // 2. The sheet does not inherit `.refreshable` (which attaches a
+        //    UIRefreshControl and blocks native pull-to-dismiss).
+        .background {
+            ArtistBioSheetHost(presentation: bioPresentation)
+        }
         .task(id: "\(artistID):\(artist?.name ?? ""):\(motionCoverEnabled)") {
             guard motionCoverEnabled, let artist else {
                 motionCoverURL = nil
@@ -214,11 +264,15 @@ struct ArtistDetailView: View {
     }
 
     private var hotSongsShelf: some View {
+        let albumYears = albumYearLookup(from: albumPages.items)
         // A paged horizontal shelf on every width, like the album shelves below.
-        MusicTrackPanel(tracks: hotSongs, scrollsHorizontally: true,
-                        showsHorizontalPanel: false, source: .artist(artistID),
-                        context: artist.map { .artist(id: artistID, name: $0.name) },
-                        showsLikeButton: true)
+        return MusicTrackPanel(tracks: hotSongs, scrollsHorizontally: true,
+                               showsHorizontalPanel: false, source: .artist(artistID),
+                               context: artist.map { .artist(id: artistID, name: $0.name) },
+                               showsLikeButton: true,
+                               customSubtitle: { track in
+                                   artistSongSubtitle(for: track, yearByID: albumYears.byID, yearByName: albumYears.byName)
+                               })
     }
 
     private var provider: MusicProvider { account.provider(for: artistID) }
@@ -237,8 +291,13 @@ struct ArtistDetailView: View {
         albumPages.invalidate()
         isLoading = artist == nil
         isLoadingFollow = true
+        isLoadingAlbums = albumPages.items.isEmpty
         defer {
-            if refreshGate.isCurrent(ticket) { isLoading = false; isLoadingFollow = false }
+            if refreshGate.isCurrent(ticket) {
+                isLoading = false
+                isLoadingFollow = false
+                isLoadingAlbums = false
+            }
             refreshGate.finish(ticket, success: success)
         }
         errorMessage = nil
@@ -267,8 +326,12 @@ struct ArtistDetailView: View {
                 let result = try await MusicLibrary.artistAlbums(id: artistID, limit: 60)
                 guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
                 albumPages.replace(result.hotAlbums, hasMore: result.more ?? (result.hotAlbums.count == 60))
+                isLoadingAlbums = false
             }
-            catch { errorMessage = error.localizedDescription }
+            catch {
+                isLoadingAlbums = false
+                errorMessage = error.localizedDescription
+            }
             if account.isLoggedIn(on: provider) && provider.supports(.similarArtists) {
                 if let result = try? await MusicLibrary.similarArtists(id: artistID) {
                     guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
@@ -310,12 +373,79 @@ struct ArtistDetailView: View {
                 return nil
                 #endif
             }(),
+            titleFont: {
+                #if os(iOS)
+                return usesFullBleedHero ? .system(size: 34, weight: .bold) : Theme.Typography.detailTitle
+                #else
+                return Theme.Typography.detailTitle
+                #endif
+            }(),
             showsSubtitle: false,
+            showsMetadata: {
+                #if os(iOS)
+                return !usesFullBleedHero
+                #else
+                return true
+                #endif
+            }(),
             scrollBlurStyle: .artist
         ) {
+            #if os(iOS)
+            if usesFullBleedHero {
+                artistPhoneActions(artist)
+            } else {
+                detailActions(artist)
+            }
+            #else
             detailActions(artist)
+            #endif
         }
     }
+
+    #if os(iOS)
+    private func artistMoreMenu(artist: ArtistSummary, artistPage: PlatformPage, compact: Bool) -> some View {
+        Menu {
+            DownloadCollectionButton(tracks: hotSongs, owner: "artist:\(artistID)",
+                                     name: "\(artist.name) · 热门单曲", menuPresentation: true)
+        } label: {
+            if compact {
+                Image(systemName: "ellipsis")
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            } else {
+                Image(systemName: "ellipsis")
+            }
+        }
+        .tint(.primary)
+        .preparesPlatforms(of: artistPage)
+        .accessibilityLabel("更多操作")
+        .accessibilityIdentifier("artistMoreActions")
+    }
+
+    private func artistPhoneActions(_ artist: ArtistSummary) -> some View {
+        let canShowBio = ArtistBioLoader.supportsRemoteLookup(for: provider)
+            || ArtistBioLoader.hasLocalSeed(artist: artist, fallbackSongCount: hotSongs.count)
+        return ArtistPhoneActions(
+            isFollowed: isFollowed,
+            canSave: provider.supports(.collectionArtists) && account.isLoggedIn(on: provider) && !isLoadingFollow,
+            canPlay: !hotSongs.isEmpty,
+            canShowBio: canShowBio,
+            onShowBio: {
+                bioPresentation.present(
+                    artistID: artistID,
+                    artist: artist,
+                    provider: provider,
+                    fallbackSongCount: hotSongs.count
+                )
+            },
+            onPlayAll: {
+                player.play(tracks: hotSongs, source: .artist(artistID),
+                            context: .artist(id: artistID, name: artist.name))
+            },
+            onToggleFollow: toggleFollow
+        )
+    }
+    #endif
 
     /// The artist's whole catalog where the platform counts it, else the songs shown here.
     private func catalogText(_ artist: ArtistSummary) -> String {
@@ -351,10 +481,23 @@ struct ArtistDetailView: View {
             horizontalPadding: horizontalPadding
         ) {
             Menu {
+                #if os(iOS)
+                Button {
+                    bioPresentation.present(
+                        artistID: artistID,
+                        artist: artist,
+                        provider: provider,
+                        fallbackSongCount: hotSongs.count
+                    )
+                } label: {
+                    Label("歌手简介", systemImage: "info.circle")
+                }
+                #endif
                 PlatformPageMenu(page: page(artist), replace: replaceDestination)
                 DownloadCollectionButton(tracks: hotSongs, owner: "artist:\(artistID)",
                                          name: "\(artist.name) · 热门单曲", menuPresentation: true)
             } label: { PlaylistMoreLabel() }
+            .tint(.primary)
             .preparesPlatforms(of: page(artist))
             .accessibilityLabel("更多操作")
             .accessibilityIdentifier("artistMoreActions")
@@ -398,6 +541,210 @@ struct ArtistDetailView: View {
     }
 }
 
+#if os(iOS)
+/// Centered three-circle action row for the iOS full-bleed artist hero:
+/// [Artist Bio] [Large Play Circle] [Follow].
+private struct ArtistPhoneActions: View {
+    let isFollowed: Bool
+    let canSave: Bool
+    let canPlay: Bool
+    let canShowBio: Bool
+    let onShowBio: () -> Void
+    let onPlayAll: () -> Void
+    let onToggleFollow: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.detailPageTint) private var detailPageTint
+
+    private static let sideSize: CGFloat = 48
+    private static let playSize: CGFloat = 72
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 24) {
+            Button(action: onShowBio) {
+                Image(systemName: "info")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: Self.sideSize, height: Self.sideSize)
+                    .compatGlass(interactive: true, in: Circle())
+                    .contentShape(Circle())
+            }
+            .disabled(!canShowBio)
+            .opacity(canShowBio ? 1 : 0.45)
+            .accessibilityLabel("歌手简介")
+            .accessibilityIdentifier("artistBio")
+
+            Button(action: onPlayAll) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 28, weight: .bold))
+                    .foregroundStyle(detailPageTint ?? (colorScheme == .dark ? .black : .white))
+                    .frame(width: Self.playSize, height: Self.playSize)
+                    .background(colorScheme == .dark ? Color.white : Color.black, in: Circle())
+                    .contentShape(Circle())
+            }
+            .disabled(!canPlay)
+            .opacity(canPlay ? 1 : 0.45)
+            .accessibilityLabel("播放")
+            .accessibilityIdentifier("artistPlayAll")
+
+            Button(action: onToggleFollow) {
+                CollectionStarIcon(isSelected: isFollowed)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: Self.sideSize, height: Self.sideSize)
+                    .compatGlass(interactive: true, in: Circle())
+                    .contentShape(Circle())
+            }
+            .disabled(!canSave)
+            .opacity(canSave ? 1 : 0.45)
+            .accessibilityLabel(isFollowed ? String(localized: "取消关注歌手") : String(localized: "关注歌手"))
+            .accessibilityIdentifier("artistFollow")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.primary)
+    }
+}
+
+private enum ArtistLatestReleaseMetrics {
+    static let cardPadding: CGFloat = 12
+    static let artworkSize: CGFloat = 96
+    static let artworkRadius: CGFloat = 12
+    /// Exact concentric outer corner radius: inner radius + uniform card padding.
+    static let cardRadius: CGFloat = artworkRadius + cardPadding
+}
+
+/// Latest album / EP / single card shown beneath the artist hero action row on iOS.
+private struct ArtistLatestReleaseCard: View {
+    let album: AlbumSummary
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var resolvedTrackCount: Int?
+
+    private var releaseDateText: String {
+        Formatters.localizedReleaseDate(fromMS: album.publishTime)
+    }
+
+    private var displayedTrackCount: Int {
+        album.size > 0 ? album.size : (resolvedTrackCount ?? 0)
+    }
+
+    private var cardSurface: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+    }
+
+    private var cardBorder: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10)
+    }
+
+    var body: some View {
+        NavigationLink(value: Destination.album(album.id)) {
+            HStack(alignment: .center, spacing: 14) {
+                CachedAsyncImage(url: album.picUrl?.resizedImageURL(384), animated: false)
+                    .frame(width: ArtistLatestReleaseMetrics.artworkSize,
+                           height: ArtistLatestReleaseMetrics.artworkSize)
+                    .clipShape(RoundedRectangle(cornerRadius: ArtistLatestReleaseMetrics.artworkRadius,
+                                                style: .continuous))
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    if !releaseDateText.isEmpty {
+                        Text(releaseDateText)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .detailVibrantSecondary()
+                            .lineLimit(1)
+                    }
+
+                    Text(album.name)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    if displayedTrackCount > 0 {
+                        Text(String(localized: "\(displayedTrackCount) 首歌曲"))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .detailVibrantSecondary()
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(ArtistLatestReleaseMetrics.cardPadding)
+            .background(
+                cardSurface,
+                in: RoundedRectangle(cornerRadius: ArtistLatestReleaseMetrics.cardRadius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ArtistLatestReleaseMetrics.cardRadius, style: .continuous)
+                    .strokeBorder(cardBorder, lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ArtistLatestReleaseMetrics.cardRadius, style: .continuous))
+        }
+        .buttonStyle(.interactiveCard)
+        .aboveHorizontalScroller()
+        .accessibilityIdentifier("artistLatestReleaseCard")
+        .task(id: "\(album.id):\(album.size)") {
+            guard album.size <= 0 else {
+                resolvedTrackCount = nil
+                return
+            }
+            resolvedTrackCount = nil
+            guard let detail = try? await MusicLibrary.album(id: album.id) else { return }
+            guard !Task.isCancelled else { return }
+            let count = max(detail.album.size, detail.songs.count)
+            if count > 0 {
+                resolvedTrackCount = count
+            }
+        }
+    }
+}
+
+/// Loading placeholder matching `ArtistLatestReleaseCard`'s concentric card geometry.
+private struct ArtistLatestReleaseCardSkeleton: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var cardSurface: Color {
+        colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
+    }
+
+    private var cardBorder: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08)
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            SkeletonView(cornerRadius: ArtistLatestReleaseMetrics.artworkRadius)
+                .frame(width: ArtistLatestReleaseMetrics.artworkSize,
+                       height: ArtistLatestReleaseMetrics.artworkSize)
+
+            VStack(alignment: .leading, spacing: 8) {
+                SkeletonView(cornerRadius: 4)
+                    .frame(width: 96, height: 14)
+                SkeletonView(cornerRadius: 4)
+                    .frame(maxWidth: 168)
+                    .frame(height: 18)
+                SkeletonView(cornerRadius: 4)
+                    .frame(width: 72, height: 14)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(ArtistLatestReleaseMetrics.cardPadding)
+        .background(
+            cardSurface,
+            in: RoundedRectangle(cornerRadius: ArtistLatestReleaseMetrics.cardRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ArtistLatestReleaseMetrics.cardRadius, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: 0.5)
+        )
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+#endif
+
 
 enum ArtistSection: String, Hashable {
     case songs, albums, singles, similar
@@ -418,6 +765,8 @@ struct ArtistSectionView: View {
     @State private var artistName: String?
     @State private var songs: [Track] = []
     @State private var albums: [AlbumSummary] = []
+    @State private var albumYearByID: [Int: String] = [:]
+    @State private var albumYearByName: [String: String] = [:]
     @State private var artists: [ArtistSummary] = []
     @State private var offset = 0
     @State private var hasMore = true
@@ -431,7 +780,10 @@ struct ArtistSectionView: View {
                 if section == .songs {
                     MusicTrackPanel(tracks: songs, source: .artist(artistID),
                                     context: artistName.map { .artist(id: artistID, name: $0) },
-                                    showsLikeButton: true)
+                                    showsLikeButton: true,
+                                    customSubtitle: { track in
+                                        artistSongSubtitle(for: track, yearByID: albumYearByID, yearByName: albumYearByName)
+                                    })
                 } else {
                     CardGrid(compactColumns: section == .similar ? 3 : 2) {
                         if section == .similar {
@@ -484,6 +836,10 @@ struct ArtistSectionView: View {
         do {
             switch section {
             case .songs:
+                let shouldLoadAlbumYears = !didLoad && albumYearByID.isEmpty && albumYearByName.isEmpty
+                async let albumPageTask: ArtistAlbumsPage? = shouldLoadAlbumYears
+                    ? (try? await MusicLibrary.artistAlbums(id: artistID, limit: 60))
+                    : nil
                 let owner = AccountStore.shared.provider(for: artistID)
                 if let catalog = owner.platform as? any PlatformArtistTracks {
                     let page = try await MusicProviderContext.scope(owner) {
@@ -501,6 +857,11 @@ struct ArtistSectionView: View {
                     songs = result.hotSongs
                     hasMore = false
                 }
+                if let albumPage = await albumPageTask, !Task.isCancelled {
+                    let lookup = albumYearLookup(from: albumPage.hotAlbums)
+                    albumYearByID = lookup.byID
+                    albumYearByName = lookup.byName
+                }
             case .similar:
                 let result = try await MusicLibrary.similarArtists(id: artistID)
                 try Task.checkCancellation()
@@ -513,6 +874,7 @@ struct ArtistSectionView: View {
                 albums += result.hotAlbums.filter {
                     !existing.contains($0.id) && (section == .albums ? !$0.isEPOrSingle : $0.isEPOrSingle)
                 }
+                albums.sort { $0.publishTime > $1.publishTime }
                 offset += result.hotAlbums.count
                 hasMore = !result.hotAlbums.isEmpty && (result.more ?? (result.hotAlbums.count == 60))
             }
@@ -521,4 +883,39 @@ struct ArtistSectionView: View {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
     }
+}
+
+private func albumYearLookup(from albums: [AlbumSummary]) -> (byID: [Int: String], byName: [String: String]) {
+    var byID: [Int: String] = [:]
+    var byName: [String: String] = [:]
+    for album in albums {
+        let year = album.publishYear
+        guard !year.isEmpty else { continue }
+        if album.id != 0, byID[album.id] == nil {
+            byID[album.id] = year
+        }
+        let normalized = album.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalized.isEmpty, byName[normalized] == nil {
+            byName[normalized] = year
+        }
+    }
+    return (byID, byName)
+}
+
+private func artistSongSubtitle(for track: Track, yearByID: [Int: String], yearByName: [String: String]) -> String? {
+    let albumName = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let year: String? = {
+        if let year = track.publishYear, !year.isEmpty { return year }
+        if track.album.id != 0, let year = yearByID[track.album.id], !year.isEmpty { return year }
+        let normalized = albumName.lowercased()
+        if !normalized.isEmpty, let year = yearByName[normalized], !year.isEmpty { return year }
+        return nil
+    }()
+    if !albumName.isEmpty, let year {
+        return "\(albumName) · \(year)"
+    }
+    if !albumName.isEmpty {
+        return albumName
+    }
+    return year
 }

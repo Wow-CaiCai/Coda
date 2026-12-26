@@ -169,7 +169,7 @@ struct AdaptiveCapsulePlayerBar: View {
                     HStack(spacing: 4) {
                         SyncedMarqueePair(
                             resetKey: "\(player.currentTrack?.id ?? 0)-\(titleText)-\(subtitle)",
-                            spacing: 1,
+                            spacing: Theme.Spacing.micro,
                             alignment: .leading,
                             showsSecondary: true
                         ) {
@@ -341,6 +341,11 @@ struct AdaptiveCapsulePlayerBar: View {
                 ) {
                     player.activePanel = player.activePanel == .queue ? nil : .queue
                 }
+                #if os(macOS)
+                if settings.equalizerFeatureEnabled {
+                    PlayerBarEqualizerButton()
+                }
+                #endif
             }
             CurrentPlaybackDeviceButton(
                 showsName: false,
@@ -670,7 +675,7 @@ private struct DockedPlayerBar: View {
             HStack(spacing: Theme.Spacing.control) {
                 CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
                     .modifier(PlayerArtworkFrame(size: 40, style: .dock))
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     Text(player.currentTrack?.name ?? String(localized: "未在播放"))
                         .font(Theme.Typography.trackTitle)
                         .frame(height: 18)

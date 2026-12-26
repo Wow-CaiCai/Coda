@@ -297,6 +297,27 @@ struct AlbumDetail: Decodable, Hashable {
     }
 }
 
+struct ArtistBioFact: Codable, Hashable, Identifiable, Sendable {
+    let label: String
+    let value: String
+
+    var id: String { "\(label):\(value)" }
+}
+
+struct ArtistBioSection: Codable, Hashable, Identifiable, Sendable {
+    let title: String
+    let body: String
+
+    var id: String { "\(title):\(body.prefix(32))" }
+}
+
+struct ArtistBio: Hashable, Sendable {
+    var facts: [ArtistBioFact]
+    var sections: [ArtistBioSection]
+
+    var isEmpty: Bool { facts.isEmpty && sections.isEmpty }
+}
+
 struct ArtistSummary: Decodable, Hashable, Identifiable {
     let id: Int
     let name: String
@@ -306,13 +327,17 @@ struct ArtistSummary: Decodable, Hashable, Identifiable {
     let briefDesc: String?
     let alias: [String]
     let followed: Bool
+    let bioFacts: [ArtistBioFact]
+    let bioSections: [ArtistBioSection]
 
     private enum CodingKeys: String, CodingKey {
         case id, name, picUrl, img1v1Url, cover, avatar, albumSize, musicSize, briefDesc, alias, followed
+        case bioFacts, bioSections
     }
 
     init(id: Int, name: String, picUrl: String?, albumSize: Int = 0, musicSize: Int = 0,
-         briefDesc: String? = nil, alias: [String] = [], followed: Bool = false) {
+         briefDesc: String? = nil, alias: [String] = [], followed: Bool = false,
+         bioFacts: [ArtistBioFact] = [], bioSections: [ArtistBioSection] = []) {
         self.id = id
         self.name = name
         self.picUrl = picUrl
@@ -321,6 +346,8 @@ struct ArtistSummary: Decodable, Hashable, Identifiable {
         self.briefDesc = briefDesc
         self.alias = alias
         self.followed = followed
+        self.bioFacts = bioFacts
+        self.bioSections = bioSections
     }
 
     init(from decoder: Decoder) throws {
@@ -336,6 +363,8 @@ struct ArtistSummary: Decodable, Hashable, Identifiable {
         briefDesc = try? c.decode(String.self, forKey: .briefDesc)
         alias = (try? c.decode([String].self, forKey: .alias)) ?? []
         followed = (try? c.decode(Bool.self, forKey: .followed)) ?? false
+        bioFacts = (try? c.decode([ArtistBioFact].self, forKey: .bioFacts)) ?? []
+        bioSections = (try? c.decode([ArtistBioSection].self, forKey: .bioSections)) ?? []
     }
 }
 
@@ -570,7 +599,10 @@ struct RecentSongPlayRecord: Decodable, Hashable, Identifiable {
 
 enum Formatters {
     private static var usesChineseUnits: Bool {
-        Locale.current.language.languageCode?.identifier == "zh"
+        if let preferred = Locale.preferredLanguages.first?.lowercased() {
+            return preferred.hasPrefix("zh")
+        }
+        return Locale.current.language.languageCode?.identifier == "zh"
     }
 
     static func playCount(_ count: Int) -> String {
@@ -622,6 +654,32 @@ enum Formatters {
         guard ms > 0 else { return "" }
         let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000)
         return dayFormatter.withLock { $0.string(from: date) }
+    }
+
+    private static let chineseReleaseDateFormatter = OSAllocatedUnfairLock(initialState: {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "yyyy年M月d日"
+        return fmt
+    }())
+
+    private static let localizedReleaseDateFormatter = OSAllocatedUnfairLock(initialState: {
+        let fmt = DateFormatter()
+        fmt.dateStyle = .medium
+        fmt.timeStyle = .none
+        return fmt
+    }())
+
+    static func localizedReleaseDate(fromMS ms: Int) -> String {
+        guard ms > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000)
+        if usesChineseUnits {
+            return chineseReleaseDateFormatter.withLock { $0.string(from: date) }
+        }
+        return localizedReleaseDateFormatter.withLock {
+            $0.locale = Locale.current
+            return $0.string(from: date)
+        }
     }
 }
 

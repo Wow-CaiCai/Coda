@@ -806,8 +806,9 @@ final class PlayerService: ObservableObject {
 
     func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
         guard !tracks.isEmpty else { return }
-        if queueOrder != .shuffled {
-            queueOrder = .shuffled
+        if !shuffleEnabled {
+            shuffleEnabled = true
+            RunLog.info(.playback, "随机播放：开")
         }
         let startTrack = tracks.randomElement() ?? tracks[0]
         play(tracks: tracks, source: source, startAt: startTrack, context: context)

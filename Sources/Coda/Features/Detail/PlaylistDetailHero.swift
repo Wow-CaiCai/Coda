@@ -323,8 +323,12 @@ struct PlaylistDetailHero<Actions: View>: View {
     var fullBleedArtwork = false
     var motionCoverURL: URL? = nil
     var titleLogoURL: URL? = nil
+    var titleFont: Font = Theme.Typography.detailTitle
+    var titleSkeletonHeight: CGFloat? = nil
     var bottomPadding: CGFloat = Theme.Spacing.small
     var showsSubtitle = true
+    var showsMetadata = true
+    var isOccluded = false
     var scrollBlurStyle: FullBleedScrollBlurStyle = .standard
     @ViewBuilder var actions: () -> Actions
 
@@ -408,7 +412,9 @@ struct PlaylistDetailHero<Actions: View>: View {
                 if showsSubtitle && (isLoading || showsAvatar || !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                     heroSubtitleBlock
                 }
-                heroMetadataBlock
+                if showsMetadata {
+                    heroMetadataBlock
+                }
                 actions()
                     .padding(.top, Theme.Spacing.component)
             }
@@ -464,18 +470,20 @@ struct PlaylistDetailHero<Actions: View>: View {
                             )
                         }
                 } else {
-                    let isMotionPlaying: Bool = {
+                    let isVisibleOnScreen: Bool = {
                         #if os(iOS)
                         return heroOnScreen && !nowPlayingPresented && geo.frame(in: .global).maxY > 0
                         #else
                         return false
                         #endif
                     }()
+                    let isMotionPlaying = isVisibleOnScreen && !isOccluded
                     fullBleedCover(
                         width: coverWidth,
                         height: displayHeight,
                         pullDown: pullDown,
                         playingMotion: isMotionPlaying,
+                        blurActive: isVisibleOnScreen,
                         blurProgress: blurProgress
                     )
                 }
@@ -503,6 +511,7 @@ struct PlaylistDetailHero<Actions: View>: View {
         height: CGFloat,
         pullDown: CGFloat = 0,
         playingMotion: Bool = false,
+        blurActive: Bool = true,
         blurProgress: CGFloat = 0
     ) -> some View {
         let imageURL = artworkURL?.resizedImageURL(1536)
@@ -543,7 +552,7 @@ struct PlaylistDetailHero<Actions: View>: View {
                         maxBlurRadius: 5,
                         rampStart: 0.0,
                         rampEnd: 0.90,
-                        isActive: playingMotion
+                        isActive: blurActive
                     )
                     .frame(width: width, height: height * 0.40)
                     .offset(y: height * 0.60)
@@ -587,7 +596,7 @@ struct PlaylistDetailHero<Actions: View>: View {
                             maxBlurRadius: 5,
                             rampStart: 0.0,
                             rampEnd: 0.90,
-                            isActive: playingMotion
+                            isActive: blurActive
                         )
                         .frame(width: width, height: bottomCurtainHeight)
                         .offset(y: bottomCurtainOffset)
@@ -609,7 +618,7 @@ struct PlaylistDetailHero<Actions: View>: View {
             HeroUniformBlurView(
                 blurRadius: scrollBlurRadius,
                 maxBlurRadius: maxScrollBlurRadius,
-                isActive: playingMotion && scrollBlurRadius > 0.05
+                isActive: blurActive && scrollBlurRadius > 0.05
             )
             .frame(width: width, height: height)
             .clipped()
@@ -667,17 +676,18 @@ struct PlaylistDetailHero<Actions: View>: View {
     private var heroTitleBlock: some View {
         Group {
             if isLoading {
-                SkeletonView(cornerRadius: 4)
-                    .frame(width: min(availableWidth - 48, 220), height: titleLineHeight)
+                SkeletonView(cornerRadius: 6)
+                    .frame(width: min(availableWidth - 48, 220), height: titleSkeletonHeight ?? titleLineHeight)
             } else if fullBleedArtwork, let titleLogoURL {
                 ArtistTitleLogoView(url: titleLogoURL,
                                     fallbackTitle: title,
+                                    fallbackTitleFont: titleFont,
                                     maxWidth: min(max(availableWidth * 0.78, 220), 320))
                     .accessibilityLabel(title)
                     .accessibilityAddTraits(.isHeader)
             } else {
                 Text(title)
-                    .font(Theme.Typography.detailTitle)
+                    .font(titleFont)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                     .accessibilityAddTraits(.isHeader)
@@ -757,7 +767,9 @@ struct PlaylistDetailHero<Actions: View>: View {
             if showsSubtitle {
                 heroSubtitleBlock
             }
-            heroMetadataBlock
+            if showsMetadata {
+                heroMetadataBlock
+            }
 
             actions()
                 .padding(.top, Theme.Spacing.component)
@@ -932,10 +944,11 @@ struct PlaylistPrimaryActions<More: View>: View {
     @ViewBuilder var more: () -> More
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.detailPageTint) private var detailPageTint
 
     private var usesPhoneTrailingLeadingMenu: Bool {
         #if os(iOS)
-        return !usesWideDetailHeader && movesLeadingMenuToTrailingOnPhone
+        return !usesWideDetailHeader && movesLeadingMenuToTrailingOnPhone && leadingMenu != nil
         #else
         return false
         #endif
@@ -1010,7 +1023,7 @@ struct PlaylistPrimaryActions<More: View>: View {
                     .font(Theme.Typography.cardTitle)
                     .frame(minWidth: 116, maxWidth: .infinity)
                     .frame(height: PlaylistActionMetrics.height)
-                    .foregroundStyle(colorScheme == .dark ? .black : .white)
+                    .foregroundStyle(detailPageTint ?? (colorScheme == .dark ? .black : .white))
                     .background(colorScheme == .dark ? Color.white : Color.black, in: Capsule())
             }
             .disabled(!canPlay)
@@ -1022,10 +1035,11 @@ struct PlaylistPrimaryActions<More: View>: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     #endif
-            } else if usesPhoneShuffleSlot && showsSaveButton && showsSaveInTrailingSlot {
+            } else if usesPhoneShuffleSlot && showsSaveInTrailingSlot {
                 saveButton
             } else {
                 more()
+                    .tint(.primary)
                     #if os(macOS)
                     .menuStyle(.button)
                     .menuIndicator(.hidden)
@@ -1129,8 +1143,26 @@ struct MusicLibraryActionSkeleton: View {
         #endif
     }
     var showsSaveButton = true
+    var artistStyle = false
 
     var body: some View {
+        #if os(iOS)
+        if artistStyle && !usesWideDetailHeader {
+            HStack(alignment: .center, spacing: 24) {
+                SkeletonView(cornerRadius: 24).frame(width: 48, height: 48)
+                SkeletonView(cornerRadius: 36).frame(width: 72, height: 72)
+                SkeletonView(cornerRadius: 24).frame(width: 48, height: 48)
+            }
+            .padding(.horizontal, phoneLayout.contentInset)
+        } else {
+            standardSkeleton
+        }
+        #else
+        standardSkeleton
+        #endif
+    }
+
+    private var standardSkeleton: some View {
         HStack(alignment: .bottom, spacing: Theme.Spacing.control) {
             if showsSaveButton || !usesWideDetailHeader { SkeletonView(cornerRadius: 28).frame(width: 56, height: 56) }
             SkeletonView(cornerRadius: 28).frame(minWidth: 116, maxWidth: .infinity).frame(height: 56)
@@ -1144,6 +1176,7 @@ struct MusicLibraryActionSkeleton: View {
 private struct ArtistTitleLogoView: View {
     let url: URL
     let fallbackTitle: String
+    var fallbackTitleFont: Font = Theme.Typography.detailTitle
     let maxWidth: CGFloat
     @State private var loaded: (url: URL, image: PlatformImage)?
 
@@ -1178,7 +1211,7 @@ private struct ArtistTitleLogoView: View {
                     .frame(maxWidth: maxWidth, maxHeight: resolvedMaxHeight(for: image), alignment: .bottom)
             } else {
                 Text(fallbackTitle)
-                    .font(Theme.Typography.detailTitle)
+                    .font(fallbackTitleFont)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
             }
@@ -1660,6 +1693,11 @@ private final class UniformBlurHostView: UIView {
         effectView = nil
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        fallbackBlurView?.layer.mask?.frame = fallbackBlurView?.bounds ?? .zero
+    }
+
     private func setupEffect() {
         let view = UniformBlurVisualEffectView(blurRadius: blurRadius)
         view.frame = bounds
@@ -1678,6 +1716,15 @@ private final class UniformBlurHostView: UIView {
         blurView.frame = bounds
         blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         blurView.isUserInteractionEnabled = false
+        let maskLayer = CAGradientLayer()
+        maskLayer.colors = [
+            UIColor.black.cgColor,
+            UIColor.black.cgColor,
+            UIColor.clear.cgColor
+        ]
+        maskLayer.locations = [0.0, 0.72, 0.96]
+        maskLayer.frame = bounds
+        blurView.layer.mask = maskLayer
         addSubview(blurView)
 
         let animator = UIViewPropertyAnimator(duration: 1, curve: .linear) {
@@ -1796,17 +1843,53 @@ private final class UniformBlurVisualEffectView: UIVisualEffectView {
         return true
     }
 
+    private static var bottomFadeMask: CGImage? = makeBottomFadeMask(fadeStart: 0.72, fadeEnd: 0.96)
+
     private static func makeGaussianBlurFilter(radius: CGFloat) -> NSObject? {
         guard let filterClass = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
         let selector = NSSelectorFromString("filterWithType:")
-        guard filterClass.responds(to: selector),
-              let filter = filterClass.perform(selector, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject else {
+        guard filterClass.responds(to: selector) else { return nil }
+
+        // Prefer `variableBlur` with a smooth bottom fade-out mask so the large
+        // scroll blur radius (up to 25pt) tapers to 0 before the hero bottom edge
+        // instead of bleeding bright cover pixels into the clip boundary.
+        if let maskImage = bottomFadeMask,
+           let filter = filterClass.perform(selector, with: "variableBlur")?.takeUnretainedValue() as? NSObject {
+            filter.setValue("scrollBlur", forKey: "name")
+            filter.setValue(maskImage, forKey: "inputMaskImage")
+            filter.setValue(radius, forKey: "inputRadius")
+            filter.setValue(true, forKey: "inputNormalizeEdges")
+            return filter
+        }
+
+        guard let filter = filterClass.perform(selector, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject else {
             return nil
         }
         filter.setValue("scrollBlur", forKey: "name")
         filter.setValue(radius, forKey: "inputRadius")
         filter.setValue(true, forKey: "inputNormalizeEdges")
         return filter
+    }
+
+    /// Generates a 1×256 mask that stays opaque from top through `fadeStart` and
+    /// tapers via Perlin smootherstep to 0 by `fadeEnd`.
+    private static func makeBottomFadeMask(fadeStart: CGFloat, fadeEnd: CGFloat) -> CGImage? {
+        let height = 256
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 1, height: height), format: format).image { ctx in
+            let cg = ctx.cgContext
+            for y in 0..<height {
+                let t = CGFloat(y) / CGFloat(height - 1)
+                let u = min(1, max(0, (t - fadeStart) / max(fadeEnd - fadeStart, 0.0001)))
+                let smoother = u * u * u * (u * (u * 6 - 15) + 10)
+                let alpha = 1 - smoother
+                cg.setFillColor(red: 0, green: 0, blue: 0, alpha: alpha)
+                cg.fill(CGRect(x: 0, y: y, width: 1, height: 1))
+            }
+        }
+        return image.cgImage
     }
 }
 #endif

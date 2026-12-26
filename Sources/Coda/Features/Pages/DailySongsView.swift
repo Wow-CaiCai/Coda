@@ -75,6 +75,27 @@ struct DailySongsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $filter, prompt: String(localized: "在推荐中搜索")))
+        .toolbar {
+            if usesPhoneHeader && !isLoading {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
+                            }
+                        } label: {
+                            Label("在推荐中搜索", systemImage: "magnifyingglass")
+                        }
+                        dailyMoreMenuItems
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("dailyMoreActions")
+                }
+            }
+        }
         #endif
         .panelRefresh(key: "daily") { await load(force: $0, afresh: $0) }
         .safeAreaInset(edge: .top) {
@@ -102,7 +123,8 @@ struct DailySongsView: View {
                 isSaving: false, onToggleSaved: {},
                 onPlayAll: { player.play(tracks: displayed, source: .daily, context: .daily) },
                 onShufflePlay: { player.playShuffled(tracks: displayed, source: .daily, context: .daily) },
-                showsSaveButton: false
+                showsSaveButton: false,
+                showsSaveInTrailingSlot: true
             ) {
                 Menu {
                     #if os(iOS)

@@ -104,6 +104,7 @@ private struct AggregateFeaturedRow: View, Equatable {
                     }
                 }
             }
+            .compatScrollTargetLayout()
             .frame(height: FeaturedCard.height)
         } placeholder: {
             EmptyView()
@@ -615,6 +616,27 @@ private struct AggregateSongsPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $filter, prompt: String(localized: "在推荐中搜索")))
+        .toolbar {
+            if usesPhoneHeader && !isLoading {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
+                            }
+                        } label: {
+                            Label("在推荐中搜索", systemImage: "magnifyingglass")
+                        }
+                        aggregateMoreMenuItems
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("aggregateMoreActions")
+                }
+            }
+        }
         #endif
     }
 
@@ -637,7 +659,8 @@ private struct AggregateSongsPage: View {
                 onToggleSaved: {},
                 onPlayAll: { player.play(tracks: displayed, source: .none) },
                 onShufflePlay: { player.playShuffled(tracks: displayed, source: .none) },
-                showsSaveButton: false
+                showsSaveButton: false,
+                showsSaveInTrailingSlot: true
             ) {
                 Menu {
                     #if os(iOS)

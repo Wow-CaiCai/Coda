@@ -38,6 +38,51 @@ struct NowPlayingEqualizerButton: View {
     }
 }
 
+#if os(macOS)
+/// Monochrome pill equalizer entry for the desktop floating player bar,
+/// matching `AppleMusicPillIconButton`'s geometry, hover highlight, and active state.
+struct PlayerBarEqualizerButton: View {
+    @ObservedObject private var store = EqualizerStore.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPresented = false
+    @State private var hovering = false
+
+    private var isActive: Bool {
+        store.isEnabled && store.hasAnyEffectConfigured
+    }
+
+    var body: some View {
+        let highlighted = isActive || isPresented
+        Button {
+            isPresented.toggle()
+        } label: {
+            EqualizerSliderGlyph(filled: isActive, height: 18)
+                .foregroundStyle(Color.primary.opacity(highlighted ? 1 : 0.85))
+                .frame(width: 30, height: 30)
+                .background {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(
+                            highlighted ? 0.14 : (hovering ? 0.07 : 0)
+                        ))
+                }
+                .frame(width: 32, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .onHover { hovering = $0 }
+        .help("音效均衡器")
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: highlighted)
+        .accessibilityLabel("音效均衡器")
+        .accessibilityValue(store.isEnabled ? store.activePresetName : "已关闭")
+        .accessibilityIdentifier("playerBarEqualizerButton")
+        .popover(isPresented: $isPresented, arrowEdge: .top) {
+            EqualizerPanelView()
+                .frame(width: 380)
+        }
+    }
+}
+#endif
+
 #if os(iOS)
 private struct EqualizerSheetPresentation: ViewModifier {
     @Binding var isPresented: Bool
@@ -199,29 +244,32 @@ private struct EqualizerContentHeightKey: PreferenceKey {
 /// outer visual diameter when active.
 private struct EqualizerSliderGlyph: View {
     let filled: Bool
+    var height: CGFloat = 22
 
     private static let knobYFractions: [CGFloat] = [0.62, 0.34, 0.68]
 
     var body: some View {
-        let height: CGFloat = 22
-        let lineWidth: CGFloat = 1.65
-        let radius: CGFloat = 2.3
+        let scale = height / 22
+        let lineWidth: CGFloat = 1.65 * scale
+        let radius: CGFloat = 2.3 * scale
         let outerDiameter = (radius + lineWidth * 0.5) * 2
         let knobDiameter = filled ? outerDiameter : radius * 2
-        HStack(spacing: 1.2) {
+        let edgeInset: CGFloat = 1.5 * scale
+        let knobGap: CGFloat = 0.6 * scale
+        HStack(spacing: 1.2 * scale) {
             ForEach(0..<3, id: \.self) { index in
                 let cy = height * Self.knobYFractions[index]
-                let upperEnd = max(0, cy - radius - 0.6)
-                let lowerStart = min(height, cy + radius + 0.6)
+                let upperEnd = max(0, cy - radius - knobGap)
+                let lowerStart = min(height, cy + radius + knobGap)
                 ZStack(alignment: .top) {
-                    if upperEnd > 1.5 {
+                    if upperEnd > edgeInset {
                         Capsule()
-                            .frame(width: lineWidth, height: max(0, upperEnd - 1.5))
-                            .offset(y: 1.5)
+                            .frame(width: lineWidth, height: max(0, upperEnd - edgeInset))
+                            .offset(y: edgeInset)
                     }
-                    if height - lowerStart > 1.5 {
+                    if height - lowerStart > edgeInset {
                         Capsule()
-                            .frame(width: lineWidth, height: max(0, height - 1.5 - lowerStart))
+                            .frame(width: lineWidth, height: max(0, height - edgeInset - lowerStart))
                             .offset(y: lowerStart)
                     }
                     if filled {
@@ -238,7 +286,7 @@ private struct EqualizerSliderGlyph: View {
                 .frame(width: outerDiameter, height: height, alignment: .top)
             }
         }
-        .frame(width: 22, height: height)
+        .frame(width: height, height: height)
     }
 }
 

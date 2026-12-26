@@ -146,7 +146,7 @@ private struct MusicLibraryLoadingRow: View {
         HStack(spacing: Theme.Spacing.control) {
             SkeletonView(cornerRadius: Theme.Radius.small)
                 .frame(width: artworkSize, height: artworkSize)
-            VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 SkeletonView(cornerRadius: 4).frame(height: 20)
                 SkeletonView(cornerRadius: 4).frame(maxWidth: 140).frame(height: 16)
             }
@@ -176,6 +176,7 @@ struct MusicTrackPanel: View {
     var style: TrackRowStyle = .likedMusic
     var showsLikeButton = false
     var showsAlbumSubtitle = true
+    var customSubtitle: ((Track) -> String?)? = nil
     var showsMoreMenu = false
     var omittedArtistName: String? = nil
     var showsRowSeparators: Bool? = nil
@@ -210,6 +211,7 @@ struct MusicTrackPanel: View {
     private func songList(horizontalLayout: TrackListView.HorizontalLayout? = nil, displayLimit: Int? = nil) -> some View {
         TrackListView(tracks: tracks, displayLimit: displayLimit, rowIDs: rowIDs, style: style,
                       showsLikeButton: showsLikeButton, showsAlbumSubtitle: showsAlbumSubtitle,
+                      customSubtitle: customSubtitle,
                       showsMoreMenu: showsMoreMenu, omittedArtistName: omittedArtistName,
                       // Same column rule as the loading skeleton, so rows keep their width when loaded.
                       columns: MusicLibraryTrackLayout.columns(contentWidth: contentWidth, isPhone: isCompact),
@@ -565,6 +567,18 @@ struct MusicLibraryHeaderSkeleton: View {
                 }
             } else if artistHero {
                 // Artist pages use the same centered phone hero as their loaded content.
+                #if os(iOS)
+                PlaylistDetailHero(artworkURL: nil, title: "正在加载歌手",
+                                       subtitle: "歌手信息", avatarURL: nil,
+                                       metadataText: "正在加载歌曲信息",
+                                       circularArtwork: true, showsAvatar: false, isLoading: true,
+                                       fullBleedArtwork: fullBleedArtwork,
+                                       titleSkeletonHeight: fullBleedArtwork ? 36 : nil,
+                                       showsSubtitle: false,
+                                       showsMetadata: !fullBleedArtwork) {
+                    MusicLibraryActionSkeleton(artistStyle: fullBleedArtwork)
+                }
+                #else
                 PlaylistDetailHero(artworkURL: nil, title: "正在加载歌手",
                                        subtitle: "歌手信息", avatarURL: nil,
                                        metadataText: "正在加载歌曲信息",
@@ -573,6 +587,7 @@ struct MusicLibraryHeaderSkeleton: View {
                                        showsSubtitle: false) {
                     MusicLibraryActionSkeleton()
                 }
+                #endif
             } else {
                 PlaylistHeader(artworkURL: nil, title: "正在加载页面",
                                     subtitle: "正在加载", avatarURL: nil,
@@ -698,6 +713,7 @@ struct MusicLibraryHeader: View {
                 else { PlayerService.shared.playShuffled(tracks: tracks, source: .none) }
             },
             showsSaveButton: false,
+            showsSaveInTrailingSlot: movesMoreToTopBarOnPhone,
             movesLeadingMenuToTrailingOnPhone: movesMoreToTopBarOnPhone,
             horizontalPadding: horizontalPadding,
             leadingMenu: historyProviders.isEmpty ? openDownloadTasks.map { open in

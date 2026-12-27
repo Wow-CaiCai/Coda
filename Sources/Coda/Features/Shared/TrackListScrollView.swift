@@ -288,27 +288,6 @@ struct MusicTrackPanel: View {
     }
 }
 
-/// A complete song-list page: one scroll owner, reusable desktop rows and
-/// content-sized chrome. Mobile keeps the existing lazy stack and spacing.
-struct TrackListScrollView<Header: View, Rows: View, Footer: View>: View {
-    let trackIDs: [Int]
-    var style: TrackRowStyle = .full
-    var spacing: CGFloat = Theme.Spacing.section
-    @ViewBuilder var header: () -> Header
-    @ViewBuilder var rows: (TrackListView.Layout) -> Rows
-    @ViewBuilder var footer: () -> Footer
-
-    var body: some View {
-        ScenePreservingScrollView {
-            VStack(alignment: .leading, spacing: spacing) {
-                header()
-                if !trackIDs.isEmpty { rows(.stack) }
-                footer()
-            }
-        }
-    }
-}
-
 /// Stable header geometry shared by liked songs, downloads, recents and cloud.
 /// Page-specific controls fill slots without replacing the cover/title hierarchy.
 struct MusicLibraryHeaderLayout<Eyebrow: View, Metadata: View, Actions: View>: View {

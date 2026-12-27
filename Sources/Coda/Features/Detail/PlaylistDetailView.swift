@@ -140,7 +140,7 @@ struct PlaylistDetailView: View {
 
         }
         .phoneCoverFlow(title: displayedDetail?.name ?? "", tracks: model.loadedScope == account.offlineScope ? playable : [],
-                        isLoading: model.isLoading, cover: displayedDetail?.coverURL, source: displayedDetail?.playSource ?? .playlist(playlistID),
+                        isLoading: model.isLoading, cover: nil, source: displayedDetail?.playSource ?? .playlist(playlistID),
                         context: displayedDetail.map { .playlist(id: playlistID, name: $0.name) })
         .onAppear {
             RecentCollectionHistory.shared.rememberCover(kind: .playlist, id: playlistID, coverURL: displayedDetail?.coverURL)

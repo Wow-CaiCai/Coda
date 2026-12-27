@@ -443,7 +443,9 @@ actor AudioCache {
             do {
                 try fileManager.removeItem(at: finalFileURL)
             } catch {
+                #if DEBUG
                 print("Audio cache could not remove incomplete entry: \(error)")
+                #endif
             }
             throw error
         }
@@ -487,7 +489,9 @@ actor AudioCache {
         do {
             try enforce(maximumBytes: Int64(maximumSizeMB) * 1_000_000)
         } catch {
+            #if DEBUG
             print("Audio cache committed a track but could not enforce its size limit: \(error)")
+            #endif
         }
         return .retained(entry: entry, leaseID: leaseID)
     }
@@ -602,12 +606,16 @@ actor AudioCache {
             )
         } catch {
             try fileManager.removeItem(at: metadataURL)
+            #if DEBUG
             print("Audio cache removed invalid metadata for track \(trackID): \(error)")
+            #endif
             return nil
         }
         guard metadata.trackID == trackID else {
             try fileManager.removeItem(at: metadataURL)
+            #if DEBUG
             print("Audio cache removed metadata stored under the wrong track id: \(trackID)")
+            #endif
             return nil
         }
         let fileURL: URL
@@ -615,7 +623,9 @@ actor AudioCache {
             fileURL = try completedFileURL(for: metadata)
         } catch {
             try fileManager.removeItem(at: metadataURL)
+            #if DEBUG
             print("Audio cache removed invalid metadata for track \(trackID): \(error)")
+            #endif
             return nil
         }
         guard fileManager.fileExists(atPath: fileURL.path) else {
@@ -626,7 +636,9 @@ actor AudioCache {
         guard try fileSize(of: fileURL) == metadata.byteCount else {
             try removeFileIfPresent(at: fileURL)
             try removeFileIfPresent(at: metadataURL)
+            #if DEBUG
             print("Audio cache removed an incomplete file for track \(trackID).")
+            #endif
             return nil
         }
         return entry
@@ -690,7 +702,9 @@ actor AudioCache {
                 guard hasExpectedSize else {
                     try removeFileIfPresent(at: fileURL)
                     try removeFileIfPresent(at: metadataFile)
+                    #if DEBUG
                     print("Audio cache removed an incomplete file for track \(metadata.trackID).")
+                    #endif
                     continue
                 }
                 let item = (entry: entry, metadataURL: metadataFile)
@@ -707,7 +721,9 @@ actor AudioCache {
                 }
             } catch {
                 try removeFileIfPresent(at: metadataFile)
+                #if DEBUG
                 print("Audio cache removed invalid metadata \(metadataFile.lastPathComponent): \(error)")
+                #endif
             }
         }
 
@@ -722,7 +738,9 @@ actor AudioCache {
             guard values.isDirectory != true,
                   !protectedFilePaths.contains(fileURL.resolvingSymlinksInPath().path) else { continue }
             try fileManager.removeItem(at: fileURL)
+            #if DEBUG
             print("Audio cache removed orphaned file \(fileURL.lastPathComponent).")
+            #endif
         }
         return entries
     }

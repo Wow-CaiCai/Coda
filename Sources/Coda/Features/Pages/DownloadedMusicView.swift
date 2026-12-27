@@ -109,23 +109,21 @@ struct DownloadedMusicView: View {
                     .overlay(alignment: .bottom) { Divider() }
             }
         }
-        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, trackLayout.phoneLayout.isEnabled && !isSelecting)
-        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled && !isSelecting ? .top : [])
         #endif
-        .loadingCrossfade(!downloads.isReady && downloads.errorMessage == nil)
-        .phoneCoverFlow(title: collection?.name ?? String(localized: "已下载 · 本地"), tracks: displayed, isLoading: !downloads.isReady && downloads.errorMessage == nil,
-                        cover: nil, source: .none, context: nil)
-        // NavigationStack keeps its previous page behind this destination.
-        // Give the music page a surface so transparent scroll content cannot
-        // show the previous list through a saved-collection page.
-        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
-        .musicLibraryNavigationTitle(collection?.name ?? String(localized: "已下载 · 本地"), enabled: trackLayout.usesPanel)
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(trackLayout.usesPanel || collectionID != nil ? .inline : .large)
-        .scrollDismissesKeyboard(.interactively)
-        .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled && !isSelecting, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
-        #endif
+        .modifier(SongCollectionPageChrome(
+            title: collection?.name ?? String(localized: "已下载 · 本地"),
+            artworkURL: tracks.first?.album.picUrl,
+            usesPhoneHeader: trackLayout.phoneLayout.isEnabled,
+            delaysTopScrollBlur: trackLayout.phoneLayout.isEnabled && !isSelecting,
+            ignoresTopSafeArea: trackLayout.phoneLayout.isEnabled && !isSelecting,
+            isLoading: !downloads.isReady && downloads.errorMessage == nil,
+            coverFlowTracks: displayed,
+            navigationTitleEnabled: trackLayout.usesPanel,
+            inlineNavigationTitle: trackLayout.usesPanel || collectionID != nil,
+            searchOverlayEnabled: trackLayout.phoneLayout.isEnabled && !isSelecting,
+            showSearch: $showSearch,
+            filter: $filter
+        ))
         .panelRefresh(key: "downloads") { force in
             await downloads.start()
             if force, collectionID == nil, SettingsManager.shared.autoScanLocalMusic {

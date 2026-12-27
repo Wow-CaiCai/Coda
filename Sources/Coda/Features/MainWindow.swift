@@ -2,6 +2,7 @@ import Combine
 import SwiftUI
 #if os(macOS)
 import AppKit
+import ObjectiveC
 import QuartzCore
 #endif
 
@@ -122,6 +123,7 @@ private final class MainWindowTitleBox {
 /// areas, and receive zero SwiftUI updates while hidden or mid-zoom.
 private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
     let isShown: Bool
+    let isActive: Bool
     let isInteractive: Bool
     let animatesFade: Bool
     let animatesFirstAppearance: Bool
@@ -132,6 +134,7 @@ private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
         SlotContainerView(
             rootView: makeHosted(context),
             initiallyShown: isShown,
+            initiallyActive: isActive,
             isInteractive: isInteractive,
             animatesFirstAppearance: animatesFirstAppearance,
             fadeDuration: fadeDuration
@@ -141,6 +144,7 @@ private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
     func updateNSView(_ view: SlotContainerView, context: Context) {
         view.update(
             isShown: isShown,
+            isActive: isActive,
             isInteractive: isInteractive,
             animatesFade: animatesFade,
             fadeDuration: fadeDuration
@@ -180,6 +184,7 @@ private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
     final class SlotContainerView: NSView {
         private let hosting: SlotHostingView
         private var isShownState: Bool
+        private var isActiveState: Bool
         private var isInteractiveState: Bool
         private var pendingFirstFade: Bool
         private var firstFadeDuration: Double
@@ -190,6 +195,7 @@ private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
         init(
             rootView: AnyView,
             initiallyShown: Bool,
+            initiallyActive: Bool,
             isInteractive: Bool,
             animatesFirstAppearance: Bool,
             fadeDuration: Double
@@ -197,6 +203,7 @@ private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
             DesktopHoverDispatch.installIfNeeded()
             self.hosting = SlotHostingView(rootView: rootView)
             self.isShownState = initiallyShown
+            self.isActiveState = initiallyActive
             self.isInteractiveState = isInteractive
             self.pendingFirstFade = initiallyShown && animatesFirstAppearance
             self.firstFadeDuration = fadeDuration
@@ -273,11 +280,19 @@ private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
 
         override func layout() {
             super.layout()
-            // Hidden tabs never lay out on window resize or sibling switches.
-            guard !isHidden else { return }
+            // Inactive tabs never lay out on window resize or sibling switches.
+            // An active slot hidden behind Cover Flow still lays out once so its
+            // page runs `.onAppear`/`.task` and publishes tracks to `PhoneFlowCenter`.
+            guard !isHidden || isActiveState else { return }
             let targetFrame = resolvedHostingFrame()
             if hosting.frame != targetFrame {
                 hosting.frame = targetFrame
+            }
+            if isHidden {
+                if bounds.width > 0, bounds.height > 0 {
+                    hosting.layoutSubtreeIfNeeded()
+                }
+                return
             }
             if pendingFirstFade, bounds.width > 0, bounds.height > 0 {
                 pendingFirstFade = false
@@ -312,6 +327,7 @@ private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
 
         func update(
             isShown: Bool,
+            isActive: Bool,
             isInteractive: Bool,
             animatesFade: Bool,
             fadeDuration: Double,
@@ -320,6 +336,7 @@ private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
             isInteractiveState = isInteractive
             let wasShown = isShownState
             isShownState = isShown
+            isActiveState = isActive
 
             if isShown {
                 let freshRoot = makeRootView()
@@ -346,23 +363,43 @@ private struct DesktopSlotHost<Content: View>: NSViewRepresentable {
                         setOpacityImmediate(1, hidden: false)
                     }
                 }
-            } else if wasShown {
-                // Leaving slot: keep its already-rendered CALayer intact (zero SwiftUI
-                // re-diff) and fade out on the GPU before truly hiding from AppKit.
-                pendingFirstFade = false
-                pendingResizeRootView = nil
-                fadeGeneration &+= 1
-                let token = fadeGeneration
-                if animatesFade && window != nil && !isHidden {
-                    animateOpacity(to: 0, duration: fadeDuration, hideOnComplete: true, token: token)
-                } else {
-                    setOpacityImmediate(0, hidden: true)
-                }
             } else {
-                // Already hidden: skip SwiftUI rootView updates completely.
-                pendingResizeRootView = nil
-                if !isHidden, layer?.animation(forKey: "slotFade") == nil {
-                    isHidden = true
+                if isActive {
+                    // Active slot hidden behind Cover Flow still receives SwiftUI
+                    // updates and layout so its page can load and publish tracks.
+                    let freshRoot = makeRootView()
+                    if isInDesktopWindowResize {
+                        pendingResizeRootView = freshRoot
+                    } else {
+                        pendingResizeRootView = nil
+                        hosting.rootView = freshRoot
+                    }
+                    if bounds.width > 0, bounds.height > 0 {
+                        let targetFrame = resolvedHostingFrame()
+                        if hosting.frame != targetFrame {
+                            hosting.frame = targetFrame
+                        }
+                        hosting.layoutSubtreeIfNeeded()
+                    }
+                }
+                if wasShown {
+                    // Leaving slot: keep its already-rendered CALayer intact (zero SwiftUI
+                    // re-diff) and fade out on the GPU before truly hiding from AppKit.
+                    pendingFirstFade = false
+                    if !isActive { pendingResizeRootView = nil }
+                    fadeGeneration &+= 1
+                    let token = fadeGeneration
+                    if animatesFade && window != nil && !isHidden {
+                        animateOpacity(to: 0, duration: fadeDuration, hideOnComplete: true, token: token)
+                    } else {
+                        setOpacityImmediate(0, hidden: true)
+                    }
+                } else {
+                    // Already hidden: skip SwiftUI rootView updates completely when inactive.
+                    if !isActive { pendingResizeRootView = nil }
+                    if !isHidden, layer?.animation(forKey: "slotFade") == nil {
+                        isHidden = true
+                    }
                 }
             }
         }
@@ -1233,6 +1270,7 @@ struct MainWindow: View {
         let safeWidth = max(size.width, 1)
         return DesktopSlotHost(
             isShown: isShown,
+            isActive: isSelected,
             isInteractive: isShown,
             animatesFade: !isCoverFlowUp,
             animatesFirstAppearance: slot != .home && !isCoverFlowUp,
@@ -1258,6 +1296,7 @@ struct MainWindow: View {
         let path = binding(for: slot)
         return NavigationStack(path: path) {
             content()
+                .environment(\.pushedDestination, slot.libraryRootDestination)
                 .desktopContentClearance()
                 .legacyIPadContentClearance(geometry: mainColumnGeometry)
                 .nativeIPadWideTopClearance()
@@ -1827,6 +1866,444 @@ struct ArrowCursorOverride: NSViewRepresentable {
     }
 }
 
+/// Intercepts AppKit's titlebar and traffic-light geometry setters synchronously
+/// so `NSThemeFrame` / `NSTitlebarView` layout passes (including those running
+/// inside `CA::Transaction::commit` or window activation) can never commit a
+/// single frame at the default 28pt titlebar coordinates.
+@MainActor
+private final class TrafficLightGeometryLock {
+    struct Config {
+        let titlebarHeight: CGFloat
+        let centerY: CGFloat
+        let leadingX: CGFloat
+        let spacing: CGFloat
+    }
+
+    private final class WeakView {
+        weak var value: NSView?
+        init(_ value: NSView) { self.value = value }
+    }
+
+    private final class Entry {
+        weak var window: NSWindow?
+        weak var titlebarContainer: NSView?
+        weak var titlebarView: NSView?
+        var buttons: [(index: Int, view: WeakView)]
+        let config: Config
+
+        init(
+            window: NSWindow,
+            titlebarContainer: NSView,
+            titlebarView: NSView,
+            buttons: [NSButton],
+            config: Config
+        ) {
+            self.window = window
+            self.titlebarContainer = titlebarContainer
+            self.titlebarView = titlebarView
+            self.buttons = buttons.enumerated().map { ($0.offset, WeakView($0.element)) }
+            self.config = config
+        }
+    }
+
+    static let shared = TrafficLightGeometryLock()
+
+    private var windowEntries: [ObjectIdentifier: Entry] = [:]
+    private var containerEntries: [ObjectIdentifier: Entry] = [:]
+    private var titlebarEntries: [ObjectIdentifier: Entry] = [:]
+    private var buttonEntries: [ObjectIdentifier: (entry: Entry, index: Int)] = [:]
+
+    private var hookedContainerClasses: Set<ObjectIdentifier> = []
+    private var hookedTitlebarClasses: Set<ObjectIdentifier> = []
+    private var hookedButtonClasses: Set<ObjectIdentifier> = []
+    private var isEnforcingLayout = false
+
+    private init() {}
+
+    func lock(
+        window: NSWindow,
+        titlebarContainer: NSView,
+        titlebarView: NSView,
+        buttons: [NSButton],
+        config: Config
+    ) {
+        let windowID = ObjectIdentifier(window)
+        if let existing = windowEntries[windowID],
+           existing.titlebarContainer === titlebarContainer,
+           existing.titlebarView === titlebarView,
+           existing.buttons.count == buttons.count,
+           zip(existing.buttons, buttons).allSatisfy({ $0.0.view.value === $0.1 }) {
+            return
+        }
+
+        unlock(window: window)
+
+        installContainerHooksIfNeeded(on: type(of: titlebarContainer))
+        installTitlebarHooksIfNeeded(on: type(of: titlebarView))
+        for button in buttons {
+            installButtonHooksIfNeeded(on: type(of: button))
+        }
+
+        let entry = Entry(
+            window: window,
+            titlebarContainer: titlebarContainer,
+            titlebarView: titlebarView,
+            buttons: buttons,
+            config: config
+        )
+        windowEntries[windowID] = entry
+        containerEntries[ObjectIdentifier(titlebarContainer)] = entry
+        titlebarEntries[ObjectIdentifier(titlebarView)] = entry
+        for (index, button) in buttons.enumerated() {
+            buttonEntries[ObjectIdentifier(button)] = (entry, index)
+        }
+    }
+
+    func unlock(window: NSWindow) {
+        let windowID = ObjectIdentifier(window)
+        guard let entry = windowEntries.removeValue(forKey: windowID) else { return }
+        containerEntries = containerEntries.filter { $0.value !== entry }
+        titlebarEntries = titlebarEntries.filter { $0.value !== entry }
+        buttonEntries = buttonEntries.filter { $0.value.entry !== entry }
+    }
+
+    private func isActive(_ entry: Entry, for view: NSView) -> Bool {
+        guard let window = entry.window,
+              view.window === window,
+              !window.styleMask.contains(.fullScreen) else { return false }
+        return true
+    }
+
+    private func targetContainerFrame(for container: NSView, proposedWidth: CGFloat, config: Config) -> NSRect? {
+        guard let themeFrame = container.superview else { return nil }
+        let width = proposedWidth > 0 ? proposedWidth : themeFrame.bounds.width
+        let y = themeFrame.isFlipped ? 0 : themeFrame.bounds.height - config.titlebarHeight
+        return NSRect(x: 0, y: y, width: width, height: config.titlebarHeight)
+    }
+
+    private func targetTitlebarFrame(for titlebarView: NSView, config: Config) -> NSRect? {
+        guard let container = titlebarView.superview else { return nil }
+        let bounds = container.bounds
+        return NSRect(x: 0, y: 0, width: bounds.width, height: max(bounds.height, config.titlebarHeight))
+    }
+
+    private func targetButtonOrigin(for button: NSView, index: Int, size: NSSize, entry: Entry) -> NSPoint? {
+        guard size.width > 0, size.height > 0,
+              let titlebarView = button.superview else { return nil }
+        let titlebarHeight = titlebarView.bounds.height
+        guard titlebarHeight >= entry.config.titlebarHeight - 0.5 else { return nil }
+        let x = entry.config.leadingX + CGFloat(index) * entry.config.spacing
+        let y: CGFloat = titlebarView.isFlipped
+            ? entry.config.centerY - size.height / 2
+            : titlebarHeight - entry.config.centerY - size.height / 2
+        return NSPoint(x: x, y: y)
+    }
+
+    private func enforceLayout(for entry: Entry) {
+        guard !isEnforcingLayout,
+              let container = entry.titlebarContainer,
+              let titlebarView = entry.titlebarView,
+              isActive(entry, for: container) else { return }
+        isEnforcingLayout = true
+        defer { isEnforcingLayout = false }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        if let target = targetContainerFrame(for: container, proposedWidth: container.frame.width, config: entry.config),
+           abs(container.frame.minX - target.minX) > 0.5
+            || abs(container.frame.minY - target.minY) > 0.5
+            || abs(container.frame.width - target.width) > 0.5
+            || abs(container.frame.height - target.height) > 0.5 {
+            container.frame = target
+        }
+
+        if let target = targetTitlebarFrame(for: titlebarView, config: entry.config),
+           abs(titlebarView.frame.minX - target.minX) > 0.5
+            || abs(titlebarView.frame.minY - target.minY) > 0.5
+            || abs(titlebarView.frame.width - target.width) > 0.5
+            || abs(titlebarView.frame.height - target.height) > 0.5 {
+            titlebarView.frame = target
+        }
+
+        for item in entry.buttons {
+            guard let button = item.view.value else { continue }
+            if button.isHidden { button.isHidden = false }
+            if let origin = targetButtonOrigin(for: button, index: item.index, size: button.frame.size, entry: entry),
+               abs(button.frame.origin.x - origin.x) > 0.5 || abs(button.frame.origin.y - origin.y) > 0.5 {
+                button.setFrameOrigin(origin)
+            }
+        }
+    }
+
+    private static func hookMethod(on cls: AnyClass, selector: Selector, makeBlock: (IMP) -> Any) {
+        guard cls != NSView.self, cls != NSControl.self, cls != NSButton.self else { return }
+        guard let method = class_getInstanceMethod(cls, selector) else { return }
+        let typeEncoding = method_getTypeEncoding(method)
+        let originalIMP = method_getImplementation(method)
+        let newIMP = imp_implementationWithBlock(makeBlock(originalIMP))
+        if !class_addMethod(cls, selector, newIMP, typeEncoding) {
+            method_setImplementation(method, newIMP)
+        }
+    }
+
+    private func installContainerHooksIfNeeded(on cls: AnyClass) {
+        let classID = ObjectIdentifier(cls)
+        guard hookedContainerClasses.insert(classID).inserted else { return }
+
+        typealias SetFrameIMP = @convention(c) (AnyObject, Selector, NSRect) -> Void
+        typealias SetOriginIMP = @convention(c) (AnyObject, Selector, NSPoint) -> Void
+        typealias SetSizeIMP = @convention(c) (AnyObject, Selector, NSSize) -> Void
+        typealias LayoutIMP = @convention(c) (AnyObject, Selector) -> Void
+
+        let setFrameSel = #selector(setter: NSView.frame)
+        Self.hookMethod(on: cls, selector: setFrameSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetFrameIMP.self)
+            let block: @convention(block) (NSView, NSRect) -> Void = { view, rect in
+                guard Thread.isMainThread else { original(view, setFrameSel, rect); return }
+                let resolved = MainActor.assumeIsolated { () -> NSRect in
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let entry = lock.containerEntries[ObjectIdentifier(view)],
+                          lock.isActive(entry, for: view),
+                          let target = lock.targetContainerFrame(for: view, proposedWidth: rect.width, config: entry.config) else {
+                        return rect
+                    }
+                    return target
+                }
+                original(view, setFrameSel, resolved)
+            }
+            return block
+        }
+
+        let setOriginSel = #selector(NSView.setFrameOrigin(_:))
+        Self.hookMethod(on: cls, selector: setOriginSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetOriginIMP.self)
+            let block: @convention(block) (NSView, NSPoint) -> Void = { view, origin in
+                guard Thread.isMainThread else { original(view, setOriginSel, origin); return }
+                let resolved = MainActor.assumeIsolated { () -> NSPoint in
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let entry = lock.containerEntries[ObjectIdentifier(view)],
+                          lock.isActive(entry, for: view),
+                          let target = lock.targetContainerFrame(for: view, proposedWidth: view.frame.width, config: entry.config) else {
+                        return origin
+                    }
+                    return target.origin
+                }
+                original(view, setOriginSel, resolved)
+            }
+            return block
+        }
+
+        let setSizeSel = #selector(NSView.setFrameSize(_:))
+        Self.hookMethod(on: cls, selector: setSizeSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetSizeIMP.self)
+            let block: @convention(block) (NSView, NSSize) -> Void = { view, size in
+                guard Thread.isMainThread else { original(view, setSizeSel, size); return }
+                MainActor.assumeIsolated {
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let entry = lock.containerEntries[ObjectIdentifier(view)],
+                          lock.isActive(entry, for: view),
+                          let target = lock.targetContainerFrame(for: view, proposedWidth: size.width, config: entry.config) else {
+                        original(view, setSizeSel, size)
+                        return
+                    }
+                    original(view, setSizeSel, target.size)
+                    if abs(view.frame.origin.x - target.origin.x) > 0.5
+                        || abs(view.frame.origin.y - target.origin.y) > 0.5 {
+                        view.setFrameOrigin(target.origin)
+                    }
+                }
+            }
+            return block
+        }
+
+        let layoutSel = #selector(NSView.layout)
+        Self.hookMethod(on: cls, selector: layoutSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: LayoutIMP.self)
+            let block: @convention(block) (NSView) -> Void = { view in
+                original(view, layoutSel)
+                guard Thread.isMainThread else { return }
+                MainActor.assumeIsolated {
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let entry = lock.containerEntries[ObjectIdentifier(view)] else { return }
+                    lock.enforceLayout(for: entry)
+                }
+            }
+            return block
+        }
+    }
+
+    private func installTitlebarHooksIfNeeded(on cls: AnyClass) {
+        let classID = ObjectIdentifier(cls)
+        guard hookedTitlebarClasses.insert(classID).inserted else { return }
+
+        typealias SetFrameIMP = @convention(c) (AnyObject, Selector, NSRect) -> Void
+        typealias SetOriginIMP = @convention(c) (AnyObject, Selector, NSPoint) -> Void
+        typealias SetSizeIMP = @convention(c) (AnyObject, Selector, NSSize) -> Void
+        typealias LayoutIMP = @convention(c) (AnyObject, Selector) -> Void
+
+        let setFrameSel = #selector(setter: NSView.frame)
+        Self.hookMethod(on: cls, selector: setFrameSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetFrameIMP.self)
+            let block: @convention(block) (NSView, NSRect) -> Void = { view, rect in
+                guard Thread.isMainThread else { original(view, setFrameSel, rect); return }
+                let resolved = MainActor.assumeIsolated { () -> NSRect in
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let entry = lock.titlebarEntries[ObjectIdentifier(view)],
+                          lock.isActive(entry, for: view),
+                          let target = lock.targetTitlebarFrame(for: view, config: entry.config) else {
+                        return rect
+                    }
+                    return target
+                }
+                original(view, setFrameSel, resolved)
+            }
+            return block
+        }
+
+        let setOriginSel = #selector(NSView.setFrameOrigin(_:))
+        Self.hookMethod(on: cls, selector: setOriginSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetOriginIMP.self)
+            let block: @convention(block) (NSView, NSPoint) -> Void = { view, origin in
+                guard Thread.isMainThread else { original(view, setOriginSel, origin); return }
+                let resolved = MainActor.assumeIsolated { () -> NSPoint in
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let entry = lock.titlebarEntries[ObjectIdentifier(view)],
+                          lock.isActive(entry, for: view) else {
+                        return origin
+                    }
+                    return .zero
+                }
+                original(view, setOriginSel, resolved)
+            }
+            return block
+        }
+
+        let setSizeSel = #selector(NSView.setFrameSize(_:))
+        Self.hookMethod(on: cls, selector: setSizeSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetSizeIMP.self)
+            let block: @convention(block) (NSView, NSSize) -> Void = { view, size in
+                guard Thread.isMainThread else { original(view, setSizeSel, size); return }
+                let resolved = MainActor.assumeIsolated { () -> NSSize in
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let entry = lock.titlebarEntries[ObjectIdentifier(view)],
+                          lock.isActive(entry, for: view),
+                          let target = lock.targetTitlebarFrame(for: view, config: entry.config) else {
+                        return size
+                    }
+                    return NSSize(width: size.width > 0 ? size.width : target.width, height: target.height)
+                }
+                original(view, setSizeSel, resolved)
+            }
+            return block
+        }
+
+        let layoutSel = #selector(NSView.layout)
+        Self.hookMethod(on: cls, selector: layoutSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: LayoutIMP.self)
+            let block: @convention(block) (NSView) -> Void = { view in
+                original(view, layoutSel)
+                guard Thread.isMainThread else { return }
+                MainActor.assumeIsolated {
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let entry = lock.titlebarEntries[ObjectIdentifier(view)] else { return }
+                    lock.enforceLayout(for: entry)
+                }
+            }
+            return block
+        }
+    }
+
+    private func installButtonHooksIfNeeded(on cls: AnyClass) {
+        let classID = ObjectIdentifier(cls)
+        guard hookedButtonClasses.insert(classID).inserted else { return }
+
+        typealias SetFrameIMP = @convention(c) (AnyObject, Selector, NSRect) -> Void
+        typealias SetOriginIMP = @convention(c) (AnyObject, Selector, NSPoint) -> Void
+        typealias SetOriginIgnoreIMP = @convention(c) (AnyObject, Selector, NSPoint, ObjCBool) -> Void
+        typealias SetHiddenIMP = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
+
+        let setFrameSel = #selector(setter: NSView.frame)
+        Self.hookMethod(on: cls, selector: setFrameSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetFrameIMP.self)
+            let block: @convention(block) (NSView, NSRect) -> Void = { view, rect in
+                guard Thread.isMainThread else { original(view, setFrameSel, rect); return }
+                let resolved = MainActor.assumeIsolated { () -> NSRect in
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let binding = lock.buttonEntries[ObjectIdentifier(view)],
+                          lock.isActive(binding.entry, for: view),
+                          let origin = lock.targetButtonOrigin(for: view, index: binding.index, size: rect.size, entry: binding.entry) else {
+                        return rect
+                    }
+                    return NSRect(origin: origin, size: rect.size)
+                }
+                original(view, setFrameSel, resolved)
+            }
+            return block
+        }
+
+        let setOriginSel = #selector(NSView.setFrameOrigin(_:))
+        Self.hookMethod(on: cls, selector: setOriginSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetOriginIMP.self)
+            let block: @convention(block) (NSView, NSPoint) -> Void = { view, origin in
+                guard Thread.isMainThread else { original(view, setOriginSel, origin); return }
+                let resolved = MainActor.assumeIsolated { () -> NSPoint in
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let binding = lock.buttonEntries[ObjectIdentifier(view)],
+                          lock.isActive(binding.entry, for: view),
+                          let target = lock.targetButtonOrigin(for: view, index: binding.index, size: view.frame.size, entry: binding.entry) else {
+                        return origin
+                    }
+                    return target
+                }
+                original(view, setOriginSel, resolved)
+            }
+            return block
+        }
+
+        // `-[NSThemeFrame _updateButtonPositions]` calls `-[_NSThemeWidget setFrameOrigin:ignoreRentry:]`,
+        // which invokes `[super setFrameOrigin:]` (`NSView`) directly and bypasses `setFrameOrigin:`.
+        let setOriginIgnoreSel = NSSelectorFromString("setFrameOrigin:ignoreRentry:")
+        Self.hookMethod(on: cls, selector: setOriginIgnoreSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetOriginIgnoreIMP.self)
+            let block: @convention(block) (NSView, NSPoint, ObjCBool) -> Void = { view, origin, ignoreRentry in
+                guard Thread.isMainThread else { original(view, setOriginIgnoreSel, origin, ignoreRentry); return }
+                let resolved = MainActor.assumeIsolated { () -> NSPoint in
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let binding = lock.buttonEntries[ObjectIdentifier(view)],
+                          lock.isActive(binding.entry, for: view),
+                          let target = lock.targetButtonOrigin(for: view, index: binding.index, size: view.frame.size, entry: binding.entry) else {
+                        return origin
+                    }
+                    return target
+                }
+                original(view, setOriginIgnoreSel, resolved, ignoreRentry)
+            }
+            return block
+        }
+
+        let setHiddenSel = #selector(setter: NSView.isHidden)
+        Self.hookMethod(on: cls, selector: setHiddenSel) { originalIMP in
+            let original = unsafeBitCast(originalIMP, to: SetHiddenIMP.self)
+            let block: @convention(block) (NSView, ObjCBool) -> Void = { view, hidden in
+                guard Thread.isMainThread else { original(view, setHiddenSel, hidden); return }
+                let resolved = MainActor.assumeIsolated { () -> ObjCBool in
+                    guard hidden.boolValue else { return hidden }
+                    let lock = TrafficLightGeometryLock.shared
+                    guard let binding = lock.buttonEntries[ObjectIdentifier(view)],
+                          lock.isActive(binding.entry, for: view) else {
+                        return hidden
+                    }
+                    return ObjCBool(false)
+                }
+                original(view, setHiddenSel, resolved)
+            }
+            return block
+        }
+    }
+}
+
 // MARK: - Main window configurator
 
 /// Grabs the single main `NSWindow` once it exists and installs a close
@@ -1898,15 +2375,10 @@ private struct MainWindowConfigurator: NSViewRepresentable {
         private weak var forwardee: NSWindowDelegate?
         private weak var configurationHost: NSView?
         private var hasScheduledConfiguration = false
-        private var hasScheduledTrafficLightLayout = false
         private var isApplyingChrome = false
         private var isApplyingTrafficLights = false
         private var isApplyingTitle = false
         private var windowObservers: [NSObjectProtocol] = []
-        private var trafficLightObservers: [NSObjectProtocol] = []
-        private weak var observedTitlebarContainer: NSView?
-        private weak var observedTitlebarView: NSView?
-        private weak var observedCloseButton: NSButton?
         private var titleObservation: NSKeyValueObservation?
         private var trackCancellable: AnyCancellable?
         private var fullScreenUpdate: Task<Void, Never>?
@@ -1944,11 +2416,16 @@ private struct MainWindowConfigurator: NSViewRepresentable {
             let target = resolvedWindowTitle
             isApplyingTitle = true
             defer { isApplyingTitle = false }
+            var titleChanged = false
             if window.title != target {
                 window.title = target
+                titleChanged = true
             }
             if window.miniwindowTitle != target {
                 window.miniwindowTitle = target
+            }
+            if titleChanged && !showsNavigationBar {
+                applyTrafficLightLayout()
             }
         }
 
@@ -1986,67 +2463,15 @@ private struct MainWindowConfigurator: NSViewRepresentable {
             }
             if !showsNavigationBar && !fullScreen {
                 applyTrafficLightLayout()
-            } else {
-                clearTrafficLightObservers()
+            } else if showsNavigationBar {
+                unlockTrafficLightLayout()
                 window.contentView?.superview?.needsLayout = true
             }
         }
 
-        private func installTrafficLightObservers(
-            titlebarContainer: NSView,
-            titlebarView: NSView,
-            closeButton: NSButton
-        ) {
-            if observedTitlebarContainer === titlebarContainer,
-               observedTitlebarView === titlebarView,
-               observedCloseButton === closeButton,
-               !trafficLightObservers.isEmpty {
-                return
-            }
-            clearTrafficLightObservers()
-            observedTitlebarContainer = titlebarContainer
-            observedTitlebarView = titlebarView
-            observedCloseButton = closeButton
-
-            let center = NotificationCenter.default
-            for view: NSView in [titlebarContainer, titlebarView, closeButton] {
-                view.postsFrameChangedNotifications = true
-                trafficLightObservers.append(center.addObserver(
-                    forName: NSView.frameDidChangeNotification,
-                    object: view,
-                    queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        guard let self, !self.isApplyingTrafficLights else { return }
-                        self.applyTrafficLightLayout()
-                        if let window = self.window,
-                           !window.inLiveResize,
-                           !DesktopWindowResizeCoordinator.shared.isZooming(window) {
-                            self.scheduleTrafficLightLayout()
-                        }
-                    }
-                })
-            }
-        }
-
-        func scheduleTrafficLightLayout() {
-            guard !hasScheduledTrafficLightLayout else { return }
-            hasScheduledTrafficLightLayout = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.hasScheduledTrafficLightLayout = false
-                self.applyTrafficLightLayout()
-            }
-        }
-
-        private func clearTrafficLightObservers() {
-            for observer in trafficLightObservers {
-                NotificationCenter.default.removeObserver(observer)
-            }
-            trafficLightObservers.removeAll()
-            observedTitlebarContainer = nil
-            observedTitlebarView = nil
-            observedCloseButton = nil
+        private func unlockTrafficLightLayout() {
+            guard let window else { return }
+            TrafficLightGeometryLock.shared.unlock(window: window)
         }
 
         func applyTrafficLightLayoutIfNeeded() {
@@ -2057,16 +2482,30 @@ private struct MainWindowConfigurator: NSViewRepresentable {
         private func applyTrafficLightLayout(forceTrackingAreaUpdate: Bool = false) {
             guard !isApplyingTrafficLights, let window else { return }
             let fullScreen = window.styleMask.contains(.fullScreen)
-            guard !showsNavigationBar, !fullScreen else { return }
+            guard !showsNavigationBar else {
+                TrafficLightGeometryLock.shared.unlock(window: window)
+                return
+            }
+            guard !fullScreen else { return }
             guard let closeButton = window.standardWindowButton(.closeButton),
                   let titlebarView = closeButton.superview,
                   let titlebarContainer = titlebarView.superview,
                   let themeFrame = titlebarContainer.superview else { return }
+            let miniaturizeButton = window.standardWindowButton(.miniaturizeButton)
+            let zoomButton = window.standardWindowButton(.zoomButton)
+            let buttons = [closeButton, miniaturizeButton, zoomButton].compactMap { $0 }
 
-            installTrafficLightObservers(
+            TrafficLightGeometryLock.shared.lock(
+                window: window,
                 titlebarContainer: titlebarContainer,
                 titlebarView: titlebarView,
-                closeButton: closeButton
+                buttons: buttons,
+                config: .init(
+                    titlebarHeight: Self.wideTitlebarHeight,
+                    centerY: Self.wideTrafficLightCenterY,
+                    leadingX: Self.wideTrafficLightLeadingX,
+                    spacing: Self.wideTrafficLightSpacing
+                )
             )
 
             isApplyingTrafficLights = true
@@ -2084,26 +2523,27 @@ private struct MainWindowConfigurator: NSViewRepresentable {
                 width: themeFrame.bounds.width,
                 height: targetHeight
             )
-            if abs(titlebarContainer.frame.minY - targetContainerFrame.minY) > 0.5
+            if abs(titlebarContainer.frame.minX - targetContainerFrame.minX) > 0.5
+                || abs(titlebarContainer.frame.minY - targetContainerFrame.minY) > 0.5
                 || abs(titlebarContainer.frame.height - targetContainerFrame.height) > 0.5
                 || abs(titlebarContainer.frame.width - targetContainerFrame.width) > 0.5 {
                 titlebarContainer.frame = targetContainerFrame
                 changed = true
             }
             let targetTitlebarBounds = titlebarContainer.bounds
-            if abs(titlebarView.frame.minY - targetTitlebarBounds.minY) > 0.5
+            if abs(titlebarView.frame.minX - targetTitlebarBounds.minX) > 0.5
+                || abs(titlebarView.frame.minY - targetTitlebarBounds.minY) > 0.5
                 || abs(titlebarView.frame.height - targetTitlebarBounds.height) > 0.5
                 || abs(titlebarView.frame.width - targetTitlebarBounds.width) > 0.5 {
                 titlebarView.frame = targetTitlebarBounds
                 changed = true
             }
 
-            let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
-            let buttons = buttonTypes.compactMap { window.standardWindowButton($0) }
             let titlebarHeight = titlebarView.bounds.height
             guard titlebarHeight >= targetHeight - 0.5 else { return }
 
             for (index, button) in buttons.enumerated() {
+                if button.isHidden { button.isHidden = false }
                 let buttonSize = button.frame.size
                 guard buttonSize.width > 0, buttonSize.height > 0 else { continue }
                 let x = Self.wideTrafficLightLeadingX + CGFloat(index) * Self.wideTrafficLightSpacing
@@ -2182,7 +2622,7 @@ private struct MainWindowConfigurator: NSViewRepresentable {
             trackCancellable = nil
             for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
             windowObservers.removeAll()
-            clearTrafficLightObservers()
+            unlockTrafficLightLayout()
             if let titlebarMouseMonitor { NSEvent.removeMonitor(titlebarMouseMonitor) }
             titlebarMouseMonitor = nil
             memoryPressureSource?.cancel()
@@ -2383,23 +2823,8 @@ private struct MainWindowConfigurator: NSViewRepresentable {
                         guard let self, let window, self.window === window else { return }
                         self.refreshWindowVisibility()
                         if name == NSWindow.didDeminiaturizeNotification {
-                            self.applyTrafficLightLayout()
+                            self.applyTrafficLightLayout(forceTrackingAreaUpdate: true)
                         }
-                    }
-                })
-            }
-            for name in [
-                NSWindow.didBecomeKeyNotification,
-                NSWindow.didResignKeyNotification
-            ] {
-                windowObservers.append(center.addObserver(
-                    forName: name,
-                    object: window,
-                    queue: .main
-                ) { [weak self, weak window] _ in
-                    MainActor.assumeIsolated {
-                        guard let self, let window, self.window === window else { return }
-                        self.applyTrafficLightLayout()
                     }
                 })
             }

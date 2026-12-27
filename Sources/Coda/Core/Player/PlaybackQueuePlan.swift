@@ -27,6 +27,21 @@ enum PlaySource: Codable, Equatable {
         guard case .qishuiFeed(_, let playlistID) = self else { return self }
         return .qishuiFeed(feed, playlistID: playlistID)
     }
+
+    /// Whether two sources refer to the same collection, ignoring Qishui feed pagination state.
+    func matches(_ other: PlaySource) -> Bool {
+        if self == other { return true }
+        switch (self, other) {
+        case (.qishuiFeed(_, let lhs), .qishuiFeed(_, let rhs)):
+            return lhs != nil && lhs == rhs
+        case (.playlist(let lhs), .qishuiFeed(_, let rhs)):
+            return rhs == lhs
+        case (.qishuiFeed(_, let lhs), .playlist(let rhs)):
+            return lhs == rhs
+        default:
+            return false
+        }
+    }
 }
 
 extension PlayContext {

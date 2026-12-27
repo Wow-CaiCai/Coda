@@ -90,11 +90,25 @@ enum AudioQualityCheck {
         return localTier(url: url, bitrate: nil, fallback: tier)?.rawValue ?? reported
     }
 
+    static func localLevelAsync(url: URL, reported: String?) async -> String? {
+        guard let reported, let tier = AudioQuality(rawValue: reported),
+              [.lossless, .hires].contains(tier) else { return reported }
+        return await Task.detached(priority: .userInitiated) {
+            localTier(url: url, bitrate: nil, fallback: tier)?.rawValue ?? reported
+        }.value
+    }
+
     static func localBitrate(url: URL) -> Int? {
         var file: AudioFileID?
         guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &file) == noErr, let file else { return nil }
         defer { AudioFileClose(file) }
         return bitrate(of: file)
+    }
+
+    static func localBitrateAsync(url: URL) async -> Int? {
+        await Task.detached(priority: .userInitiated) {
+            localBitrate(url: url)
+        }.value
     }
 
     private static func bitrate(of file: AudioFileID) -> Int? {

@@ -36,9 +36,6 @@ final class MeteredDownloadCenter: ObservableObject {
     @Published var notice: DownloadNoticePrompt?
     @Published var removalPrompt: CollectionDownloadRemovalPrompt?
     @Published var sourceRequest: DownloadSourceRequest?
-    /// 音源优选 for the song that is playing; hosted here with the other
-    /// presentations menus cannot hold.
-    @Published var playbackSourceRequest: DownloadSourceRequest?
 
     private let defaults: UserDefaults
     private init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -91,13 +88,6 @@ final class MeteredDownloadCenter: ObservableObject {
         sourceRequest = nil
         presentAfterMenuDismiss {
             self.sourceRequest = DownloadSourceRequest(track: track)
-        }
-    }
-
-    func choosePlaybackSource(for track: Track) {
-        playbackSourceRequest = nil
-        presentAfterMenuDismiss {
-            self.playbackSourceRequest = DownloadSourceRequest(track: track)
         }
     }
 
@@ -181,13 +171,6 @@ private struct MeteredDownloadAlertHost: View {
                 DownloadSourcePicker(track: request.track)
                     .modifier(FollowsAppAppearance())
             }
-            .background(Color.clear.sheet(item: Binding(get: { enabled ? center.playbackSourceRequest : nil }, set: {
-                if enabled, $0 == nil { center.playbackSourceRequest = nil }
-            })) { request in
-                PlaybackSourcePicker(track: request.track)
-                    .environmentObject(PlayerService.shared)
-                    .modifier(FollowsAppAppearance())
-            })
     }
 
     private var title: String {

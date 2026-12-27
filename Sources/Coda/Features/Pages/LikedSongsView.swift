@@ -198,22 +198,20 @@ struct LikedSongsView: View {
                 )
             }
         }
-        #if os(iOS)
-        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, trackLayout.phoneLayout.isEnabled)
-        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
-        #endif
         .environment(\.trackVersions, derived.versions)
-        .loadingCrossfade(isLoading)
-        .phoneCoverFlow(title: String(localized: "我喜欢的音乐"), tracks: queue, isLoading: isLoading, cover: nil,
-                        source: single.map { .playlist($0.summary.id) } ?? .none,
-                        context: single.map { .playlist(id: $0.summary.id, name: $0.summary.name) })
-        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
-        .musicLibraryNavigationTitle(String(localized: "我喜欢的音乐"), enabled: trackLayout.usesPanel)
+        .modifier(SongCollectionPageChrome(
+            title: String(localized: "我喜欢的音乐"),
+            artworkURL: tracks.first?.album.picUrl,
+            usesPhoneHeader: trackLayout.phoneLayout.isEnabled,
+            isLoading: isLoading,
+            coverFlowTracks: queue,
+            playSource: single.map { .playlist($0.summary.id) } ?? .none,
+            playContext: single.map { .playlist(id: $0.summary.id, name: $0.summary.name) },
+            navigationTitleEnabled: trackLayout.usesPanel,
+            showSearch: $showSearch,
+            filter: $filter
+        ))
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .scrollDismissesKeyboard(.interactively)
-        .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
         .toolbar {
             if trackLayout.phoneLayout.isEnabled && !(isLoading && provider == nil) {
                 ToolbarItem(placement: .topBarTrailing) {

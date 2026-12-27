@@ -229,12 +229,6 @@ private struct LegacyIPadKeyboardObserver: UIViewRepresentable {
     }
 }
 
-struct IPadSplitStyle: ViewModifier {
-    func body(content: Content) -> some View {
-        content.navigationSplitViewStyle(.balanced)
-    }
-}
-
 /// Before iOS 18 the player is presented by UIKit rather than `fullScreenCover`.
 /// A full-screen cover takes the page underneath out of the window once it is
 /// up, so dragging the player down showed a black window, and the page was put

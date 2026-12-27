@@ -1,19 +1,5 @@
 import SwiftUI
 
-/// Window-owned chrome delegates all content and sizing to the shared dock.
-#if os(macOS)
-struct PlayerBar: View {
-    var body: some View {
-        DockedPlayerBar()
-            .modifier(DesktopFloatingSurface())
-            .modifier(NowPlayingZoomSourceReporter(cornerRadius: 26))
-            .padding(.horizontal, Theme.Layout.playerBarHorizontalMargin)
-            .padding(.bottom, Theme.Layout.playerBarBottomMargin)
-    }
-}
-
-#endif
-
 /// Apple Music-inspired adaptive center player capsule inside `LandscapeChromeBar`
 /// for Mac and iPad wide windows:
 /// - Left: Shuffle / Previous / Play-Pause / Next / Repeat transport cluster
@@ -631,150 +617,6 @@ private struct AppleMusicCapsuleScrubber: View {
     }
 }
 
-/// One row on Mac and iPad, fitted to the space remaining beside the sidebar.
-private struct DockedPlayerBar: View {
-    @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
-
-    var body: some View {
-        GeometryReader { proxy in
-            let showsProgress = proxy.size.width >= Theme.Layout.playerBarProgressMinimumWidth
-            HStack(spacing: Theme.Spacing.component) {
-                trackSummary
-                    .frame(maxWidth: showsProgress ? 180 : .infinity, alignment: .leading)
-                if showsProgress {
-                    ScrubberLane()
-                        .frame(minWidth: 140, maxWidth: .infinity)
-                        .disabled(!player.hasCurrentTrack)
-                        .opacity(player.hasCurrentTrack ? 1 : 0.4)
-                }
-                controls(showsPanelControls: proxy.size.width >= 640)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .padding(.horizontal, 16)
-            .frame(width: proxy.size.width, height: Theme.Layout.playerBarHeight)
-        }
-        .frame(height: Theme.Layout.playerBarHeight)
-        .accessibilityElement(children: .contain)
-    }
-
-    private var trackSummary: some View {
-        Button {
-            guard player.hasCurrentTrack else { return }
-            #if os(iOS)
-            if #available(iOS 18.0, *) {
-                player.showNowPlaying = true
-            } else {
-                withAnimation(AppAnimation.smooth) { player.showNowPlaying = true }
-            }
-            #else
-            withAnimation(AppAnimation.smooth) { player.showNowPlaying = true }
-            #endif
-        } label: {
-            HStack(spacing: Theme.Spacing.control) {
-                CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
-                    .modifier(PlayerArtworkFrame(size: 40, style: .dock))
-                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                    Text(player.currentTrack?.name ?? String(localized: "未在播放"))
-                        .font(Theme.Typography.trackTitle)
-                        .frame(height: 18)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(player.currentTrack?.artistNames ?? "Coda")
-                        .font(Theme.Typography.secondary)
-                        .frame(height: 16)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("打开完整播放器")
-        .accessibilityIdentifier("iPadOpenNowPlaying")
-    }
-
-    private func controls(showsPanelControls: Bool) -> some View {
-        HStack(spacing: 0) {
-            favoriteButton
-            PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 24,
-                                  width: 44, tint: .primary, height: 44,
-                                  disabled: player.isFMMode, action: player.previous)
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
-                                  size: 26, width: 44, tint: .primary, height: 44,
-                                  action: player.togglePlayPause)
-                .accessibilityIdentifier("iPadPlayPauseButton")
-            PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 24,
-                                  width: 44, tint: .primary, height: 44, action: player.next)
-            CurrentPlaybackDeviceButton(showsName: false, tint: .primary)
-            #if os(macOS)
-            VolumeControl(controlWidth: 44)
-            if showsPanelControls {
-                PlayerTransportButton(icon: "quote.bubble", label: "歌词", size: 19,
-                                      width: 44, tint: .primary, height: 44,
-                                      active: player.activePanel == .lyrics) {
-                    player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
-                }
-                PlayerTransportButton(icon: "inset.filled.bottomthird.square", label: "桌面歌词", size: 19,
-                                      width: 44, tint: .primary, height: 44,
-                                      active: settings.showDesktopLyrics) {
-                    settings.showDesktopLyrics.toggle()
-                }
-                .help(settings.showDesktopLyrics && settings.desktopLyricsLocked
-                      ? "桌面歌词（已锁定，右键可解锁）"
-                      : "桌面歌词")
-                .contextMenu {
-                    if settings.showDesktopLyrics {
-                        Button {
-                            settings.desktopLyricsLocked.toggle()
-                        } label: {
-                            Label(
-                                settings.desktopLyricsLocked ? "解锁桌面歌词" : "锁定桌面歌词",
-                                systemImage: settings.desktopLyricsLocked ? "lock.open" : "lock"
-                            )
-                        }
-                        Button {
-                            settings.showDesktopLyrics = false
-                        } label: {
-                            Label("关闭桌面歌词", systemImage: "xmark")
-                        }
-                    } else {
-                        Button {
-                            settings.showDesktopLyrics = true
-                        } label: {
-                            Label("显示桌面歌词", systemImage: "inset.filled.bottomthird.square")
-                        }
-                    }
-                }
-                PlayerTransportButton(icon: "list.bullet", label: "播放列表", size: 19,
-                                      width: 44, tint: .primary, height: 44,
-                                      active: player.activePanel == .queue, disabled: player.isFMMode) {
-                    player.activePanel = player.activePanel == .queue ? nil : .queue
-                }
-            }
-            #endif
-            if let track = player.currentTrack {
-                NowPlayingTrackMoreMenu(track: track, tint: .primary,
-                                        accessibilityID: "iPadDockMoreMenu", showsLyricsAdjustment: false,
-                                        showsPlaybackControls: true, showsPlaybackPanels: !showsPanelControls)
-            } else {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 22, weight: .medium))
-                    .frame(width: 44, height: 44)
-                    .accessibilityHidden(true)
-            }
-        }
-        .disabled(!player.hasCurrentTrack)
-        .opacity(player.hasCurrentTrack ? 1 : 0.4)
-    }
-
-    private var favoriteButton: some View {
-        PlayerFavoriteButton(track: player.currentTrack, size: 22, side: 44)
-    }
-}
-
 // MARK: - Icon button
 #if os(macOS)
 
@@ -955,16 +797,6 @@ struct LikeButton: View {
     }
 }
 
-// MARK: - Scrubber
-
-/// Reuse the detail player's rail, time layout and seek handling on the dock.
-struct ScrubberLane: View {
-    var body: some View {
-        NowPlayingScrubber(showsRemainingTime: true, tint: .primary, showsQualityControl: false, alignsWithTrackSummary: true)
-            .frame(maxWidth: 460)
-    }
-}
-
 /// The system-volume adapter supplies its observed level on iOS.
 struct PlayerVolumeIcon: View {
     let volume: Double
@@ -1066,58 +898,6 @@ struct VolumeSlider: View {
     }
 
 }
-
-#if os(iOS)
-/// Align the window-owned dock with the detail column without making the
-/// navigation hierarchy observe every split-view geometry update.
-struct IPadMainColumnPlayerBar: View {
-    @ObservedObject var geometry: MainColumnGeometry
-
-    var body: some View {
-        Group {
-            // A zero-width proposal still lets the fixed-size transport
-            // buttons draw outside the window during the first scene layout.
-            if geometry.layout.width > 0 {
-                IPadDockedPlayerBar()
-                    // Preserve artwork and native controls across rotation;
-                    // changing identity on every width update flashes the dock.
-                    .transaction { $0.animation = nil }
-                    .padding(.horizontal, Theme.Layout.iPadPlayerBarHorizontalMargin)
-                    .padding(.bottom, Theme.Layout.iPadPlayerBarBottomMargin)
-                    .frame(width: geometry.layout.width)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-        }
-    }
-}
-
-/// Same shape and contrast rules on supported iPadOS versions; the OS only
-/// changes the material implementation.
-struct IPadFloatingSurface: ViewModifier {
-    var isZoomSource = false
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.Layout.iPadChromeCornerRadius, style: .continuous)
-        // Sidebar, back button and dock all float over the page.
-        content
-            .blocksTouchPassThrough(in: shape)
-            .modifier(FloatingGlassSurface(shape: shape, isZoomSource: isZoomSource))
-    }
-}
-
-/// A floating playback surface shared by all iPad destinations.
-struct IPadDockedPlayerBar: View {
-    @Environment(\.nowPlayingTransitionNamespace) private var transitionNamespace
-
-    var body: some View {
-        DockedPlayerBar()
-            .modifier(IPadFloatingSurface(isZoomSource: transitionNamespace != nil))
-            .nowPlayingTransitionSource(in: transitionNamespace)
-            .accessibilityIdentifier("iPadPlayerDock")
-    }
-}
-
-#endif
 
 /// One transport row for iPhone and iPad, in either orientation.
 struct PlayerTransportControls: View {

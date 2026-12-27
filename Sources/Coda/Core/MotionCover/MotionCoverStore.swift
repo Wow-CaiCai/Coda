@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Motion covers on disk, and what is known about the albums that have none.
 /// Lookups run in the background; until one succeeds the still cover shows.
@@ -34,6 +35,8 @@ final class MotionCoverStore {
     private var artistLogos: [String: URL?] = [:]
     private var inflightArtistLogos: [String: Task<URL?, Never>] = [:]
     private var generation = 0
+    private let ioGeneration = OSAllocatedUnfairLock(initialState: 0)
+    private let ioQueue = DispatchQueue(label: "wow.caicai.coda.motion-cover-io", qos: .utility)
 
     init(
         directory: URL = CodaPaths.motionCovers,
@@ -124,6 +127,7 @@ final class MotionCoverStore {
         inflightArtistLogos[key] = task
         defer { if inflightArtistLogos[key] == task { inflightArtistLogos[key] = nil } }
         let result = await task.value
+        if artistLogos.count >= 500 { artistLogos.removeAll(keepingCapacity: true) }
         artistLogos[key] = result
         return result
     }
@@ -171,7 +175,10 @@ final class MotionCoverStore {
                          allowsCellular: Bool,
                          lookup: @escaping @Sendable () async throws -> MotionCoverMatcher.Outcome) async -> URL? {
         if let url = cachedFile(forKey: cacheKey) {
-            try? FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
+            let timestamp = now()
+            ioQueue.async {
+                try? FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: url.path)
+            }
             return url
         }
         // Data Saver skips new network lookups/downloads on cellular (including VPN over cellular)
@@ -233,12 +240,14 @@ final class MotionCoverStore {
             }
             // Cleared meanwhile: leave nothing behind.
             guard generation == started else {
-                try? FileManager.default.removeItem(at: url)
+                ioQueue.async { try? FileManager.default.removeItem(at: url) }
                 return nil
             }
             entries[cacheKey] = Entry(file: name, matched: true, checkedAt: now())
-            trim(keeping: name)
-            save()
+            await trim(keeping: name, expectedGeneration: started)
+            guard generation == started else { return nil }
+            await save(expectedGeneration: started)
+            guard generation == started else { return nil }
             RunLog.info(.playback, "已匹配动态封面（\(logLabel) \(mediaID)）")
             return url
         case .noVideo:
@@ -248,7 +257,7 @@ final class MotionCoverStore {
             guard generation == started else { return nil }
             entries[unmatchedKey] = Entry(file: nil, matched: false, checkedAt: now())
         }
-        save()
+        await save(expectedGeneration: started)
         return nil
     }
 
@@ -259,33 +268,83 @@ final class MotionCoverStore {
 
     func clear() {
         generation += 1
+        let nextGeneration = generation
+        ioGeneration.withLock { $0 = nextGeneration }
         entries = [:]
         failures = [:]
         artistLogos = [:]
         inflightArtistLogos.values.forEach { $0.cancel() }
         inflightArtistLogos = [:]
-        try? FileManager.default.removeItem(at: directory)
+        // Atomically rename the directory out of the way in O(1) so immediate
+        // follow-up downloads cannot race with background deletion.
+        let trash = directory.deletingLastPathComponent()
+            .appendingPathComponent(".\(directory.lastPathComponent)-trash-\(UUID().uuidString)", isDirectory: true)
+        if FileManager.default.fileExists(atPath: directory.path) {
+            do {
+                try FileManager.default.moveItem(at: directory, to: trash)
+                ioQueue.async { try? FileManager.default.removeItem(at: trash) }
+            } catch {
+                // Fall back to synchronous removal so a subsequent download cannot race
+                // with a deferred directory deletion on `ioQueue`.
+                try? FileManager.default.removeItem(at: directory)
+            }
+        }
     }
 
-    private func save() {
+    private func save(expectedGeneration: Int) async {
+        guard generation == expectedGeneration else { return }
         entries = entries.filter { $0.value.file != nil || isCurrent($0.value) }
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(entries).write(to: Self.index(in: directory), options: .atomic)
+        let snapshot = entries
+        let dir = directory
+        let indexURL = Self.index(in: dir)
+        let ioGen = ioGeneration
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            ioQueue.async {
+                guard ioGen.withLock({ $0 == expectedGeneration }) else {
+                    continuation.resume()
+                    return
+                }
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? JSONEncoder().encode(snapshot).write(to: indexURL, options: .atomic)
+                continuation.resume()
+            }
+        }
     }
 
     /// Drops the videos unused for longest once the folder outgrows its limit.
-    private func trim(keeping current: String) {
-        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
-        let files = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))) ?? [])
-            .filter { $0.pathExtension == "mp4" }
-            .compactMap { url in (try? url.resourceValues(forKeys: keys)).map {
-                (url: url, size: Int64($0.fileSize ?? 0), used: $0.contentModificationDate ?? .distantPast)
-            } }
-        var total = files.reduce(0) { $0 + $1.size }
-        for file in files.sorted(by: { $0.used < $1.used }) where total > Self.maximumBytes && file.url.lastPathComponent != current {
-            try? FileManager.default.removeItem(at: file.url)
-            entries = entries.filter { $0.value.file != file.url.lastPathComponent }
-            total -= file.size
+    private func trim(keeping current: String, expectedGeneration: Int) async {
+        guard generation == expectedGeneration else { return }
+        let dir = directory
+        let ioGen = ioGeneration
+        let removedNames: Set<String> = await withCheckedContinuation { continuation in
+            ioQueue.async {
+                guard ioGen.withLock({ $0 == expectedGeneration }) else {
+                    continuation.resume(returning: [])
+                    return
+                }
+                let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+                let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))) ?? [])
+                    .filter { $0.pathExtension == "mp4" }
+                    .compactMap { url in (try? url.resourceValues(forKeys: keys)).map {
+                        (url: url, size: Int64($0.fileSize ?? 0), used: $0.contentModificationDate ?? .distantPast)
+                    } }
+                var total = files.reduce(0) { $0 + $1.size }
+                var removed: Set<String> = []
+                for file in files.sorted(by: { $0.used < $1.used }) where total > Self.maximumBytes && file.url.lastPathComponent != current {
+                    guard ioGen.withLock({ $0 == expectedGeneration }) else { break }
+                    try? FileManager.default.removeItem(at: file.url)
+                    removed.insert(file.url.lastPathComponent)
+                    total -= file.size
+                }
+                continuation.resume(returning: removed)
+            }
+        }
+        guard generation == expectedGeneration else { return }
+        if !removedNames.isEmpty {
+            entries = entries.filter { entry in
+                guard let file = entry.value.file else { return true }
+                return !removedNames.contains(file)
+            }
         }
     }
 }

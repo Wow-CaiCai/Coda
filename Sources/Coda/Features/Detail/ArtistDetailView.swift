@@ -646,24 +646,24 @@ private struct ArtistLatestReleaseCard: View {
                                                 style: .continuous))
                     .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
                     if !releaseDateText.isEmpty {
                         Text(releaseDateText)
-                            .font(.subheadline)
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                             .detailVibrantSecondary()
                             .lineLimit(1)
                     }
 
                     Text(album.name)
-                        .font(.headline.weight(.bold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
                     if displayedTrackCount > 0 {
                         Text(String(localized: "\(displayedTrackCount) 首歌曲"))
-                            .font(.subheadline)
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                             .detailVibrantSecondary()
                             .lineLimit(1)
@@ -719,14 +719,14 @@ private struct ArtistLatestReleaseCardSkeleton: View {
                 .frame(width: ArtistLatestReleaseMetrics.artworkSize,
                        height: ArtistLatestReleaseMetrics.artworkSize)
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 SkeletonView(cornerRadius: 4)
-                    .frame(width: 96, height: 14)
+                    .frame(width: 96, height: 12)
                 SkeletonView(cornerRadius: 4)
                     .frame(maxWidth: 168)
-                    .frame(height: 18)
+                    .frame(height: 16)
                 SkeletonView(cornerRadius: 4)
-                    .frame(width: 72, height: 14)
+                    .frame(width: 72, height: 12)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

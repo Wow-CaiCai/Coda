@@ -552,6 +552,7 @@ struct PlaylistDetailHero<Actions: View>: View {
                         maxBlurRadius: 5,
                         rampStart: 0.0,
                         rampEnd: 0.90,
+                        maxBackdropScale: 2.0,
                         isActive: blurActive
                     )
                     .frame(width: width, height: height * 0.40)
@@ -596,6 +597,7 @@ struct PlaylistDetailHero<Actions: View>: View {
                             maxBlurRadius: 5,
                             rampStart: 0.0,
                             rampEnd: 0.90,
+                            maxBackdropScale: 1.5,
                             isActive: blurActive
                         )
                         .frame(width: width, height: bottomCurtainHeight)
@@ -863,17 +865,37 @@ private struct IPadDetailHeader<Actions: View>: View {
 }
 
 private enum FullBleedHeroMaskStops {
+    /// Generates a C2-continuous smootherstep alpha dissolve so high-contrast
+    /// covers (e.g. white artwork over darkened Dark Mode tints) fade out with
+    /// zero slope discontinuity (no Mach band / hard seam) at either end.
+    private static func smootherstepDissolve(
+        from start: CGFloat,
+        to end: CGFloat,
+        steps: Int = 12
+    ) -> [Gradient.Stop] {
+        var stops: [Gradient.Stop] = [
+            .init(color: .black, location: 0.0),
+            .init(color: .black, location: start)
+        ]
+        let span = end - start
+        for step in 1...steps {
+            let t = Double(step) / Double(steps)
+            let location = start + span * CGFloat(t)
+            if step == steps {
+                stops.append(.init(color: .clear, location: location))
+            } else {
+                let smooth = t * t * t * (t * (6 * t - 15) + 10)
+                stops.append(.init(color: .black.opacity(1 - smooth), location: location))
+            }
+        }
+        return stops
+    }
+
     /// Direct dissolve into the solid page tint without a mirrored blurred backdrop.
-    static let cleanTintDissolve: [Gradient.Stop] = [
-        .init(color: .black, location: 0.0),
-        .init(color: .black, location: 0.58),
-        .init(color: .black.opacity(0.82), location: 0.70),
-        .init(color: .black.opacity(0.28), location: 0.85),
-        .init(color: .clear, location: 0.97)
-    ]
+    static let cleanTintDissolve: [Gradient.Stop] = smootherstepDissolve(from: 0.50, to: 0.99)
 
     /// Artist motion cover dissolve: folds the resting bottom readability scrim
-    /// and seamless fade into a pure alpha curve reaching clear by 97% so the
+    /// and seamless fade into a pure alpha curve reaching clear by 98% so the
     /// live animated `DetailArtworkBackground` shows through with zero edge.
     static let artistMotionDissolve: [Gradient.Stop] = [
         .init(color: .black, location: 0.0),
@@ -883,7 +905,8 @@ private enum FullBleedHeroMaskStops {
         .init(color: .black.opacity(0.52), location: 0.84),
         .init(color: .black.opacity(0.28), location: 0.89),
         .init(color: .black.opacity(0.10), location: 0.93),
-        .init(color: .clear, location: 0.97)
+        .init(color: .black.opacity(0.025), location: 0.96),
+        .init(color: .clear, location: 0.98)
     ]
 
     /// Album motion cover dissolve: matches the album fade while leaving a clean
@@ -1287,57 +1310,112 @@ private struct HeroProgressiveBlurView: UIViewRepresentable {
     /// Normalized vertical range (`0...1`) over which blur ramps from 0 to `maxBlurRadius`.
     var rampStart: CGFloat = 0.0
     var rampEnd: CGFloat = 0.285
+    /// Cap for `CABackdropLayer.scale` (e.g. `2.0` for static artwork, `1.5` for live video).
+    var maxBackdropScale: CGFloat = 2.0
     /// Set to `false` when off-screen or occluded so Core Animation skips backdrop capture.
     var isActive: Bool = true
     /// Set to `false` if building strictly with public UIKit APIs.
     var allowsVariableBlurFilter: Bool = true
 
-    func makeUIView(context: Context) -> ProgressiveBlurHostView {
-        ProgressiveBlurHostView(
-            maxBlurRadius: maxBlurRadius,
+    private var configuration: HeroBackdropBlurConfiguration {
+        .progressive(
+            maxRadius: maxBlurRadius,
             rampStart: rampStart,
             rampEnd: rampEnd,
-            isActive: isActive,
-            allowsVariableBlurFilter: allowsVariableBlurFilter
+            maxBackdropScale: maxBackdropScale,
+            allowsPrivateFilter: allowsVariableBlurFilter
         )
     }
 
-    func updateUIView(_ uiView: ProgressiveBlurHostView, context: Context) {
-        uiView.configure(
-            maxBlurRadius: maxBlurRadius,
-            rampStart: rampStart,
-            rampEnd: rampEnd,
-            isActive: isActive,
-            allowsVariableBlurFilter: allowsVariableBlurFilter
-        )
+    func makeUIView(context: Context) -> HeroBackdropBlurHostView {
+        HeroBackdropBlurHostView(configuration: configuration, isActive: isActive)
     }
 
-    static func dismantleUIView(_ uiView: ProgressiveBlurHostView, coordinator: Void) {
+    func updateUIView(_ uiView: HeroBackdropBlurHostView, context: Context) {
+        uiView.configure(configuration, isActive: isActive)
+    }
+
+    static func dismantleUIView(_ uiView: HeroBackdropBlurHostView, coordinator: Void) {
         uiView.dismantle()
     }
 }
 
-private final class ProgressiveBlurHostView: UIView {
-    private var maxBlurRadius: CGFloat
-    private var rampStart: CGFloat
-    private var rampEnd: CGFloat
-    private var allowsVariableBlurFilter: Bool
+/// Whole-hero uniform live blur driven by scroll progress after passing nearly half the cover.
+/// Inactive (`isHidden = true`) at rest for zero backdrop overdraw; uses Core Animation's
+/// `variableBlur`/`gaussianBlur` backdrop filter at up to 1.25x scale with a low-radius
+/// alpha fade-in (eliminating onset pixelation while cutting large-radius GPU cost), with a
+/// public `UIBlurEffect` fallback.
+private struct HeroUniformBlurView: UIViewRepresentable {
+    var blurRadius: CGFloat
+    var maxBlurRadius: CGFloat = 25
+    var isActive: Bool = false
 
-    private var variableEffectView: VariableBlurVisualEffectView?
+    private var configuration: HeroBackdropBlurConfiguration {
+        .uniform(radius: blurRadius, maxRadius: maxBlurRadius)
+    }
+
+    func makeUIView(context: Context) -> HeroBackdropBlurHostView {
+        HeroBackdropBlurHostView(configuration: configuration, isActive: isActive)
+    }
+
+    func updateUIView(_ uiView: HeroBackdropBlurHostView, context: Context) {
+        uiView.configure(configuration, isActive: isActive)
+    }
+
+    static func dismantleUIView(_ uiView: HeroBackdropBlurHostView, coordinator: Void) {
+        uiView.dismantle()
+    }
+}
+
+private enum HeroBackdropBlurConfiguration: Equatable {
+    case progressive(
+        maxRadius: CGFloat,
+        rampStart: CGFloat,
+        rampEnd: CGFloat,
+        maxBackdropScale: CGFloat,
+        allowsPrivateFilter: Bool
+    )
+    case uniform(radius: CGFloat, maxRadius: CGFloat)
+
+    var allowsPrivateFilter: Bool {
+        switch self {
+        case .progressive(_, _, _, _, let allows): return allows
+        case .uniform: return true
+        }
+    }
+
+    var maxBackdropScale: CGFloat {
+        switch self {
+        case .progressive(_, _, _, let scale, _): return scale
+        case .uniform: return 1.25
+        }
+    }
+
+    /// Fades the uniform private backdrop layer in over `0...2.5pt` so the 1.25x
+    /// downsampled capture never pops visibly when scrolling begins.
+    var privateEffectAlpha: CGFloat {
+        switch self {
+        case .progressive:
+            return 1
+        case .uniform(let radius, _):
+            return min(1, max(0, radius / 2.5))
+        }
+    }
+
+    var uniformFallbackFraction: CGFloat {
+        guard case .uniform(let radius, let maxRadius) = self, maxRadius > 0 else { return 0 }
+        return min(1, max(0, radius / maxRadius)) * 0.85
+    }
+}
+
+private final class HeroBackdropBlurHostView: UIView {
+    private var configuration: HeroBackdropBlurConfiguration
+    private var effectView: HeroBackdropBlurEffectView?
     private var fallbackContainer: UIView?
     private var fallbackAnimators: [UIViewPropertyAnimator] = []
 
-    init(
-        maxBlurRadius: CGFloat,
-        rampStart: CGFloat,
-        rampEnd: CGFloat,
-        isActive: Bool,
-        allowsVariableBlurFilter: Bool
-    ) {
-        self.maxBlurRadius = maxBlurRadius
-        self.rampStart = rampStart
-        self.rampEnd = rampEnd
-        self.allowsVariableBlurFilter = allowsVariableBlurFilter
+    init(configuration: HeroBackdropBlurConfiguration, isActive: Bool) {
+        self.configuration = configuration
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         backgroundColor = .clear
@@ -1347,34 +1425,46 @@ private final class ProgressiveBlurHostView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(
-        maxBlurRadius: CGFloat,
-        rampStart: CGFloat,
-        rampEnd: CGFloat,
-        isActive: Bool,
-        allowsVariableBlurFilter: Bool
-    ) {
+    func configure(_ next: HeroBackdropBlurConfiguration, isActive: Bool) {
+        let wasHidden = isHidden
         if isHidden != !isActive {
             isHidden = !isActive
         }
-        let modeChanged = self.allowsVariableBlurFilter != allowsVariableBlurFilter
-        guard modeChanged
-            || self.maxBlurRadius != maxBlurRadius
-            || self.rampStart != rampStart
-            || self.rampEnd != rampEnd else { return }
-        self.maxBlurRadius = maxBlurRadius
-        self.rampStart = rampStart
-        self.rampEnd = rampEnd
-        self.allowsVariableBlurFilter = allowsVariableBlurFilter
-        if modeChanged {
+
+        let previous = configuration
+        let rebuildHost: Bool = {
+            switch (previous, next) {
+            case (.progressive(_, _, _, _, let oldAllow), .progressive(_, _, _, _, let newAllow)):
+                return oldAllow != newAllow
+            case (.uniform, .uniform):
+                return false
+            default:
+                return true
+            }
+        }()
+
+        if rebuildHost {
+            configuration = next
             dismantle()
             setupEffect()
-        } else {
-            variableEffectView?.updateParameters(
-                maxBlurRadius: maxBlurRadius,
-                rampStart: rampStart,
-                rampEnd: rampEnd
-            )
+            return
+        }
+
+        switch next {
+        case .progressive:
+            if previous != next {
+                configuration = next
+                effectView?.updateConfiguration(next, forceVerify: false)
+            } else if wasHidden && isActive {
+                effectView?.updateConfiguration(next, forceVerify: true)
+            }
+        case .uniform:
+            configuration = next
+            if let effectView {
+                effectView.updateConfiguration(next, forceVerify: wasHidden && isActive)
+            } else {
+                fallbackAnimators.first?.fractionComplete = next.uniformFallbackFraction
+            }
         }
     }
 
@@ -1385,8 +1475,8 @@ private final class ProgressiveBlurHostView: UIView {
         fallbackAnimators.removeAll()
         fallbackContainer?.removeFromSuperview()
         fallbackContainer = nil
-        variableEffectView?.removeFromSuperview()
-        variableEffectView = nil
+        effectView?.removeFromSuperview()
+        effectView = nil
     }
 
     override func layoutSubviews() {
@@ -1399,44 +1489,72 @@ private final class ProgressiveBlurHostView: UIView {
     }
 
     private func setupEffect() {
-        if allowsVariableBlurFilter, installVariableBlur() {
-            return
+        if configuration.allowsPrivateFilter {
+            let view = HeroBackdropBlurEffectView(configuration: configuration)
+            view.frame = bounds
+            view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.isUserInteractionEnabled = false
+            if view.installOrVerifyFilter(forceRebuild: true) {
+                addSubview(view)
+                self.effectView = view
+                return
+            }
         }
-        installPublicSteppedFallback()
+        installPublicFallback()
     }
 
-    private func installVariableBlur() -> Bool {
-        let effectView = VariableBlurVisualEffectView(
-            maxBlurRadius: maxBlurRadius,
-            rampStart: rampStart,
-            rampEnd: rampEnd
-        )
-        effectView.frame = bounds
-        effectView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        effectView.isUserInteractionEnabled = false
-        guard effectView.installOrVerifyFilter(forceRebuild: true) else {
-            return false
-        }
-        addSubview(effectView)
-        self.variableEffectView = effectView
-        return true
-    }
-
-    /// Public API fallback: two-tier stepped blur that significantly reduces the
-    /// double-vision ghosting of a single alpha-masked blur layer.
-    private func installPublicSteppedFallback() {
+    private func installPublicFallback() {
         let container = UIView(frame: bounds)
         container.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         container.isUserInteractionEnabled = false
         addSubview(container)
         self.fallbackContainer = container
 
-        let mid = (rampStart + rampEnd) * 0.5
-        addSteppedTier(in: container, intensity: 0.28, start: rampStart, end: mid)
-        addSteppedTier(in: container, intensity: 0.78, start: max(0, mid - 0.03), end: rampEnd)
+        switch configuration {
+        case .progressive(_, let rampStart, let rampEnd, _, _):
+            let mid = (rampStart + rampEnd) * 0.5
+            addFallbackTier(
+                in: container,
+                style: .systemChromeMaterialDark,
+                intensity: 0.28,
+                colors: [UIColor.clear.cgColor, UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor],
+                locations: Self.progressiveFallbackLocations(start: rampStart, end: mid)
+            )
+            addFallbackTier(
+                in: container,
+                style: .systemChromeMaterialDark,
+                intensity: 0.78,
+                colors: [UIColor.clear.cgColor, UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor],
+                locations: Self.progressiveFallbackLocations(start: max(0, mid - 0.03), end: rampEnd)
+            )
+        case .uniform:
+            addFallbackTier(
+                in: container,
+                style: .regular,
+                intensity: configuration.uniformFallbackFraction,
+                colors: [UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor],
+                locations: [0.0, 0.72, 0.96]
+            )
+        }
     }
 
-    private func addSteppedTier(in container: UIView, intensity: CGFloat, start: CGFloat, end: CGFloat) {
+    private static func progressiveFallbackLocations(start: CGFloat, end: CGFloat) -> [NSNumber] {
+        let fadeOutStart = max(Double(end), 0.86)
+        return [
+            NSNumber(value: Double(start)),
+            NSNumber(value: min(Double(end), fadeOutStart)),
+            NSNumber(value: min(fadeOutStart, 0.94)),
+            1.0
+        ]
+    }
+
+    private func addFallbackTier(
+        in container: UIView,
+        style: UIBlurEffect.Style,
+        intensity: CGFloat,
+        colors: [CGColor],
+        locations: [NSNumber]
+    ) {
         let blurView = UIVisualEffectView(effect: nil)
         blurView.frame = container.bounds
         blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -1444,54 +1562,38 @@ private final class ProgressiveBlurHostView: UIView {
         container.addSubview(blurView)
 
         let animator = UIViewPropertyAnimator(duration: 1, curve: .linear) {
-            blurView.effect = UIBlurEffect(style: .systemChromeMaterialDark)
+            blurView.effect = UIBlurEffect(style: style)
         }
         animator.pausesOnCompletion = true
         animator.fractionComplete = intensity
         fallbackAnimators.append(animator)
 
-        let fadeOutStart = max(Double(end), 0.86)
         let maskLayer = CAGradientLayer()
-        maskLayer.colors = [
-            UIColor.clear.cgColor,
-            UIColor.black.cgColor,
-            UIColor.black.cgColor,
-            UIColor.clear.cgColor
-        ]
-        maskLayer.locations = [
-            NSNumber(value: Double(start)),
-            NSNumber(value: min(Double(end), fadeOutStart)),
-            NSNumber(value: min(fadeOutStart, 0.94)),
-            1.0
-        ]
+        maskLayer.colors = colors
+        maskLayer.locations = locations
         maskLayer.frame = container.bounds
         blurView.layer.mask = maskLayer
     }
 }
 
-/// `UIVisualEffectView` subclass that re-applies the `variableBlur` backdrop filter
-/// *after* UIKit's own `didMoveToWindow`, `layoutSubviews`, and trait-change updates,
-/// preventing UIKit from resetting `backdropLayer.filters` back to uniform gaussian
-/// blur + saturation (which otherwise produces a hard horizontal seam at the curtain top).
-private final class VariableBlurVisualEffectView: UIVisualEffectView {
-    private var maxBlurRadius: CGFloat
-    private var rampStart: CGFloat
-    private var rampEnd: CGFloat
+/// Shared `UIVisualEffectView` subclass that re-applies custom Core Animation backdrop
+/// filters *after* UIKit's `didMoveToWindow`, `layoutSubviews`, and trait updates so UIKit
+/// never resets `backdropLayer.filters` back to its milky material blur.
+private final class HeroBackdropBlurEffectView: UIVisualEffectView {
+    private var configuration: HeroBackdropBlurConfiguration
     private var installedFilter: NSObject?
     private var traitRegistration: Any?
 
     private static var maskCache: [String: CGImage] = [:]
 
-    init(maxBlurRadius: CGFloat, rampStart: CGFloat, rampEnd: CGFloat) {
-        self.maxBlurRadius = maxBlurRadius
-        self.rampStart = rampStart
-        self.rampEnd = rampEnd
+    init(configuration: HeroBackdropBlurConfiguration) {
+        self.configuration = configuration
         super.init(effect: UIBlurEffect(style: .regular))
         // Lock interface style so light->dark palette transitions on the page
         // never trigger UIKit's `_updateEffects` material rebuild mid-crossfade.
         overrideUserInterfaceStyle = .dark
         if #available(iOS 17.0, *) {
-            traitRegistration = registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: VariableBlurVisualEffectView, _) in
+            traitRegistration = registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: HeroBackdropBlurEffectView, _) in
                 self.reapplyAfterUIKitUpdate()
             }
         }
@@ -1499,11 +1601,33 @@ private final class VariableBlurVisualEffectView: UIVisualEffectView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func updateParameters(maxBlurRadius: CGFloat, rampStart: CGFloat, rampEnd: CGFloat) {
-        self.maxBlurRadius = maxBlurRadius
-        self.rampStart = rampStart
-        self.rampEnd = rampEnd
-        installOrVerifyFilter(forceRebuild: true)
+    func updateConfiguration(_ next: HeroBackdropBlurConfiguration, forceVerify: Bool) {
+        switch (configuration, next) {
+        case (.uniform(let oldRadius, _), .uniform(let radius, _)):
+            let changed = abs(oldRadius - radius) > 0.01
+            configuration = next
+            guard changed || forceVerify else { return }
+            if !forceVerify,
+               let backdropLayer = findBackdropLayer(),
+               let filter = installedFilter,
+               backdropLayer.filters?.count == 1,
+               (backdropLayer.filters?.first as AnyObject?) === filter {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                backdropLayer.opacity = Float(next.privateEffectAlpha)
+                backdropLayer.setValue(radius, forKeyPath: "filters.scrollBlur.inputRadius")
+                CATransaction.commit()
+            } else {
+                reapplyAfterUIKitUpdate()
+            }
+        case (.progressive, .progressive) where configuration == next:
+            if forceVerify {
+                reapplyAfterUIKitUpdate()
+            }
+        default:
+            configuration = next
+            installOrVerifyFilter(forceRebuild: true)
+        }
     }
 
     override func didMoveToWindow() {
@@ -1534,273 +1658,6 @@ private final class VariableBlurVisualEffectView: UIVisualEffectView {
         }
     }
 
-    @discardableResult
-    func installOrVerifyFilter(forceRebuild: Bool) -> Bool {
-        var backdropLayer: CALayer?
-        for subview in subviews {
-            let viewTypeName = String(describing: type(of: subview))
-            let layerTypeName = String(describing: type(of: subview.layer))
-            if viewTypeName.contains("Backdrop") || layerTypeName.contains("Backdrop") {
-                backdropLayer = subview.layer
-            } else if !subview.isHidden {
-                // Hide UIKit's milky material tint overlay so live video hues stay vibrant.
-                subview.isHidden = true
-            }
-        }
-        guard let backdropLayer else { return false }
-
-        if forceRebuild || installedFilter == nil {
-            guard let filter = Self.makeVariableBlurFilter(
-                radius: maxBlurRadius,
-                rampStart: rampStart,
-                rampEnd: rampEnd
-            ) else {
-                return false
-            }
-            installedFilter = filter
-        }
-        guard let filter = installedFilter else { return false }
-
-        let currentFilters = backdropLayer.filters
-        let isAlreadyInstalled = currentFilters?.count == 1
-            && (currentFilters?.first as AnyObject?) === filter
-        if !isAlreadyInstalled || forceRebuild {
-            backdropLayer.filters = [filter]
-            // Capture the backdrop at 1x logical point resolution (9x fewer pixels than 3x
-            // screen scale) because the top crisp area is already outside this curtain.
-            backdropLayer.setValue(CGFloat(1.0), forKey: "scale")
-        }
-        return true
-    }
-
-    private static func makeVariableBlurFilter(
-        radius: CGFloat,
-        rampStart: CGFloat,
-        rampEnd: CGFloat
-    ) -> NSObject? {
-        guard let filterClass = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
-        let selector = NSSelectorFromString("filterWithType:")
-        guard filterClass.responds(to: selector),
-              let filter = filterClass.perform(selector, with: "variableBlur")?.takeUnretainedValue() as? NSObject,
-              let maskImage = cachedRampMask(start: rampStart, end: rampEnd) else {
-            return nil
-        }
-        filter.setValue(maskImage, forKey: "inputMaskImage")
-        filter.setValue(radius, forKey: "inputRadius")
-        filter.setValue(true, forKey: "inputNormalizeEdges")
-        return filter
-    }
-
-    /// Generates and caches a 1×256 Perlin smootherstep gradient mask (~1 KB).
-    private static func cachedRampMask(start: CGFloat, end: CGFloat) -> CGImage? {
-        let key = "\(Int((start * 1000).rounded()))_\(Int((end * 1000).rounded()))"
-        if let cached = maskCache[key] { return cached }
-
-        let height = 256
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = false
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 1, height: height), format: format).image { ctx in
-            let cg = ctx.cgContext
-            for y in 0..<height {
-                let t = CGFloat(y) / CGFloat(height - 1)
-                let u = min(1, max(0, (t - start) / max(end - start, 0.0001)))
-                let alpha = u * u * u * (u * (u * 6 - 15) + 10)
-                cg.setFillColor(red: 0, green: 0, blue: 0, alpha: alpha)
-                cg.fill(CGRect(x: 0, y: y, width: 1, height: 1))
-            }
-        }
-        guard let cgImage = image.cgImage else { return nil }
-        maskCache[key] = cgImage
-        return cgImage
-    }
-}
-
-/// Whole-hero uniform live blur driven by scroll progress after passing nearly half the cover.
-/// Inactive (`isHidden = true`) at rest for zero backdrop overdraw; uses Core Animation's
-/// `gaussianBlur` backdrop filter at 1x scale when available, with a public `UIBlurEffect` fallback.
-private struct HeroUniformBlurView: UIViewRepresentable {
-    var blurRadius: CGFloat
-    var maxBlurRadius: CGFloat = 25
-    var isActive: Bool = false
-
-    func makeUIView(context: Context) -> UniformBlurHostView {
-        UniformBlurHostView(
-            blurRadius: blurRadius,
-            maxBlurRadius: maxBlurRadius,
-            isActive: isActive
-        )
-    }
-
-    func updateUIView(_ uiView: UniformBlurHostView, context: Context) {
-        uiView.configure(
-            blurRadius: blurRadius,
-            maxBlurRadius: maxBlurRadius,
-            isActive: isActive
-        )
-    }
-
-    static func dismantleUIView(_ uiView: UniformBlurHostView, coordinator: Void) {
-        uiView.dismantle()
-    }
-}
-
-private final class UniformBlurHostView: UIView {
-    private var blurRadius: CGFloat
-    private var maxBlurRadius: CGFloat
-    private var effectView: UniformBlurVisualEffectView?
-    private var fallbackBlurView: UIVisualEffectView?
-    private var fallbackAnimator: UIViewPropertyAnimator?
-
-    private var fallbackFraction: CGFloat {
-        guard maxBlurRadius > 0 else { return 0 }
-        return min(1, max(0, blurRadius / maxBlurRadius)) * 0.85
-    }
-
-    init(blurRadius: CGFloat, maxBlurRadius: CGFloat, isActive: Bool) {
-        self.blurRadius = blurRadius
-        self.maxBlurRadius = maxBlurRadius
-        super.init(frame: .zero)
-        isUserInteractionEnabled = false
-        backgroundColor = .clear
-        isHidden = !isActive
-        setupEffect()
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    func configure(blurRadius: CGFloat, maxBlurRadius: CGFloat, isActive: Bool) {
-        let wasHidden = isHidden
-        if isHidden != !isActive {
-            isHidden = !isActive
-        }
-        self.blurRadius = blurRadius
-        self.maxBlurRadius = maxBlurRadius
-
-        if let effectView {
-            effectView.updateBlurRadius(blurRadius, forceVerify: wasHidden && isActive)
-        } else {
-            fallbackAnimator?.fractionComplete = fallbackFraction
-        }
-    }
-
-    func dismantle() {
-        fallbackAnimator?.stopAnimation(true)
-        fallbackAnimator = nil
-        fallbackBlurView?.removeFromSuperview()
-        fallbackBlurView = nil
-        effectView?.removeFromSuperview()
-        effectView = nil
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        fallbackBlurView?.layer.mask?.frame = fallbackBlurView?.bounds ?? .zero
-    }
-
-    private func setupEffect() {
-        let view = UniformBlurVisualEffectView(blurRadius: blurRadius)
-        view.frame = bounds
-        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.isUserInteractionEnabled = false
-        if view.installOrVerifyFilter(forceRebuild: true) {
-            addSubview(view)
-            self.effectView = view
-            return
-        }
-        installPublicFallback()
-    }
-
-    private func installPublicFallback() {
-        let blurView = UIVisualEffectView(effect: nil)
-        blurView.frame = bounds
-        blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        blurView.isUserInteractionEnabled = false
-        let maskLayer = CAGradientLayer()
-        maskLayer.colors = [
-            UIColor.black.cgColor,
-            UIColor.black.cgColor,
-            UIColor.clear.cgColor
-        ]
-        maskLayer.locations = [0.0, 0.72, 0.96]
-        maskLayer.frame = bounds
-        blurView.layer.mask = maskLayer
-        addSubview(blurView)
-
-        let animator = UIViewPropertyAnimator(duration: 1, curve: .linear) {
-            blurView.effect = UIBlurEffect(style: .regular)
-        }
-        animator.pausesOnCompletion = true
-        animator.fractionComplete = fallbackFraction
-        self.fallbackBlurView = blurView
-        self.fallbackAnimator = animator
-    }
-}
-
-private final class UniformBlurVisualEffectView: UIVisualEffectView {
-    private var blurRadius: CGFloat
-    private var installedFilter: NSObject?
-    private var traitRegistration: Any?
-
-    init(blurRadius: CGFloat) {
-        self.blurRadius = blurRadius
-        super.init(effect: UIBlurEffect(style: .regular))
-        // Lock interface style so light->dark palette transitions on the page
-        // never trigger UIKit's `_updateEffects` material rebuild mid-crossfade.
-        overrideUserInterfaceStyle = .dark
-        if #available(iOS 17.0, *) {
-            traitRegistration = registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: UniformBlurVisualEffectView, _) in
-                self.reapplyAfterUIKitUpdate()
-            }
-        }
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    func updateBlurRadius(_ radius: CGFloat, forceVerify: Bool) {
-        let changed = abs(blurRadius - radius) > 0.01
-        blurRadius = radius
-        guard changed || forceVerify else { return }
-        if !forceVerify,
-           let backdropLayer = findBackdropLayer(),
-           let filter = installedFilter,
-           backdropLayer.filters?.count == 1,
-           (backdropLayer.filters?.first as AnyObject?) === filter {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            backdropLayer.setValue(radius, forKeyPath: "filters.scrollBlur.inputRadius")
-            CATransaction.commit()
-        } else {
-            reapplyAfterUIKitUpdate()
-        }
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        guard window != nil else { return }
-        reapplyAfterUIKitUpdate()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        installOrVerifyFilter(forceRebuild: false)
-    }
-
-    @available(iOS, deprecated: 17.0)
-    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        if #unavailable(iOS 17.0) {
-            reapplyAfterUIKitUpdate()
-        }
-    }
-
-    private func reapplyAfterUIKitUpdate() {
-        installOrVerifyFilter(forceRebuild: false)
-        DispatchQueue.main.async { [weak self] in
-            self?.installOrVerifyFilter(forceRebuild: false)
-        }
-    }
-
     private func findBackdropLayer() -> CALayer? {
         var backdropLayer: CALayer?
         for subview in subviews {
@@ -1809,6 +1666,7 @@ private final class UniformBlurVisualEffectView: UIVisualEffectView {
             if viewTypeName.contains("Backdrop") || layerTypeName.contains("Backdrop") {
                 backdropLayer = subview.layer
             } else if !subview.isHidden {
+                // Hide UIKit's milky material tint overlay so live artwork/video hues stay vibrant.
                 subview.isHidden = true
             }
         }
@@ -1820,9 +1678,7 @@ private final class UniformBlurVisualEffectView: UIVisualEffectView {
         guard let backdropLayer = findBackdropLayer() else { return false }
 
         if forceRebuild || installedFilter == nil {
-            guard let filter = Self.makeGaussianBlurFilter(radius: blurRadius) else {
-                return false
-            }
+            guard let filter = Self.makeFilter(for: configuration) else { return false }
             installedFilter = filter
         }
         guard let filter = installedFilter else { return false }
@@ -1830,50 +1686,81 @@ private final class UniformBlurVisualEffectView: UIVisualEffectView {
         let currentFilters = backdropLayer.filters
         let isAlreadyInstalled = currentFilters?.count == 1
             && (currentFilters?.first as AnyObject?) === filter
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if !isAlreadyInstalled || forceRebuild {
-            filter.setValue(blurRadius, forKey: "inputRadius")
-            backdropLayer.filters = [filter]
-            backdropLayer.setValue(CGFloat(1.0), forKey: "scale")
-        } else {
-            backdropLayer.setValue(blurRadius, forKeyPath: "filters.scrollBlur.inputRadius")
+
+        let backdropScale: CGFloat = {
+            let cap = configuration.maxBackdropScale
+            let display = window?.screen.scale ?? traitCollection.displayScale
+            return display > 0 ? min(display, cap) : cap
+        }()
+
+        switch configuration {
+        case .progressive:
+            if !isAlreadyInstalled || forceRebuild {
+                backdropLayer.filters = [filter]
+                backdropLayer.opacity = 1
+                // Static covers stay sharp at up to 2x; live motion videos use 1.5x
+                // to cut per-frame GPU bandwidth while avoiding 1x ramp pixelation.
+                backdropLayer.setValue(backdropScale, forKey: "scale")
+            }
+        case .uniform(let radius, _):
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            backdropLayer.opacity = Float(configuration.privateEffectAlpha)
+            if !isAlreadyInstalled || forceRebuild {
+                filter.setValue(radius, forKey: "inputRadius")
+                backdropLayer.filters = [filter]
+                backdropLayer.setValue(backdropScale, forKey: "scale")
+            } else {
+                backdropLayer.setValue(radius, forKeyPath: "filters.scrollBlur.inputRadius")
+            }
+            CATransaction.commit()
         }
-        CATransaction.commit()
         return true
     }
 
-    private static var bottomFadeMask: CGImage? = makeBottomFadeMask(fadeStart: 0.72, fadeEnd: 0.96)
-
-    private static func makeGaussianBlurFilter(radius: CGFloat) -> NSObject? {
+    private static func makeFilter(for configuration: HeroBackdropBlurConfiguration) -> NSObject? {
         guard let filterClass = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
         let selector = NSSelectorFromString("filterWithType:")
         guard filterClass.responds(to: selector) else { return nil }
 
-        // Prefer `variableBlur` with a smooth bottom fade-out mask so the large
-        // scroll blur radius (up to 25pt) tapers to 0 before the hero bottom edge
-        // instead of bleeding bright cover pixels into the clip boundary.
-        if let maskImage = bottomFadeMask,
-           let filter = filterClass.perform(selector, with: "variableBlur")?.takeUnretainedValue() as? NSObject {
-            filter.setValue("scrollBlur", forKey: "name")
+        switch configuration {
+        case .progressive(let maxRadius, let rampStart, let rampEnd, _, _):
+            guard let filter = filterClass.perform(selector, with: "variableBlur")?.takeUnretainedValue() as? NSObject,
+                  let maskImage = cachedSmootherstepMask(start: rampStart, end: rampEnd, inverted: false) else {
+                return nil
+            }
             filter.setValue(maskImage, forKey: "inputMaskImage")
+            filter.setValue(maxRadius, forKey: "inputRadius")
+            filter.setValue(true, forKey: "inputNormalizeEdges")
+            return filter
+
+        case .uniform(let radius, _):
+            // Prefer `variableBlur` with a smooth bottom fade-out mask so the large
+            // scroll blur radius tapers to 0 before the hero bottom edge instead of
+            // bleeding bright cover pixels into the clip boundary.
+            if let maskImage = cachedSmootherstepMask(start: 0.72, end: 0.96, inverted: true),
+               let filter = filterClass.perform(selector, with: "variableBlur")?.takeUnretainedValue() as? NSObject {
+                filter.setValue("scrollBlur", forKey: "name")
+                filter.setValue(maskImage, forKey: "inputMaskImage")
+                filter.setValue(radius, forKey: "inputRadius")
+                filter.setValue(true, forKey: "inputNormalizeEdges")
+                return filter
+            }
+            guard let filter = filterClass.perform(selector, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject else {
+                return nil
+            }
+            filter.setValue("scrollBlur", forKey: "name")
             filter.setValue(radius, forKey: "inputRadius")
             filter.setValue(true, forKey: "inputNormalizeEdges")
             return filter
         }
-
-        guard let filter = filterClass.perform(selector, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject else {
-            return nil
-        }
-        filter.setValue("scrollBlur", forKey: "name")
-        filter.setValue(radius, forKey: "inputRadius")
-        filter.setValue(true, forKey: "inputNormalizeEdges")
-        return filter
     }
 
-    /// Generates a 1×256 mask that stays opaque from top through `fadeStart` and
-    /// tapers via Perlin smootherstep to 0 by `fadeEnd`.
-    private static func makeBottomFadeMask(fadeStart: CGFloat, fadeEnd: CGFloat) -> CGImage? {
+    /// Generates and caches a 1×256 Perlin smootherstep mask (~1 KB).
+    private static func cachedSmootherstepMask(start: CGFloat, end: CGFloat, inverted: Bool) -> CGImage? {
+        let key = "\(inverted ? "inv" : "fwd")_\(Int((start * 1000).rounded()))_\(Int((end * 1000).rounded()))"
+        if let cached = maskCache[key] { return cached }
+
         let height = 256
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -1882,14 +1769,16 @@ private final class UniformBlurVisualEffectView: UIVisualEffectView {
             let cg = ctx.cgContext
             for y in 0..<height {
                 let t = CGFloat(y) / CGFloat(height - 1)
-                let u = min(1, max(0, (t - fadeStart) / max(fadeEnd - fadeStart, 0.0001)))
+                let u = min(1, max(0, (t - start) / max(end - start, 0.0001)))
                 let smoother = u * u * u * (u * (u * 6 - 15) + 10)
-                let alpha = 1 - smoother
+                let alpha = inverted ? (1 - smoother) : smoother
                 cg.setFillColor(red: 0, green: 0, blue: 0, alpha: alpha)
                 cg.fill(CGRect(x: 0, y: y, width: 1, height: 1))
             }
         }
-        return image.cgImage
+        guard let cgImage = image.cgImage else { return nil }
+        maskCache[key] = cgImage
+        return cgImage
     }
 }
 #endif

@@ -78,6 +78,7 @@ struct NowPlayingSplitColumnPlan: Equatable {
     static let baseProgressGap: CGFloat = 12
     static let baseTransportGap: CGFloat = 25
     static let footerHeight: CGFloat = 44
+    static let equalizerFooterHeight: CGFloat = 62
     static let minimumFooterGap: CGFloat = 16
     /// Leftover height kept before the margins start shrinking to grow the cover.
     static let comfortableSurplus: CGFloat = 40
@@ -99,9 +100,9 @@ struct NowPlayingSplitColumnPlan: Equatable {
     let transportGap: CGFloat
     let topPadding: CGFloat
     let footerGap: CGFloat
+    let footerHeight: CGFloat
     let showsVolume: Bool
 
-    var footerHeight: CGFloat { Self.footerHeight }
     var horizontalInset: CGFloat { geometry.horizontalInset }
     var controlsWidth: CGFloat { coverSize }
     /// Cover plus controls, without the padding above and the footer below.
@@ -115,7 +116,8 @@ struct NowPlayingSplitColumnPlan: Equatable {
     ///   - metadataHeight: the metadata row height at scale 1, including Dynamic Type.
     ///   - allowsHidingVolume: true where the system provides another volume control.
     init(size: CGSize, metadataHeight: CGFloat = Self.baseMetadataHeight,
-         allowsHidingVolume: Bool = false, isFullScreen: Bool = false) {
+         allowsHidingVolume: Bool = false, isFullScreen: Bool = false,
+         footerHeight: CGFloat = Self.footerHeight) {
         let base = NowPlayingSplitGeometry(size: size, reservedLeftHeight: 0)
         let content = base.contentHeight
         let half = base.halfWidth
@@ -138,7 +140,7 @@ struct NowPlayingSplitColumnPlan: Equatable {
                 + (volume ? Self.baseVolumeHeight : 0)
             let gaps = Self.baseArtworkGap + Self.baseMetadataGap + Self.baseProgressGap
                 + (volume ? Self.baseTransportGap : 0)
-            return (rows + gaps) * s + Self.minimumFooterGap + Self.footerHeight
+            return (rows + gaps) * s + Self.minimumFooterGap + footerHeight
         }
         func clampScale(_ cover: CGFloat) -> CGFloat {
             min(resolvedMaxScale, max(Self.minimumScale, cover / Self.referenceCover))
@@ -202,6 +204,7 @@ struct NowPlayingSplitColumnPlan: Equatable {
         self.transportGap = showsVolume ? Self.baseTransportGap * gapScale : 0
         self.topPadding = remaining * 0.5
         self.footerGap = Self.minimumFooterGap + remaining * 0.5
+        self.footerHeight = footerHeight
         self.showsVolume = showsVolume
     }
 }

@@ -603,19 +603,18 @@ private struct AggregateSongsPage: View {
                 )
             }
         }
+        .modifier(SongCollectionPageChrome(
+            title: page.title,
+            artworkURL: tracks.first?.album.picUrl,
+            usesPhoneHeader: usesPhoneHeader,
+            isLoading: isLoading,
+            coverFlowTracks: tracks,
+            isCoverFlowLoading: isLoading && error == nil,
+            showSearch: $showSearch,
+            filter: $filter,
+            searchPrompt: String(localized: "在推荐中搜索")
+        ))
         #if os(iOS)
-        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
-        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
-        #endif
-        .loadingCrossfade(isLoading)
-        .phoneCoverFlow(title: page.title, tracks: tracks, isLoading: isLoading && error == nil, cover: nil, source: .none, context: nil)
-        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
-        .musicLibraryNavigationTitle(page.title, enabled: true)
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .scrollDismissesKeyboard(.interactively)
-        .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $filter, prompt: String(localized: "在推荐中搜索")))
         .toolbar {
             if usesPhoneHeader && !isLoading {
                 ToolbarItem(placement: .topBarTrailing) {

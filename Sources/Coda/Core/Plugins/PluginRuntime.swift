@@ -220,6 +220,7 @@ final class PluginRuntime: @unchecked Sendable {
             calls.removeAll()
             for (_, finish) in pending { finish(.failure(.notRunning)) }
             context = nil
+            session.invalidateAndCancel()
             for url in files.values { url.stopAccessingSecurityScopedResource() }
             files.removeAll()
             let open = Array(pages.values)

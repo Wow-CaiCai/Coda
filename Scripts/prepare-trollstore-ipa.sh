@@ -32,6 +32,19 @@ fi
 # Strip any personal provisioning profile so the universal IPA works on any device.
 rm -f "$APP_PATH/embedded.mobileprovision"
 
+# Resolve the app's CFBundleIdentifier so application-identifier and
+# keychain-access-groups always match the bundle (required by iOS Keychain /
+# securityd; without them SecItem* fails with -34018 errSecMissingEntitlement).
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist" 2>/dev/null || echo "wow.caicai.coda")"
+WORK_ENTITLEMENTS="$(mktemp /tmp/coda-trollstore-entitlements.XXXXXX.plist)"
+trap 'rm -f "$WORK_ENTITLEMENTS"' EXIT
+cp "$ENTITLEMENTS" "$WORK_ENTITLEMENTS"
+/usr/libexec/PlistBuddy -c "Set :application-identifier $BUNDLE_ID" "$WORK_ENTITLEMENTS" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :application-identifier string $BUNDLE_ID" "$WORK_ENTITLEMENTS"
+/usr/libexec/PlistBuddy -c "Delete :keychain-access-groups" "$WORK_ENTITLEMENTS" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :keychain-access-groups array" "$WORK_ENTITLEMENTS"
+/usr/libexec/PlistBuddy -c "Add :keychain-access-groups:0 string $BUNDLE_ID" "$WORK_ENTITLEMENTS"
+
 if command -v ldid >/dev/null 2>&1; then
   if [[ -d "$APP_PATH/Frameworks" ]]; then
     shopt -s nullglob
@@ -40,8 +53,8 @@ if command -v ldid >/dev/null 2>&1; then
     done
     shopt -u nullglob
   fi
-  ldid -S"$ENTITLEMENTS" "$APP_PATH"
-  echo "✅ Pseudo-signed with ldid + SiriMinimal.entitlements"
+  ldid -S"$WORK_ENTITLEMENTS" "$APP_PATH"
+  echo "✅ Pseudo-signed with ldid + SiriMinimal.entitlements ($BUNDLE_ID)"
 else
   if [[ -d "$APP_PATH/Frameworks" ]]; then
     shopt -s nullglob
@@ -50,15 +63,15 @@ else
     done
     shopt -u nullglob
   fi
-  codesign --force --sign - --entitlements "$ENTITLEMENTS" --timestamp=none "$APP_PATH"
-  echo "✅ Ad-hoc signed with codesign + SiriMinimal.entitlements (install ldid if preferred)"
+  codesign --force --sign - --entitlements "$WORK_ENTITLEMENTS" --timestamp=none "$APP_PATH"
+  echo "✅ Ad-hoc signed with codesign + SiriMinimal.entitlements ($BUNDLE_ID; install ldid if preferred)"
 fi
 
 if [[ -n "$OUTPUT_IPA" ]]; then
   mkdir -p "$(dirname "$OUTPUT_IPA")"
   ABS_OUTPUT_IPA="$(cd "$(dirname "$OUTPUT_IPA")" && pwd)/$(basename "$OUTPUT_IPA")"
   WORK_DIR="$(mktemp -d /tmp/coda-trollstore-ipa.XXXXXX)"
-  trap 'rm -rf "$WORK_DIR"' EXIT
+  trap 'rm -f "$WORK_ENTITLEMENTS"; rm -rf "$WORK_DIR"' EXIT
   mkdir -p "$WORK_DIR/Payload"
   cp -R "$APP_PATH" "$WORK_DIR/Payload/$(basename "$APP_PATH")"
   rm -f "$ABS_OUTPUT_IPA"

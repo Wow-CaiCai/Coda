@@ -14,14 +14,6 @@ enum MusicServiceFeature: String, CaseIterable {
     case playlistCreation, playlistDeletion, playlistTrackAddition, playlistChanges, playlistSubscriptions, recentPlays, cloud, cloudChanges
 }
 
-/// The capability contract: each platform registers its endpoints in its own
-/// adapter (`<Platform>Platform.descriptor`); this reads them together.
-enum MusicServiceCatalog {
-    static func endpoint(_ feature: MusicServiceFeature, for provider: MusicProvider) -> PlatformEndpoint? {
-        provider.descriptor.endpoints[feature]
-    }
-}
-
 extension MusicProvider {
     func supports(_ feature: MusicServiceFeature) -> Bool {
         descriptor.endpoints[feature] != nil

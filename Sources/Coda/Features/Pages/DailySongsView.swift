@@ -58,23 +58,21 @@ struct DailySongsView: View {
                 )
             }
         }
+        .modifier(SongCollectionPageChrome(
+            title: pageTitle,
+            artworkURL: tracks.first?.album.picUrl,
+            usesPhoneHeader: usesPhoneHeader,
+            isLoading: isLoading,
+            coverFlowTracks: errorMessage == nil ? tracks : [],
+            isCoverFlowLoading: isLoading && errorMessage == nil,
+            playSource: .daily,
+            playContext: .daily,
+            navigationTitleEnabled: trackLayout.usesPanel,
+            showSearch: $showSearch,
+            filter: $filter,
+            searchPrompt: String(localized: "在推荐中搜索")
+        ))
         #if os(iOS)
-        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
-        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
-        #endif
-        .loadingCrossfade(isLoading)
-        .phoneCoverFlow(title: pageTitle, tracks: errorMessage == nil ? tracks : [], isLoading: isLoading && errorMessage == nil,
-                        cover: nil, source: .daily, context: .daily)
-        // Applied to the content (not inside `.background`) so the artwork's
-        // light/dark verdict also drives the foreground color scheme.
-        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
-        .musicLibraryNavigationTitle(pageTitle,
-                                     enabled: trackLayout.usesPanel)
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .scrollDismissesKeyboard(.interactively)
-        .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $filter, prompt: String(localized: "在推荐中搜索")))
         .toolbar {
             if usesPhoneHeader && !isLoading {
                 ToolbarItem(placement: .topBarTrailing) {

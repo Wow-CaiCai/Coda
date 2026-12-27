@@ -36,17 +36,24 @@ targets:
       - package: Coda
         product: CodaCore
     settings:
-      base:
-        # CODE_SIGN_ENTITLEMENTS is deliberately NOT set here. Target-level build
-        # settings override xcconfig, which would pin the entitlements file and
-        # silently defeat the CarPlay overlay in Config/Shared.xcconfig. The
-        # setting lives there instead, behind $(CODA_ENTITLEMENTS_FILE).
-        ENABLE_PREVIEWS: YES
       configs:
         Debug:
+          # CODE_SIGN_ENTITLEMENTS is deliberately NOT set here. Target-level build
+          # settings override xcconfig, which would pin the entitlements file and
+          # silently defeat the CarPlay overlay in Config/Shared.xcconfig. The
+          # setting lives there instead, behind $(CODA_ENTITLEMENTS_FILE).
           DEVELOPMENT_TEAM: 9ZGVJ862WJ
+          ENABLE_PREVIEWS: YES
         Release:
           DEVELOPMENT_TEAM: M2DXV97G43
+          ENABLE_PREVIEWS: NO
+          DEPLOYMENT_POSTPROCESSING: YES
+          COPY_PHASE_STRIP: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          STRIP_SWIFT_SYMBOLS: YES
+          DEAD_CODE_STRIPPING: YES
+          SWIFT_OPTIMIZATION_LEVEL: -O
   CodaIOSCoreTests:
     type: bundle.unit-test
     platform: iOS

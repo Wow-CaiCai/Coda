@@ -75,11 +75,8 @@ struct OnboardingView: View {
     private var signInPage: some View {
         ScrollView {
             VStack(spacing: 0) {
-                appIcon
-                    .resizable()
-                    .scaledToFit()
+                AppIconImage(cornerRadius: 15)
                     .frame(width: 64, height: 64)
-                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                     .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
                     .accessibilityHidden(true)
                 Text("欢迎使用 Coda")
@@ -112,14 +109,6 @@ struct OnboardingView: View {
             .frame(maxWidth: 440)
             .frame(maxWidth: .infinity)
         }
-    }
-
-    private var appIcon: Image {
-        #if os(macOS)
-        Image(nsImage: NSApplication.shared.applicationIconImage)
-        #else
-        Image("CodaLogo")
-        #endif
     }
 }
 

@@ -342,6 +342,15 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         return eof
     }
 
+    /// Calls `onStatusChange` with a lock-protected snapshot so concurrent `stop()`
+    /// teardown cannot race with streaming status callbacks.
+    private func notifyStatus(_ active: Bool, error: String? = nil) {
+        stateLock.lock()
+        let callback = isStopped ? nil : onStatusChange
+        stateLock.unlock()
+        callback?(active, error)
+    }
+
     private func currentModel() -> MLModel? {
         stateLock.lock()
         let m = model
@@ -400,7 +409,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
     private func runStreamingLoop(startOutputFrame: Int64, generation: UInt64, token: UInt64) {
         guard let reader = try? Stereo44kFileReader(url: sourceURL, targetSampleRate: spec.sampleRate) else {
             vocal_ring_buffer_set_seek_mute(ringBuffer, false)
-            onStatusChange?(false, PipelineError.failedToOpenAudioFile.localizedDescription)
+            notifyStatus(false, error: PipelineError.failedToOpenAudioFile.localizedDescription)
             return
         }
 
@@ -586,7 +595,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     )
                     if !reportedActive {
                         reportedActive = true
-                        onStatusChange?(true, nil)
+                        notifyStatus(true)
                     }
                     modelCursor += Int64(count)
                     originalStartFrame = modelCursor
@@ -690,7 +699,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     )
                 }
                 vocal_ring_buffer_set_seek_mute(ringBuffer, false)
-                onStatusChange?(false, "模型推理失败")
+                notifyStatus(false, error: "模型推理失败")
                 return nil
             }
 
@@ -771,7 +780,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
                 if !reportedActive {
                     reportedActive = true
-                    onStatusChange?(true, nil)
+                    notifyStatus(true)
                 }
                 if isFirstChunk && startModelFrame > 0 {
                     scheduleWholeTrackPrecomputeIfNeeded()
@@ -821,7 +830,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
         reader.seek(toModelFrame: modelCursor)
         if !alreadyActive {
-            onStatusChange?(true, nil)
+            notifyStatus(true)
         }
 
         var vocL = [Float](repeating: 0, count: blockSize)

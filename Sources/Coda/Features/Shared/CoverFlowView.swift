@@ -91,11 +91,19 @@ struct CoverFlowItem: Identifiable, Equatable {
     var coverURL: URL? { cover?.resizedImageURL(768) }
 }
 
+struct CoverFlowScrollRequest: Equatable {
+    let id: String
+    let token: Int
+    var animated = true
+}
+
 /// The iPod's row of covers. It draws on black, whatever the app's appearance.
 struct CoverFlowView: View {
     let items: [CoverFlowItem]
     /// The cover to start from.
     let initial: String?
+    /// Smoothly moves the row to this item whenever the request changes (e.g. next/previous track).
+    var scrollRequest: CoverFlowScrollRequest? = nil
     /// Kept free below the row for floating controls.
     var bottomInset: CGFloat = 0
     /// The caption and the play control; hidden while one row turns into another.
@@ -105,6 +113,11 @@ struct CoverFlowView: View {
     let onPlay: (CoverFlowItem) -> Void
     let onOpen: (CoverFlowItem) -> Void
 
+    private struct SyncInput: Equatable {
+        let items: [CoverFlowItem]
+        let scrollRequest: CoverFlowScrollRequest?
+    }
+
     @State private var selection: String?
     @State private var selectedIndex = 0
     @GestureState private var isTouching = false
@@ -113,6 +126,7 @@ struct CoverFlowView: View {
     @State private var motion = CoverFlowMotion()
     @State private var dragOrigin: CGFloat?
     @State private var isPlaced = false
+    @State private var handledScrollRequestToken: Int?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
@@ -145,7 +159,10 @@ struct CoverFlowView: View {
         .clipped()
         .onAppear {
             isVisible = true
-            place()
+            motion.latestItems = items
+            motion.latestScrollRequest = scrollRequest
+            handledScrollRequestToken = scrollRequest?.token
+            place(in: items)
         }
         .onDisappear { isVisible = false }
         .onChange(of: isTouching) { touching in
@@ -157,7 +174,9 @@ struct CoverFlowView: View {
                 settle(velocity: 0)
             }
         }
-        .onChange(of: items) { _ in place() }
+        .onChange(of: SyncInput(items: items, scrollRequest: scrollRequest)) { input in
+            handleSync(input)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityAdjustableAction { direction in
             move(to: motion.target.rounded() + (direction == .increment ? 1 : -1))
@@ -201,16 +220,46 @@ struct CoverFlowView: View {
 
     private var lastIndex: CGFloat { CGFloat(max(0, items.count - 1)) }
 
-    private func place() {
+    private func handleSync(_ input: SyncInput) {
+        motion.latestItems = input.items
+        motion.latestScrollRequest = input.scrollRequest
+        let newItems = input.items
+        let newLastIndex = CGFloat(max(0, newItems.count - 1))
+
+        if let request = input.scrollRequest, request.token != handledScrollRequestToken {
+            if dragOrigin != nil {
+                handledScrollRequestToken = request.token
+                return
+            }
+            if let index = newItems.firstIndex(where: { $0.id == request.id }) {
+                handledScrollRequestToken = request.token
+                isPlaced = true
+                if !request.animated || !isVisible {
+                    snap(to: index, in: newItems)
+                } else {
+                    if motion.presented > newLastIndex {
+                        motion.rest(at: newLastIndex)
+                    }
+                    followScroll(to: index, in: newItems, request: request)
+                }
+                return
+            }
+        }
+
+        place(in: newItems)
+    }
+
+    private func place(in targetItems: [CoverFlowItem]) {
+        let maxIndex = CGFloat(max(0, targetItems.count - 1))
         let start = isPlaced ? selection : initial
-        let index = items.firstIndex { $0.id == start } ?? (isPlaced ? Int(min(lastIndex, max(0, motion.target.rounded()))) : 0)
+        let index = targetItems.firstIndex { $0.id == start } ?? (isPlaced ? Int(min(maxIndex, max(0, motion.target.rounded()))) : 0)
         isPlaced = true
         guard dragOrigin == nil else { return }
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) { position = CGFloat(index) }
         motion.rest(at: CGFloat(index))
-        publish(CGFloat(index))
+        publish(CGFloat(index), in: targetItems)
     }
 
     private func tap(_ index: Int) {
@@ -240,15 +289,17 @@ struct CoverFlowView: View {
     }
 
     /// Past either end the row follows reluctantly.
-    private func follow(_ next: CGFloat) {
-        let bounded = min(lastIndex, max(0, next))
+    private func follow(_ next: CGFloat, in targetItems: [CoverFlowItem]? = nil) {
+        let resolvedItems = targetItems ?? items
+        let maxIndex = CGFloat(max(0, resolvedItems.count - 1))
+        let bounded = min(maxIndex, max(0, next))
         let target = bounded + (next - bounded) * 0.25
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) { position = target }
         motion.jump(to: target)
-        motion.tick(count: items.count)
-        publish(target)
+        motion.tick(count: resolvedItems.count)
+        publish(target, in: resolvedItems)
     }
 
     private func scroll(by delta: CGFloat) { follow(motion.presented - delta) }
@@ -259,13 +310,58 @@ struct CoverFlowView: View {
         move(to: (from + velocity * 0.22).rounded(), velocity: velocity)
     }
 
-    private func move(to target: CGFloat, velocity: CGFloat = 0) {
-        let target = min(lastIndex, max(0, target))
+    private static let maxSmoothScrollDistance: CGFloat = 12
+    private static let longJumpLeadIn: CGFloat = 3
+
+    private func snap(to index: Int, in targetItems: [CoverFlowItem]) {
+        let maxIndex = CGFloat(max(0, targetItems.count - 1))
+        let target = min(maxIndex, max(0, CGFloat(index)))
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { position = target }
+        motion.rest(at: target)
+        publish(target, in: targetItems)
+    }
+
+    private func followScroll(to index: Int, in targetItems: [CoverFlowItem], request: CoverFlowScrollRequest) {
+        let maxIndex = CGFloat(max(0, targetItems.count - 1))
+        let target = min(maxIndex, max(0, CGFloat(index)))
+        let from = motion.presented
+        let distance = target - from
+        if !reduceMotion && abs(distance) > Self.maxSmoothScrollDistance {
+            let direction: CGFloat = distance > 0 ? 1 : -1
+            let hop = min(maxIndex, max(0, target - direction * Self.longJumpLeadIn))
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { position = hop }
+            motion.rest(at: hop)
+            publish(target, in: targetItems)
+            DispatchQueue.main.async {
+                let latestItems = motion.latestItems
+                guard motion.latestScrollRequest == request, isVisible, dragOrigin == nil,
+                      let currentIndex = latestItems.firstIndex(where: { $0.id == request.id }) else { return }
+                let latestMaxIndex = CGFloat(max(0, latestItems.count - 1))
+                let resolvedTarget = min(latestMaxIndex, max(0, CGFloat(currentIndex)))
+                guard resolvedTarget == target else {
+                    snap(to: currentIndex, in: latestItems)
+                    return
+                }
+                move(to: resolvedTarget, in: latestItems)
+            }
+            return
+        }
+        move(to: target, in: targetItems)
+    }
+
+    private func move(to target: CGFloat, in targetItems: [CoverFlowItem]? = nil, velocity: CGFloat = 0) {
+        let resolvedItems = targetItems ?? items
+        let maxIndex = CGFloat(max(0, resolvedItems.count - 1))
+        let target = min(maxIndex, max(0, target))
         let from = motion.presented
         motion.target = target
-        publish(target)
+        publish(target, in: resolvedItems)
         if reduceMotion {
-            follow(target)
+            follow(target, in: resolvedItems)
             return
         }
         let distance = target - from
@@ -278,10 +374,11 @@ struct CoverFlowView: View {
         }
     }
 
-    private func publish(_ position: CGFloat) {
-        guard !items.isEmpty else { return }
-        let index = min(items.count - 1, max(0, Int(position.rounded())))
-        let id = items[index].id
+    private func publish(_ position: CGFloat, in targetItems: [CoverFlowItem]? = nil) {
+        let resolvedItems = targetItems ?? items
+        guard !resolvedItems.isEmpty else { return }
+        let index = min(resolvedItems.count - 1, max(0, Int(position.rounded())))
+        let id = resolvedItems[index].id
         if selectedIndex != index { selectedIndex = index }
         guard selection != id else { return }
         selection = id
@@ -313,6 +410,8 @@ private struct CoverFlowLiveCaption: View, Animatable {
 private final class CoverFlowMotion {
     var presented: CGFloat = 0
     var target: CGFloat = 0
+    var latestItems: [CoverFlowItem] = []
+    var latestScrollRequest: CoverFlowScrollRequest?
     private var ticker = CoverFlowTicker()
     #if os(iOS)
     /// Made on first use; SwiftUI builds and drops many of these.

@@ -975,9 +975,13 @@ struct NowPlayingView: View {
         #endif
         // Cover, controls and gaps are solved together so tall viewports
         // scale and center the column instead of leaving a hole above the footer.
+        let requestedFooterHeight = settings.equalizerFeatureEnabled
+            ? NowPlayingSplitColumnPlan.equalizerFooterHeight
+            : NowPlayingSplitColumnPlan.footerHeight
         let plan = NowPlayingSplitColumnPlan(size: size, metadataHeight: iPadMetadataHeight,
                                              allowsHidingVolume: allowsHidingVolume,
-                                             isFullScreen: isFullScreenLayout)
+                                             isFullScreen: isFullScreenLayout,
+                                             footerHeight: requestedFooterHeight)
         let layout = plan.geometry
         let footerHeight = plan.footerHeight
         return HStack(spacing: 0) {
@@ -992,7 +996,7 @@ struct NowPlayingView: View {
                     Spacer(minLength: 0)
                     splitLyricsAnnotationButtons
                 }
-                .frame(height: footerHeight, alignment: .bottom)
+                .frame(height: footerHeight, alignment: settings.equalizerFeatureEnabled ? .top : .bottom)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("splitPlayerRightFooter")
             }
@@ -1154,7 +1158,7 @@ struct NowPlayingView: View {
     }
 
     private func distributedFooterButtons(singleColumn: Bool) -> some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             HStack(spacing: 0) {
                 NowPlayingEqualizerButton()
                     .frame(maxWidth: .infinity)
@@ -1187,12 +1191,10 @@ struct NowPlayingView: View {
             }
             .frame(height: 40)
             CurrentPlaybackDeviceNameLabel()
-                .frame(height: 14)
-                .offset(y: 4)
+                .frame(height: 16)
                 .transition(.identity)
                 .animation(nil, value: iPadPanel)
         }
-        .padding(.top, 4)
     }
 
     private func playbackPanelButtons(singleColumn: Bool = false) -> some View {
@@ -1380,7 +1382,7 @@ struct NowPlayingView: View {
                     }
                 }
             }
-            .frame(width: controlsWidth, height: settings.equalizerFeatureEnabled ? 62 : 44)
+            .frame(width: controlsWidth, height: plan.footerHeight)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("splitPlayerLeftFooter")
         }

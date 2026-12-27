@@ -26,6 +26,15 @@ final class SyncService: ObservableObject {
     /// The connected folder's name: every device has to be in the same one.
     @Published private(set) var directoryName: String?
     @Published private(set) var resumingDeviceID: UUID?
+    @Published private(set) var dismissedHandoffRevisions: [UUID: SyncRevision] = [:]
+
+    func dismissHandoffBanner(for record: SyncRecord<PlaybackCheckpoint>) {
+        dismissedHandoffRevisions[record.id] = record.revision
+    }
+
+    func isHandoffBannerDismissed(for record: SyncRecord<PlaybackCheckpoint>) -> Bool {
+        dismissedHandoffRevisions[record.id] == record.revision
+    }
 
     private let repository = SyncRepository()
     private let defaults: UserDefaults
@@ -242,6 +251,7 @@ final class SyncService: ObservableObject {
         pendingSyncRequest = SyncRequest()
         resumeRequestID = UUID()
         resumingDeviceID = nil
+        dismissedHandoffRevisions.removeAll()
         sessions = []
         directoryName = nil
         revisionClock = nil

@@ -1,6 +1,8 @@
 import SwiftUI
 #if os(iOS)
 import UIKit
+#else
+import AppKit
 #endif
 
 /// Entry button placed in the Now Playing footer when the experimental
@@ -339,6 +341,8 @@ struct EqualizerPanelView: View {
             .onDisappear { IOSSystemVolumeHUDCoordinator.shared.endPassthrough() }
             #else
             panelContent
+                .focusEffectDisabled()
+                .background(EqualizerPopoverFocusSuppressor())
             #endif
         }
         .alert("保存为自定义预设", isPresented: $showingSaveAlert) {
@@ -469,6 +473,10 @@ struct EqualizerPanelView: View {
             .disabled(!store.hasAnyEffectConfigured)
             Toggle("启用音效均衡器", isOn: $store.isEnabled)
                 .labelsHidden()
+                #if os(macOS)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                #endif
         }
     }
 
@@ -739,10 +747,9 @@ struct EqualizerPanelView: View {
                     Slider(
                         value: Binding(
                             get: { Double(store.reverbMix) },
-                            set: { store.reverbMix = Float($0) }
+                            set: { store.reverbMix = Float($0.rounded()) }
                         ),
-                        in: Double(EqualizerStore.reverbMixRange.lowerBound)...Double(EqualizerStore.reverbMixRange.upperBound),
-                        step: 1
+                        in: Double(EqualizerStore.reverbMixRange.lowerBound)...Double(EqualizerStore.reverbMixRange.upperBound)
                     )
                     .disabled(!store.isEnabled)
                     Text("\(Int(store.reverbMix.rounded()))%")
@@ -828,3 +835,81 @@ private struct VerticalEqualizerSlider: View {
         }
     }
 }
+
+#if os(macOS)
+/// Prevents macOS `NSPopover` from auto-focusing the first AppKit control ("重置")
+/// and drawing an `NSFocusRing` when the equalizer popover opens or becomes key.
+private struct EqualizerPopoverFocusSuppressor: NSViewRepresentable {
+    func makeNSView(context: Context) -> FocusSuppressingView {
+        FocusSuppressingView()
+    }
+
+    func updateNSView(_ nsView: FocusSuppressingView, context: Context) {
+        nsView.suppressFocusRings()
+    }
+
+    final class FocusSuppressingView: NSView {
+        nonisolated(unsafe) private var keyObserver: NSObjectProtocol?
+
+        deinit {
+            if let keyObserver {
+                NotificationCenter.default.removeObserver(keyObserver)
+            }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if let keyObserver {
+                NotificationCenter.default.removeObserver(keyObserver)
+                self.keyObserver = nil
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            keyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: nil
+            ) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let window else { return }
+                    self.clearInitialFocus(in: window)
+                }
+            }
+            clearInitialFocus(in: window)
+        }
+
+        func suppressFocusRings() {
+            guard let root = window?.contentView else { return }
+            Self.disableFocusRings(in: root)
+        }
+
+        private func clearInitialFocus(in window: NSWindow) {
+            if let root = window.contentView {
+                Self.disableFocusRings(in: root)
+            }
+            window.initialFirstResponder = nil
+            window.makeFirstResponder(nil)
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window else { return }
+                if let root = window.contentView {
+                    Self.disableFocusRings(in: root)
+                }
+                window.initialFirstResponder = nil
+                window.makeFirstResponder(nil)
+            }
+        }
+
+        private static func disableFocusRings(in view: NSView) {
+            if view.focusRingType != .none {
+                view.focusRingType = .none
+            }
+            for subview in view.subviews {
+                disableFocusRings(in: subview)
+            }
+        }
+    }
+}
+#endif

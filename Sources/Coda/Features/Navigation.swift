@@ -374,22 +374,6 @@ extension View {
         #endif
     }
 
-    @ViewBuilder
-    fileprivate func iPadDestinationBackButton() -> some View {
-        #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            safeAreaInset(edge: .top, alignment: .leading, spacing: 12) {
-                IPadDestinationBackButton()
-                    .padding(.leading, 20)
-            }
-        } else {
-            self
-        }
-        #else
-        self
-        #endif
-    }
-
     func playerChrome(geometry: MainColumnGeometry) -> some View {
         modifier(PlayerChromeModifier(geometry: geometry))
     }
@@ -492,29 +476,6 @@ private struct LegacyIPadContentClearance: ViewModifier {
         } else {
             content
         }
-    }
-}
-
-/// A compact floating control shares the sidebar and player surface on pushed pages.
-private struct IPadDestinationBackButton: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.popDestination) private var popDestination
-
-    var body: some View {
-        Button {
-            if let popDestination { popDestination() }
-            else { dismiss() }
-        } label: {
-            Image(systemName: "chevron.backward")
-                .font(.body.weight(.semibold))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .foregroundStyle(Theme.accent)
-        .modifier(IPadFloatingSurface())
-        .accessibilityLabel("返回")
-        .accessibilityIdentifier("iPad.destination.back")
     }
 }
 
@@ -788,30 +749,6 @@ private struct DesktopColumnContent<Content: View>: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 Color.clear.frame(height: DesktopChromeLayout.topInset)
             }
-    }
-}
-
-struct DesktopFloatingSurface: ViewModifier {
-    func body(content: Content) -> some View {
-        content.modifier(FloatingGlassSurface(
-            shape: RoundedRectangle(cornerRadius: 26, style: .continuous)))
-    }
-}
-
-private struct DesktopDestinationBackButton: View {
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        Button { dismiss() } label: {
-            Image(systemName: "chevron.backward")
-                .font(.body.weight(.semibold))
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .foregroundStyle(Theme.accent)
-        .modifier(DesktopFloatingSurface())
-        .accessibilityLabel("返回")
     }
 }
 #endif

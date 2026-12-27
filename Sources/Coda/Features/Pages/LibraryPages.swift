@@ -151,21 +151,20 @@ private struct RecentsList: View {
                 )
             }
         }
-        #if os(iOS)
-        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, trackLayout.phoneLayout.isEnabled)
-        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
-        #endif
         .environment(\.trackVersions, platforms)
-        .phoneCoverFlow(title: String(localized: "最近播放"), tracks: displayed.map(\.song), isLoading: isLoading && error == nil, cover: nil,
-                        source: .none, context: .recents)
-        .loadingCrossfade(isLoading && records.isEmpty)
-        .musicLibraryArtworkBackground(records.first?.song.album.picUrl)
-        .musicLibraryNavigationTitle(String(localized: "最近播放"), enabled: trackLayout.usesPanel)
+        .modifier(SongCollectionPageChrome(
+            title: String(localized: "最近播放"),
+            artworkURL: records.first?.song.album.picUrl,
+            usesPhoneHeader: trackLayout.phoneLayout.isEnabled,
+            isLoading: isLoading && records.isEmpty,
+            coverFlowTracks: displayed.map(\.song),
+            isCoverFlowLoading: isLoading && error == nil,
+            playContext: .recents,
+            navigationTitleEnabled: trackLayout.usesPanel,
+            showSearch: $showSearch,
+            filter: $filter
+        ))
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .scrollDismissesKeyboard(.interactively)
-        .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
         .toolbar {
             if trackLayout.phoneLayout.isEnabled && !(provider == nil && isLoading && records.isEmpty) {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -316,89 +315,100 @@ private struct CloudList: View {
                           uniquingKeysWith: { first, _ in first })
     }
 
+    @ViewBuilder
+    private func cloudHeader(tracks: [Track], displayed: [Track]) -> some View {
+        // A drive still loading keeps its header, so another can be chosen.
+        if provider == nil && isLoading && isEmpty {
+            MusicLibraryHeaderSkeleton(showsSaveButton: false)
+        } else {
+            MusicLibraryHeader(title: String(localized: "音乐云盘"), icon: "icloud.fill",
+                               tracks: tracks, subtitle: subtitle, filter: $filter, sort: $sort,
+                               uploadTargets: uploadTargets, upload: { pickUploads(to: $0) },
+                               isUploading: isUploading,
+                               historySource: $selection, historyProviders: providers,
+                               historyAll: (String(localized: "全部云盘"), "icloud.fill",
+                                            String(localized: "云盘来源"), "cloudSourceMenu"),
+                               movesMoreToTopBarOnPhone: true,
+                               showSearch: $showSearch,
+                               onShufflePlay: {
+                                   player.playShuffled(tracks: displayed, source: .cloud, context: .cloud)
+                               }) {
+                player.play(tracks: displayed, source: .cloud, context: .cloud)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cloudContent(tracks: [Track], displayed: [Track]) -> some View {
+        if drives.isEmpty {
+            EmptyStateView(icon: "icloud", title: "暂无可用的云盘",
+                           subtitle: "登录网易云音乐、QQ音乐或酷狗音乐后，可在这里查看云盘")
+                .frame(minHeight: 300)
+        } else if isLoading && isEmpty {
+            MusicLibraryLoadingView()
+        } else if let error, isEmpty {
+            ErrorStateView(message: error) { Task { await load() } }
+        } else if isEmpty {
+            EmptyStateView(icon: "icloud", title: "云盘还没有歌曲",
+                           subtitle: uploadTargets.isEmpty ? "在音乐平台客户端上传后，可在这里刷新查看" : "在更多操作中上传，将本地音乐添加到云盘")
+                .frame(minHeight: 300)
+        } else if displayed.isEmpty && !tracks.isEmpty {
+            EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
+                           subtitle: "试试其他歌名、歌手或专辑")
+                .frame(minHeight: 180)
+        } else if !displayed.isEmpty {
+            MusicTrackPanel(
+                tracks: displayed,
+                source: .cloud,
+                context: .cloud,
+                showsLikeButton: false,
+                showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
+                showsMoreMenu: true,
+                onDeleteFromCloud: uploadTargets.isEmpty ? nil : { track in
+                    guard deletingIDs.isEmpty, track.provider.supports(.cloudChanges) else { return }
+                    pendingDeletion = track
+                    showsDeleteConfirmation = true
+                }
+            )
+        }
+        ForEach(drives.filter { $0.provider.descriptor.listsUnmatchedCloudFiles }, id: \.userID) { drive in
+            ForEach(drive.items.filter { $0.simpleSong == nil }) { item in
+                HStack {
+                    Label(item.songName ?? String(localized: "云盘文件"), systemImage: "doc")
+                    Spacer()
+                    Text("未匹配曲库").foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.vertical, Theme.Spacing.control)
+            }
+        }
+    }
+
     var body: some View {
         let _ = revision
         let tracks = tracks
         let displayed = sort.tracks(tracks, matching: filter)
         SongCollectionSplitPage {
-            // A drive still loading keeps its header, so another can be chosen.
-            if provider == nil && isLoading && isEmpty {
-                MusicLibraryHeaderSkeleton(showsSaveButton: false)
-            } else {
-                MusicLibraryHeader(title: String(localized: "音乐云盘"), icon: "icloud.fill",
-                                   tracks: tracks, subtitle: subtitle, filter: $filter, sort: $sort,
-                                   uploadTargets: uploadTargets, upload: { pickUploads(to: $0) },
-                                   isUploading: isUploading,
-                                   historySource: $selection, historyProviders: providers,
-                                   historyAll: (String(localized: "全部云盘"), "icloud.fill",
-                                                String(localized: "云盘来源"), "cloudSourceMenu"),
-                                   movesMoreToTopBarOnPhone: true,
-                                   showSearch: $showSearch,
-                                   onShufflePlay: {
-                                       player.playShuffled(tracks: displayed, source: .cloud, context: .cloud)
-                                   }) {
-                    player.play(tracks: displayed, source: .cloud, context: .cloud)
-                }
-            }
+            cloudHeader(tracks: tracks, displayed: displayed)
         } content: {
-            if drives.isEmpty {
-                EmptyStateView(icon: "icloud", title: "暂无可用的云盘",
-                               subtitle: "登录网易云音乐、QQ音乐或酷狗音乐后，可在这里查看云盘")
-                    .frame(minHeight: 300)
-            } else if isLoading && isEmpty {
-                MusicLibraryLoadingView()
-            } else if let error, isEmpty {
-                ErrorStateView(message: error) { Task { await load() } }
-            } else if isEmpty {
-                EmptyStateView(icon: "icloud", title: "云盘还没有歌曲",
-                               subtitle: uploadTargets.isEmpty ? "在音乐平台客户端上传后，可在这里刷新查看" : "在更多操作中上传，将本地音乐添加到云盘")
-                    .frame(minHeight: 300)
-            } else if displayed.isEmpty && !tracks.isEmpty {
-                EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
-                               subtitle: "试试其他歌名、歌手或专辑")
-                    .frame(minHeight: 180)
-            } else if !displayed.isEmpty {
-                MusicTrackPanel(
-                    tracks: displayed,
-                    source: .cloud,
-                    context: .cloud,
-                    showsLikeButton: false,
-                    showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
-                    showsMoreMenu: true,
-                    onDeleteFromCloud: uploadTargets.isEmpty ? nil : { track in
-                        guard deletingIDs.isEmpty, track.provider.supports(.cloudChanges) else { return }
-                        pendingDeletion = track
-                        showsDeleteConfirmation = true
-                    }
-                )
-            }
-            ForEach(drives.filter { $0.provider.descriptor.listsUnmatchedCloudFiles }, id: \.userID) { drive in
-                ForEach(drive.items.filter { $0.simpleSong == nil }) { item in
-                    HStack {
-                        Label(item.songName ?? String(localized: "云盘文件"), systemImage: "doc")
-                        Spacer()
-                        Text("未匹配曲库").foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, Theme.Layout.contentInset)
-                    .padding(.vertical, Theme.Spacing.control)
-                }
-            }
+            cloudContent(tracks: tracks, displayed: displayed)
         }
-        #if os(iOS)
-        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, trackLayout.phoneLayout.isEnabled)
-        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
-        #endif
         .environment(\.trackVersions, platforms)
         .onReceive(Publishers.MergeMany(drives.map { $0.resource.objectWillChange })) { _ in revision &+= 1 }
-        .phoneCoverFlow(title: String(localized: "音乐云盘"), tracks: displayed, isLoading: isLoading, cover: nil, source: .cloud, context: .cloud)
-        .loadingCrossfade(isLoading && isEmpty)
-        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
-        .musicLibraryNavigationTitle(String(localized: "音乐云盘"), enabled: trackLayout.usesPanel)
+        .modifier(SongCollectionPageChrome(
+            title: String(localized: "音乐云盘"),
+            artworkURL: tracks.first?.album.picUrl,
+            usesPhoneHeader: trackLayout.phoneLayout.isEnabled,
+            isLoading: isLoading && isEmpty,
+            coverFlowTracks: displayed,
+            isCoverFlowLoading: isLoading,
+            playSource: .cloud,
+            playContext: .cloud,
+            navigationTitleEnabled: trackLayout.usesPanel,
+            showSearch: $showSearch,
+            filter: $filter
+        ))
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .scrollDismissesKeyboard(.interactively)
-        .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
         .toolbar {
             if trackLayout.phoneLayout.isEnabled && !(provider == nil && isLoading && isEmpty) {
                 ToolbarItem(placement: .topBarTrailing) {

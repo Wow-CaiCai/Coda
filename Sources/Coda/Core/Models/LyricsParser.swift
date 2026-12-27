@@ -253,11 +253,8 @@ enum LyricsParser {
         var lines = native.enumerated().map { adapt($0.element, id: $0.offset, wordTiming: true) }
         if includeAnnotations {
             if RomajiTranscriber.isJapanese(lines.map(\.text)) {
-                for index in lines.indices {
-                    if lines[index].romaji == nil {
-                        lines[index].romaji = RomajiTranscriber.transcribe(lines[index].text)
-                    }
-                    lines[index].furigana = Furigana.segments(for: lines[index].text)
+                for index in lines.indices where lines[index].romaji == nil {
+                    lines[index].romaji = RomajiTranscriber.transcribe(lines[index].text)
                 }
             } else {
                 for index in lines.indices { lines[index].romaji = nil }

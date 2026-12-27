@@ -161,7 +161,7 @@ public class RemoteAudioSource: AudioStreamSource {
     {
         let metadataParser = MetadataParser()
         let metadataProcessor = MetadataStreamProcessor(parser: metadataParser.eraseToAnyParser())
-        let netStatusProvider = NetStatusService(network: NWPathMonitor())
+        let netStatusProvider = SharedNetStatusProvider()
         let icyheaderProcessor = IcycastHeadersProcessor()
         let retrierTimeout = Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil)
         self.init(networking: networking,

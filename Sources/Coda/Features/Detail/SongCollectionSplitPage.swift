@@ -103,3 +103,56 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
         }
     }
 }
+
+/// Shared navigation chrome, full-bleed top-edge glass behavior, Cover Flow
+/// registration, artwork backdrop, and phone search overlay for song-collection pages.
+struct SongCollectionPageChrome: ViewModifier {
+    let title: String
+    let artworkURL: String?
+    let usesPhoneHeader: Bool
+    var delaysTopScrollBlur: Bool? = nil
+    var ignoresTopSafeArea: Bool? = nil
+    let isLoading: Bool
+    let coverFlowTracks: [Track]
+    var isCoverFlowLoading: Bool? = nil
+    var playSource: PlaySource = .none
+    var playContext: PlayContext? = nil
+    var navigationTitleEnabled: Bool = true
+    var inlineNavigationTitle: Bool = true
+    var searchOverlayEnabled: Bool? = nil
+    @Binding var showSearch: Bool
+    @Binding var filter: String
+    var searchPrompt: String = String(localized: "搜索歌曲")
+
+    func body(content: Content) -> some View {
+        content
+            #if os(iOS)
+            .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+            .environment(\.delaysTopScrollBlurUntilHeroExits, delaysTopScrollBlur ?? usesPhoneHeader)
+            .ignoresSafeArea(edges: (ignoresTopSafeArea ?? usesPhoneHeader) ? .top : [])
+            #endif
+            .loadingCrossfade(isLoading)
+            .phoneCoverFlow(
+                title: title,
+                tracks: coverFlowTracks,
+                isLoading: isCoverFlowLoading ?? isLoading,
+                cover: nil,
+                source: playSource,
+                context: playContext
+            )
+            // Applied to the content (not inside `.background`) so the artwork's
+            // light/dark verdict also drives the foreground color scheme.
+            .musicLibraryArtworkBackground(artworkURL)
+            .musicLibraryNavigationTitle(title, enabled: navigationTitleEnabled)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(inlineNavigationTitle ? .inline : .large)
+            .scrollDismissesKeyboard(.interactively)
+            .modifier(DetailSearchOverlayModifier(
+                enabled: searchOverlayEnabled ?? usesPhoneHeader,
+                isPresented: $showSearch,
+                text: $filter,
+                prompt: searchPrompt
+            ))
+            #endif
+    }
+}

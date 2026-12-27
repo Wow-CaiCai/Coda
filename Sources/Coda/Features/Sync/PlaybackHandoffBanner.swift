@@ -7,14 +7,13 @@ struct PlaybackHandoffBanner: View {
     @ObservedObject private var sync = SyncService.shared
     @ObservedObject private var account = AccountStore.shared
     @ObservedObject private var chrome = PlayerChromeState.shared
-    @State private var dismissedRecordID: UUID?
 
     private var activeSessionRecord: SyncRecord<PlaybackCheckpoint>? {
         guard !chrome.hasCurrentTrack,
               let accountID = account.authenticatedAccountID else { return nil }
         return sync.sessions.first { record in
             guard let session = record.payload, session.accountID == accountID else { return false }
-            return record.id != dismissedRecordID
+            return !sync.isHandoffBannerDismissed(for: record)
         }
     }
 
@@ -62,7 +61,7 @@ struct PlaybackHandoffBanner: View {
 
                 Button {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                        dismissedRecordID = record.id
+                        sync.dismissHandoffBanner(for: record)
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -70,8 +69,11 @@ struct PlaybackHandoffBanner: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 22, height: 22)
                         .background(Color.primary.opacity(0.06), in: Circle())
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(-7)
                 .accessibilityLabel("关闭")
             }
             .padding(.horizontal, Theme.Spacing.control)

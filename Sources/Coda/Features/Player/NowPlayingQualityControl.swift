@@ -1,6 +1,141 @@
 import SwiftUI
 import Combine
 
+/// Narrow observable state for the always-mounted scrubber quality badge so
+/// unrelated `PlayerService`, `AccountStore`, `SettingsManager`, `DownloadManager`,
+/// and `CustomSourceStore` mutations never re-evaluate `NowPlayingQualityControl`
+/// while its popover is closed.
+@MainActor
+private final class QualityBadgeState: ObservableObject {
+    struct Snapshot: Equatable {
+        var hasTrack: Bool
+        var trackID: Int?
+        var title: String
+        var badgeQuality: AudioQuality?
+        var isSwitching: Bool
+        var isDownloaded: Bool
+        var isCached: Bool
+    }
+
+    @Published private(set) var snapshot: Snapshot
+    private var cachedQualities: Set<AudioQuality> = []
+    private var cachedCheckTask: Task<Void, Never>?
+    private var lastCheckedKey: String = ""
+    private var cancellables: Set<AnyCancellable> = []
+
+    init() {
+        self.snapshot = Self.makeSnapshot(cachedQualities: [])
+        let player = PlayerService.shared
+        let downloads = DownloadManager.shared
+        let settings = SettingsManager.shared
+        Publishers.MergeMany([
+            player.$currentTrack.map { $0?.id }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            player.$audioQualityBadgeState.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            player.$servedQuality.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            player.$isSwitchingAudioQuality.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            player.$localAudioPlaybackKind.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            downloads.$offlineTracks.map { _ in () }.eraseToAnyPublisher(),
+            downloads.$cachedTrackIDs.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            settings.$enableAudioCache.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+        ])
+        .sink { [weak self] in
+            // Deliver after the originating @Published property finishes mutating.
+            Task { @MainActor [weak self] in
+                self?.refresh()
+            }
+        }
+        .store(in: &cancellables)
+        refreshCachedQualitiesIfNeeded()
+    }
+
+    deinit {
+        cachedCheckTask?.cancel()
+    }
+
+    private func refresh() {
+        let next = Self.makeSnapshot(cachedQualities: cachedQualities)
+        if next != snapshot {
+            snapshot = next
+        }
+        refreshCachedQualitiesIfNeeded()
+    }
+
+    private func refreshCachedQualitiesIfNeeded() {
+        let player = PlayerService.shared
+        guard let trackID = player.currentTrack?.id else {
+            lastCheckedKey = ""
+            cachedCheckTask?.cancel()
+            if !cachedQualities.isEmpty {
+                cachedQualities = []
+                let next = Self.makeSnapshot(cachedQualities: [])
+                if next != snapshot { snapshot = next }
+            }
+            return
+        }
+        let served = player.servedQuality ?? ""
+        let localKind = String(describing: player.localAudioPlaybackKind)
+        let isCachedID = DownloadManager.shared.cachedTrackIDs.contains(trackID)
+        let cacheEnabled = SettingsManager.shared.enableAudioCache
+        let key = "\(trackID):\(served):\(localKind):\(isCachedID):\(cacheEnabled)"
+        guard key != lastCheckedKey else { return }
+        lastCheckedKey = key
+        cachedCheckTask?.cancel()
+        if player.localAudioPlaybackKind == .cached || !isCachedID || !cacheEnabled {
+            if !cachedQualities.isEmpty {
+                cachedQualities = []
+                let next = Self.makeSnapshot(cachedQualities: [])
+                if next != snapshot { snapshot = next }
+            }
+            return
+        }
+        cachedCheckTask = Task { @MainActor [weak self] in
+            let cached = (try? await AudioCache.shared.cachedQualities(for: trackID)) ?? []
+            guard !Task.isCancelled, let self, PlayerService.shared.currentTrack?.id == trackID else { return }
+            self.cachedQualities = Set(cached)
+            let next = Self.makeSnapshot(cachedQualities: self.cachedQualities)
+            if next != self.snapshot { self.snapshot = next }
+        }
+    }
+
+    private static func makeSnapshot(cachedQualities: Set<AudioQuality>) -> Snapshot {
+        let player = PlayerService.shared
+        let trackID = player.currentTrack?.id
+        let currentQuality = player.servedQuality.flatMap(AudioQuality.init(rawValue:))
+        let title: String
+        let badgeQuality: AudioQuality?
+        if player.audioQualityBadgeState == nil, trackID != nil {
+            title = String(localized: "音质")
+            badgeQuality = nil
+        } else {
+            switch player.audioQualityBadgeState {
+            case .quality(let level):
+                let q = AudioQuality(rawValue: level)
+                title = q.map { AudioQualityOption(quality: $0, title: "").badgeText } ?? String(localized: "音质")
+                badgeQuality = q
+            case .externalSource:
+                title = currentQuality.map { AudioQualityOption(quality: $0, title: "").badgeText } ?? String(localized: "音质")
+                badgeQuality = currentQuality
+            case nil:
+                title = ""
+                badgeQuality = nil
+            }
+        }
+        let isDownloaded = player.localAudioPlaybackKind == .downloaded
+            || trackID.map { DownloadManager.shared.isDownloaded(trackID: $0) } == true
+        let isCached = player.localAudioPlaybackKind == .cached
+            || currentQuality.map { cachedQualities.contains($0) } == true
+        return Snapshot(
+            hasTrack: trackID != nil,
+            trackID: trackID,
+            title: title,
+            badgeQuality: badgeQuality,
+            isSwitching: player.isSwitchingAudioQuality,
+            isDownloaded: isDownloaded,
+            isCached: isCached
+        )
+    }
+}
+
 /// Show the last resolved stream quality until the next stream resolves.
 struct NowPlayingQualityControl: View {
     /// The scrubber row's coordinate space, in which `visibleFrame` is reported.
@@ -22,28 +157,10 @@ struct NowPlayingQualityControl: View {
         NotificationCenter.default.post(name: openPopoverNotification, object: nil)
     }
 
-    private enum PopoverPage: Equatable { case quality, sources }
-
-    @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var account: AccountStore
+    @StateObject private var badge = QualityBadgeState()
     @ObservedObject private var autoMix = PlayerService.shared.autoMixStatus
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject private var settings = SettingsManager.shared
-    @ObservedObject private var downloads = DownloadManager.shared
-    @ObservedObject private var customSources = CustomSourceStore.shared
-    @StateObject private var sourceProbe = InlineSourceProbeModel()
-    @State private var qualities: [AudioQualityOption] = []
-    @State private var externalQualities: [AudioQualityOption] = []
-    @State private var loading = false
-    @State private var failed = false
     @State private var showQualityPopover = false
-    @State private var popoverPage: PopoverPage = .quality
-    @State private var cachedQualities: Set<AudioQuality> = []
-    @State private var downloadedQualities: Set<AudioQuality> = []
-    @State private var cachedQualityOptions: [AudioQualityOption] = []
-    @State private var qualityLoadTask: Task<Void, Never>?
-    @State private var capProbeTask: Task<Void, Never>?
-    @State private var probedCapKey: String?
     #if os(macOS)
     @State private var macPopoverMaxHeight: CGFloat = 360
     #endif
@@ -56,36 +173,151 @@ struct NowPlayingQualityControl: View {
         #endif
     }
 
+    var body: some View {
+        let state = badge.snapshot
+        ZStack {
+            if autoMix.isActive {
+                AutoMixStatusPill(status: autoMix)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            } else if !state.title.isEmpty {
+                // Keep the trigger separate from the scrubber gesture.
+                qualityMenu(state: state)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: autoMix.isActive)
+        .onChange(of: autoMix.isActive) { active in
+            if active && showQualityPopover {
+                showQualityPopover = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.openPopoverNotification)) { _ in
+            let current = badge.snapshot
+            guard !autoMix.isActive, !current.title.isEmpty, current.hasTrack,
+                  !current.isSwitching else { return }
+            showQualityPopover = true
+        }
+    }
+
+    private func qualityMenu(state: QualityBadgeState.Snapshot) -> some View {
+        Button {
+            showQualityPopover.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                if state.isSwitching {
+                    ProgressView().controlSize(.mini).tint(.white)
+                } else if state.isDownloaded {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                } else if state.isCached {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                } else if let badgeQuality = state.badgeQuality,
+                          [AudioQuality.lossless, .hires, .jyeffect, .sky, .jymaster].contains(badgeQuality) {
+                    QualityWaveMark()
+                        .stroke(style: StrokeStyle(lineWidth: 0.85, lineCap: .round, lineJoin: .round))
+                        .frame(width: 15, height: 11)
+                }
+                Text(state.title)
+                    .lineLimit(1)
+            }
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(.white.opacity(0.70))
+            .padding(.horizontal, 7)
+            .frame(height: 21)
+            .overlay {
+                Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.75)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .contentShape(Capsule())
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.rowSpace)) } action: { frame in
+                visibleFrame?.wrappedValue = frame
+            }
+            #if os(macOS)
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { minY in
+                guard minY.isFinite, minY > 0 else { return }
+                let available = max(140, min(420, floor(minY - 36)))
+                if abs(available - macPopoverMaxHeight) > 1 {
+                    macPopoverMaxHeight = available
+                }
+            }
+            #endif
+            .frame(maxWidth: .infinity, minHeight: 24)
+        }
+        .buttonStyle(.plain)
+        .disabled(state.title.isEmpty || !state.hasTrack || state.isSwitching)
+        .accessibilityLabel("当前音质")
+        .accessibilityValue(state.title)
+        .accessibilityHint("选择当前歌曲音质")
+        .accessibilityIdentifier("nowPlayingAudioQuality")
+        .popover(isPresented: $showQualityPopover, attachmentAnchor: .rect(.bounds), arrowEdge: Self.popoverArrowEdge) {
+            Group {
+                #if os(macOS)
+                NowPlayingQualityPopoverContent(
+                    isPresented: $showQualityPopover,
+                    maxHeight: macPopoverMaxHeight
+                )
+                #else
+                NowPlayingQualityPopoverContent(isPresented: $showQualityPopover)
+                #endif
+            }
+            .preferredColorScheme(.dark)
+            .modifier(CompactQualityPopoverPresentation())
+        }
+        .onChange(of: showQualityPopover) { presented in
+            NotificationCenter.default.post(
+                name: Self.popoverPresentationChangedNotification,
+                object: nil,
+                userInfo: ["presented": presented]
+            )
+        }
+        .onDisappear {
+            if showQualityPopover {
+                showQualityPopover = false
+            }
+            NotificationCenter.default.post(
+                name: Self.popoverPresentationChangedNotification,
+                object: nil,
+                userInfo: ["presented": false]
+            )
+        }
+    }
+}
+
+/// Heavyweight quality & source-switch popover content, mounted only while the
+/// popover is actually open so its 6 store subscriptions and network probes stay
+/// completely inactive during normal playback.
+private struct NowPlayingQualityPopoverContent: View {
+    private enum PopoverPage: Equatable { case quality, sources }
+
+    @Binding var isPresented: Bool
+    #if os(macOS)
+    let maxHeight: CGFloat
+    #endif
+
+    @ObservedObject private var player = PlayerService.shared
+    @ObservedObject private var account = AccountStore.shared
+    @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var downloads = DownloadManager.shared
+    @ObservedObject private var customSources = CustomSourceStore.shared
+    @StateObject private var sourceProbe = InlineSourceProbeModel()
+    @State private var qualities: [AudioQualityOption] = []
+    @State private var externalQualities: [AudioQualityOption] = []
+    @State private var loading = false
+    @State private var failed = false
+    @State private var popoverPage: PopoverPage = .quality
+    @State private var cachedQualities: Set<AudioQuality> = []
+    @State private var downloadedQualities: Set<AudioQuality> = []
+    @State private var cachedQualityOptions: [AudioQualityOption] = []
+    @State private var capProbeTask: Task<Void, Never>?
+    @State private var probedCapKey: String?
+
     private var currentQuality: AudioQuality? {
         player.servedQuality.flatMap(AudioQuality.init(rawValue:))
     }
 
-    private var title: String {
-        // KuGou can resolve a playable stream without reporting its encoding.
-        // Keep the menu available without presenting the preference as fact.
-        if player.audioQualityBadgeState == nil, player.currentTrack != nil {
-            return String(localized: "音质")
-        }
-        switch player.audioQualityBadgeState {
-        case .quality(let level):
-            return AudioQuality(rawValue: level).map(qualityTitle) ?? String(localized: "音质")
-        case .externalSource:
-            return currentQuality.map(qualityTitle) ?? String(localized: "音质")
-        case nil:
-            return ""
-        }
-    }
-
     private func qualityTitle(_ quality: AudioQuality) -> String {
         AudioQualityOption(quality: quality, title: "").badgeText
-    }
-
-    private var badgeQuality: AudioQuality? {
-        switch player.audioQualityBadgeState {
-        case .quality(let level): return AudioQuality(rawValue: level)
-        case .externalSource: return currentQuality
-        case nil: return nil
-        }
     }
 
     /// The track plays from another source, so the platform's tiers do not apply.
@@ -177,136 +409,32 @@ struct NowPlayingQualityControl: View {
     }
 
     var body: some View {
-        ZStack {
-            if autoMix.isActive {
-                AutoMixStatusPill(status: autoMix)
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
-            } else if !title.isEmpty {
-                // Keep the trigger separate from the scrubber gesture.
-                qualityMenu
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
-            }
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: autoMix.isActive)
-        .onReceive(NotificationCenter.default.publisher(for: Self.openPopoverNotification)) { _ in
-            guard !autoMix.isActive, !title.isEmpty, player.currentTrack != nil,
-                  !player.isSwitchingAudioQuality else { return }
-            showQualityPopover = true
-        }
-        .task(id: "\(player.currentTrack?.id ?? 0):\(account.offlineScope):\(player.currentExternalSourceID?.rawValue ?? ""):\(player.pinnedSource?.pin.sourceID ?? "")") {
-            await loadQualities()
-        }
-        .task(id: "\(player.currentTrack?.id ?? 0):\(player.servedQuality ?? ""):\(String(describing: player.localAudioPlaybackKind)):\(player.currentExternalSourceID?.rawValue ?? ""):\(downloads.isDownloaded(trackID: player.currentTrack?.id ?? 0)):\(downloads.offlineTracks.count)") {
-            await loadCachedQualities()
-        }
-    }
-
-    private var isCurrentTrackDownloaded: Bool {
-        if player.localAudioPlaybackKind == .downloaded { return true }
-        if let currentQuality, downloadedQualities.contains(currentQuality) { return true }
-        if let trackID = player.currentTrack?.id, downloads.isDownloaded(trackID: trackID) { return true }
-        return false
-    }
-
-    private var isCurrentTrackCached: Bool {
-        if player.localAudioPlaybackKind == .cached { return true }
-        if let currentQuality, cachedQualities.contains(currentQuality) { return true }
-        return false
-    }
-
-    private var qualityMenu: some View {
-        Button {
-            showQualityPopover.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                if player.isSwitchingAudioQuality {
-                    ProgressView().controlSize(.mini).tint(.white)
-                } else if isCurrentTrackDownloaded {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                } else if isCurrentTrackCached {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                } else if let badgeQuality,
-                          [AudioQuality.lossless, .hires, .jyeffect, .sky, .jymaster].contains(badgeQuality) {
-                    QualityWaveMark()
-                        .stroke(style: StrokeStyle(lineWidth: 0.85, lineCap: .round, lineJoin: .round))
-                        .frame(width: 15, height: 11)
-                }
-                Text(title)
-                    .lineLimit(1)
-            }
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.white.opacity(0.70))
-            .padding(.horizontal, 7)
-            .frame(height: 21)
-            .overlay {
-                Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.75)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .contentShape(Capsule())
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.rowSpace)) } action: { frame in
-                visibleFrame?.wrappedValue = frame
-            }
+        Group {
             #if os(macOS)
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { minY in
-                guard minY.isFinite, minY > 0 else { return }
-                let available = max(140, min(420, floor(minY - 36)))
-                if abs(available - macPopoverMaxHeight) > 1 {
-                    macPopoverMaxHeight = available
-                }
-            }
-            #endif
-            .frame(maxWidth: .infinity, minHeight: 24)
-        }
-        .buttonStyle(.plain)
-        .disabled(title.isEmpty || player.currentTrack == nil || player.isSwitchingAudioQuality)
-        .accessibilityLabel("当前音质")
-        .accessibilityValue(title)
-        .accessibilityHint("选择当前歌曲音质")
-        .accessibilityIdentifier("nowPlayingAudioQuality")
-        .popover(isPresented: $showQualityPopover, attachmentAnchor: .rect(.bounds), arrowEdge: Self.popoverArrowEdge) {
-            Group {
-                #if os(macOS)
-                MacUpwardPopoverScrollContainer(maxHeight: macPopoverMaxHeight) {
-                    switch popoverPage {
-                    case .quality:
-                        qualityPopoverContent
-                    case .sources:
-                        sourceSwitchPopoverContent
-                    }
-                }
-                #else
+            MacUpwardPopoverScrollContainer(maxHeight: maxHeight) {
                 switch popoverPage {
                 case .quality:
                     qualityPopoverContent
                 case .sources:
                     sourceSwitchPopoverContent
                 }
-                #endif
             }
-            .preferredColorScheme(.dark)
-            .modifier(CompactQualityPopoverPresentation())
+            #else
+            switch popoverPage {
+            case .quality:
+                qualityPopoverContent
+            case .sources:
+                sourceSwitchPopoverContent
+            }
+            #endif
         }
-        .onChange(of: showQualityPopover) { presented in
-            NotificationCenter.default.post(
-                name: Self.popoverPresentationChangedNotification,
-                object: nil,
-                userInfo: ["presented": presented]
-            )
-            if presented {
-                Task { await loadCachedQualities() }
-                if let track = player.currentTrack, let sourceID = activeCustomSourceID {
-                    sourceProbe.probeSourceIfNeeded(track: track, sourceID: sourceID, force: true)
-                } else {
-                    refreshQualities(clearExisting: false)
-                }
-            } else {
-                popoverPage = .quality
-            }
+        .task(id: "\(player.currentTrack?.id ?? 0):\(account.offlineScope ?? ""):\(player.currentExternalSourceID?.rawValue ?? ""):\(player.pinnedSource?.pin.sourceID ?? "")") {
+            await loadQualities()
+        }
+        .task(id: "\(player.currentTrack?.id ?? 0):\(player.servedQuality ?? ""):\(String(describing: player.localAudioPlaybackKind)):\(player.currentExternalSourceID?.rawValue ?? ""):\(downloads.isDownloaded(trackID: player.currentTrack?.id ?? 0)):\(downloads.offlineTracks.count)") {
+            await loadCachedQualities()
         }
         .onChange(of: player.currentTrack?.id) { _ in
-            qualityLoadTask?.cancel()
             capProbeTask?.cancel()
             probedCapKey = nil
             popoverPage = .quality
@@ -316,13 +444,7 @@ struct NowPlayingQualityControl: View {
             sourceProbe.reset()
         }
         .onDisappear {
-            qualityLoadTask?.cancel()
             capProbeTask?.cancel()
-            NotificationCenter.default.post(
-                name: Self.popoverPresentationChangedNotification,
-                object: nil,
-                userInfo: ["presented": false]
-            )
             sourceProbe.reset()
         }
     }
@@ -391,7 +513,7 @@ struct NowPlayingQualityControl: View {
                     DownloadSourceSearch.rank(option.quality) > DownloadSourceSearch.rank($0)
                 } == true
                 Button {
-                    showQualityPopover = false
+                    isPresented = false
                     if isLocallyAvailable {
                         Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false, persistPreference: false) }
                     } else if let sourceID = activeCustomSourceID,
@@ -689,7 +811,7 @@ struct NowPlayingQualityControl: View {
 
         return Button {
             guard let targetQuality else { return }
-            showQualityPopover = false
+            isPresented = false
             if !isCurrent {
                 let cachedData = sourceProbe.officialSongData
                 Task { await player.switchSource(to: .official(targetQuality), prefetchedOfficial: cachedData) }
@@ -734,7 +856,7 @@ struct NowPlayingQualityControl: View {
 
         return Button {
             guard let targetQuality else { return }
-            showQualityPopover = false
+            isPresented = false
             if !isCurrent {
                 let cachedStream = probe.stream
                 Task { await player.switchSource(to: .platform(probe.sourceID, targetQuality), prefetchedStream: cachedStream) }
@@ -769,7 +891,7 @@ struct NowPlayingQualityControl: View {
             guard let pin = sourceProbe.preferredPin(for: source, preferredQuality: settings.preferredPlaybackQuality) else {
                 return
             }
-            showQualityPopover = false
+            isPresented = false
             if !isCurrent {
                 Task { await player.switchSource(to: .custom(pin)) }
             }
@@ -833,14 +955,6 @@ struct NowPlayingQualityControl: View {
     }
 
     @MainActor
-    private func refreshQualities(clearExisting: Bool) {
-        qualityLoadTask?.cancel()
-        qualityLoadTask = Task { @MainActor in
-            await loadQualities(clearExisting: clearExisting)
-        }
-    }
-
-    @MainActor
     private func loadQualities(clearExisting: Bool = true) async {
         guard let track = player.currentTrack else { qualities = []; externalQualities = []; return }
         let id = track.id
@@ -849,7 +963,7 @@ struct NowPlayingQualityControl: View {
             loading = false
             failed = false
             sourceProbe.attachSearchIfNeeded(track: track)
-            if showQualityPopover {
+            if isPresented {
                 sourceProbe.probeSourceIfNeeded(track: track, sourceID: sourceID, force: true)
             }
             return
@@ -863,7 +977,7 @@ struct NowPlayingQualityControl: View {
                   activeExternalPlatformSourceID == source else { return }
             externalQualities = result
             loading = false
-            if showQualityPopover {
+            if isPresented {
                 probeOfficialQualityCapIfNeeded(for: track, sourceID: source, options: result)
             }
             return
@@ -893,7 +1007,7 @@ struct NowPlayingQualityControl: View {
                 qualities = result
             }
             loading = false
-            if showQualityPopover, !playsExternalSource {
+            if isPresented, !playsExternalSource {
                 probeOfficialQualityCapIfNeeded(for: track, sourceID: nil, options: result)
             }
         } catch {

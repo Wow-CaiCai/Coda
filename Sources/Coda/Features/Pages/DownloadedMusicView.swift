@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UniformTypeIdentifiers
+#endif
 
 /// A music-library page, sharing the liked songs panel on iPad.
 /// Only explicitly retained downloads belong here; automatic caches stay private.
@@ -19,8 +22,15 @@ struct DownloadedMusicView: View {
     @State private var pendingRemoval: Set<Int> = []
     @State private var isRemoving = false
     @State private var isScanningLocal = false
-    @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @StateObject private var filePicker = FilePicker()
+    @State private var pendingImportURLs: [URL] = []
+    @State private var pendingImportIsFolder = false
+    @State private var showImportModeAlert = false
+    @State private var isImportingLocal = false
+    #endif
     #if os(macOS)
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var directoryController = MacDownloadDirectoryController()
     #endif
 
@@ -42,7 +52,12 @@ struct DownloadedMusicView: View {
     var body: some View {
         let displayed = trackLayout.usesPanel ? sort.tracks(tracks, matching: filter) : tracks
         let visible = !downloads.isReady && downloads.errorMessage == nil ? [] : displayed
-        SongCollectionSplitPage {
+        let alphabetIndex = sort.alphabetIndexData(
+            for: visible,
+            filter: filter,
+            usesSectionHeaders: phoneLayout.isEnabled
+        )
+        SongCollectionSplitPage(alphabetIndex: alphabetIndex) {
             Group {
                 if !downloads.isReady && downloads.errorMessage == nil {
                     MusicLibraryHeaderSkeleton(showsSaveButton: false)
@@ -55,6 +70,9 @@ struct DownloadedMusicView: View {
                                            selectedIDs = []
                                            isSelecting = true
                                        }, scanLocal: localScanAction, isScanningLocal: localScanningState,
+                                       importLocalFiles: importLocalFilesAction,
+                                       importLocalFolder: importLocalFolderAction,
+                                       isImportingLocal: localImportingState,
                                        openDownloadDirectory: openDownloadDirectoryAction,
                                        changeDownloadDirectory: changeDownloadDirectoryAction,
                                        isChangingDownloadDirectory: isChangingDownloadDirectoryState,
@@ -92,7 +110,8 @@ struct DownloadedMusicView: View {
                     showsLikeButton: false,
                     showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
                     showsMoreMenu: !isSelecting,
-                    selection: isSelecting ? $selectedIDs : nil
+                    selection: isSelecting ? $selectedIDs : nil,
+                    alphabetSections: alphabetIndex?.usesSectionHeaders == true ? alphabetIndex?.sections : nil
                 )
                 .disabled(isRemoving)
             }
@@ -126,19 +145,27 @@ struct DownloadedMusicView: View {
         ))
         .panelRefresh(key: "downloads") { force in
             await downloads.start()
+            #if os(iOS)
+            if force, collectionID == nil {
+                await runLocalScan(automatic: false, triggeredByPull: true)
+            }
+            #else
             if force, collectionID == nil, SettingsManager.shared.autoScanLocalMusic {
                 await runLocalScan(automatic: true)
             }
+            #endif
             guard let ticket = refreshGate.begin(key: "downloads", lifetime: 60, force: force) else { return }
             await downloads.refreshLibrary()
             refreshGate.finish(ticket, success: true)
         }
+        #if os(macOS)
         .task(id: "\(collectionID ?? "all")|\(scenePhase == .active)") {
             guard scenePhase == .active, collectionID == nil,
                   SettingsManager.shared.autoScanLocalMusic else { return }
             await downloads.start()
             await runLocalScan(automatic: true)
         }
+        #endif
         #if os(iOS)
         .toolbar {
             if !trackLayout.usesPanel || isSelecting {
@@ -162,6 +189,9 @@ struct DownloadedMusicView: View {
                             },
                             scanLocal: localScanAction,
                             isScanningLocal: localScanningState,
+                            importLocalFiles: importLocalFilesAction,
+                            importLocalFolder: importLocalFolderAction,
+                            isImportingLocal: localImportingState,
                             openDownloadDirectory: openDownloadDirectoryAction,
                             changeDownloadDirectory: changeDownloadDirectoryAction,
                             isChangingDownloadDirectory: isChangingDownloadDirectoryState,
@@ -198,6 +228,24 @@ struct DownloadedMusicView: View {
             Button("移除下载", role: .destructive) { removeSelection() }
             Button("取消", role: .cancel) {}
         } message: { Text("歌曲仍会保留在歌单中。") }
+        #if os(iOS)
+        .filePickerHost(filePicker)
+        .alert("导入到 Coda 文件夹", isPresented: $showImportModeAlert) {
+            Button("复制到 Coda 文件夹") {
+                startExternalImport(mode: .copy)
+            }
+            Button("迁移到 Coda 文件夹") {
+                startExternalImport(mode: .move)
+            }
+            Button("取消", role: .cancel) {
+                pendingImportURLs = []
+            }
+        } message: {
+            Text(pendingImportIsFolder
+                ? String(localized: "选择将所选文件夹中的音频复制到「文件 - Coda/本地导入」，或从原位置迁移过去。")
+                : String(localized: "选择将所选歌曲复制到「文件 - Coda/本地导入」，或从原位置迁移过去。"))
+        }
+        #endif
         #if os(macOS)
         .modifier(MacDownloadDirectoryAlertModifier(controller: directoryController))
         #endif
@@ -239,11 +287,41 @@ struct DownloadedMusicView: View {
     }
 
     private var localScanAction: (() -> Void)? {
+        #if os(macOS)
         guard collectionID == nil else { return nil }
         return { startLocalScan() }
+        #else
+        return nil
+        #endif
     }
 
     private var localScanningState: Bool { isScanningLocal }
+
+    private var importLocalFilesAction: (() -> Void)? {
+        #if os(iOS)
+        guard collectionID == nil else { return nil }
+        return { pickExternalLocalAudio(folder: false) }
+        #else
+        return nil
+        #endif
+    }
+
+    private var importLocalFolderAction: (() -> Void)? {
+        #if os(iOS)
+        guard collectionID == nil else { return nil }
+        return { pickExternalLocalAudio(folder: true) }
+        #else
+        return nil
+        #endif
+    }
+
+    private var localImportingState: Bool {
+        #if os(iOS)
+        isImportingLocal
+        #else
+        false
+        #endif
+    }
 
     private var openDownloadDirectoryAction: (() -> Void)? {
         #if os(macOS)
@@ -271,12 +349,90 @@ struct DownloadedMusicView: View {
         #endif
     }
 
+    #if os(iOS)
+    private func pickExternalLocalAudio(folder: Bool) {
+        guard !isImportingLocal else { return }
+        let types: [UTType] = folder ? [.folder] : LocalImportedMusic.importableAudioContentTypes
+        filePicker.present(types, asCopy: false, allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
+                pendingImportURLs = urls
+                pendingImportIsFolder = folder
+                showImportModeAlert = true
+            case .failure(let error):
+                ToastCenter.shared.show(String(localized: "无法读取所选内容：\(error.localizedDescription)"))
+            }
+        }
+    }
+
+    private func startExternalImport(mode: LocalImportedMusic.ExternalImportMode) {
+        let urls = pendingImportURLs
+        pendingImportURLs = []
+        guard !urls.isEmpty, !isImportingLocal else { return }
+        isImportingLocal = true
+        ToastCenter.shared.show(mode == .move
+            ? String(localized: "正在迁移到 Coda 文件夹…")
+            : String(localized: "正在复制到 Coda 文件夹…"))
+        Task {
+            defer { isImportingLocal = false }
+            await downloads.start()
+            let (summary, _) = await downloads.importExternalLocalMusic(urls: urls, mode: mode)
+            ToastCenter.shared.show(Self.externalImportToastMessage(summary: summary, mode: mode))
+        }
+    }
+
+    private static func externalImportToastMessage(
+        summary: LocalImportedMusic.ExternalImportSummary,
+        mode: LocalImportedMusic.ExternalImportMode
+    ) -> String {
+        if summary.discoveredAudio == 0 {
+            return String(localized: "未在所选内容中发现支持的音频文件")
+        }
+        if summary.imported == 0, summary.alreadyInCoda > 0, summary.skippedDuplicates == 0, summary.failed == 0 {
+            return String(localized: "所选歌曲已在 Coda 文件夹中，已刷新列表")
+        }
+        if summary.imported == 0, summary.skippedDuplicates > 0, summary.failed == 0 {
+            return String(localized: "所选 \(summary.skippedDuplicates) 首歌曲已存在，已跳过")
+        }
+        if summary.imported == 0, summary.failed > 0 {
+            return String(localized: "导入失败（\(summary.failed) 首），请检查文件权限")
+        }
+
+        var parts: [String] = []
+        if mode == .move {
+            parts.append(String(localized: "已迁移 \(summary.imported) 首歌曲到 Coda 文件夹"))
+        } else {
+            parts.append(String(localized: "已复制 \(summary.imported) 首歌曲到 Coda 文件夹"))
+        }
+        if summary.copiedInsteadOfMoved > 0 {
+            parts.append(String(localized: "其中 \(summary.copiedInsteadOfMoved) 首原文件无法删除，已改为复制"))
+        }
+        if summary.skippedDuplicates > 0 {
+            parts.append(String(localized: "跳过 \(summary.skippedDuplicates) 首重复"))
+        }
+        if summary.alreadyInCoda > 0 {
+            parts.append(String(localized: "\(summary.alreadyInCoda) 首已在 Coda 文件夹中"))
+        }
+        if summary.failed > 0 {
+            parts.append(String(localized: "\(summary.failed) 首失败"))
+        }
+        let separator = Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "，" : ", "
+        return parts.joined(separator: separator)
+    }
+    #endif
+
+    #if os(macOS)
     private func startLocalScan() {
         Task { await runLocalScan(automatic: false) }
     }
+    #endif
 
-    private func runLocalScan(automatic: Bool) async {
+    private func runLocalScan(automatic: Bool, triggeredByPull: Bool = false) async {
         guard !isScanningLocal else { return }
+        #if os(iOS)
+        guard !isImportingLocal else { return }
+        #endif
         #if os(macOS)
         guard CodaPaths.publicDownloads != nil else {
             if !automatic {
@@ -291,6 +447,14 @@ struct DownloadedMusicView: View {
         if automatic {
             if result.added > 0 {
                 ToastCenter.shared.show(String(localized: "已扫描本地，新增 \(result.added) 首"))
+            }
+        } else if triggeredByPull {
+            if result.added > 0 {
+                ToastCenter.shared.show(String(localized: "已扫描本地，新增 \(result.added) 首，共 \(result.total) 首"))
+            } else if result.total > 0 {
+                ToastCenter.shared.show(String(localized: "已扫描本地，共 \(result.total) 首，无新增"))
+            } else {
+                ToastCenter.shared.show(String(localized: "未在“文件 - Coda”中发现本地音频"))
             }
         } else {
             if result.total > 0 {

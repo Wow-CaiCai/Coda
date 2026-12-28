@@ -145,9 +145,9 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
 
     var summary: String {
         switch self {
-        case .auto: return String(localized: "优先使用歌曲所属平台的官方音源；无权限或未达到期望音质时，再自动尝试其他已启用平台与自定义音源。")
-        case .official: return String(localized: "仅使用官方音源，优先歌曲所属平台；无权限或未达到期望音质时，再尝试其他已启用平台。")
-        case .custom: return String(localized: "只使用已启用的自定义音源，所有歌曲都从自定义音源获取，不请求官方接口。")
+        case .auto: return String(localized: "自动在官方与自定义音源中优选。")
+        case .official: return String(localized: "仅使用官方平台音源。")
+        case .custom: return String(localized: "仅使用自定义音源，不请求官方接口。")
         }
     }
 
@@ -226,6 +226,11 @@ final class SettingsManager: ObservableObject {
         static let preferSpatialAudio = "settings.preferSpatialAudio"
         static let autoPreferSource = "settings.autoPreferSource"  // replaced by `sourceMode`
         static let sourceMode = "settings.playbackSourceMode"
+        static let preferTrackOwnPlatform = "settings.preferTrackOwnPlatform"
+        static let audioSourceOrder = "settings.audioSourceOrder"
+        static let disabledAudioPlatforms = "settings.disabledAudioPlatforms"
+        static let lyricsSourceOrder = "settings.lyricsSourceOrder"
+        static let disabledLyricsSources = "settings.disabledLyricsSources"
         static let wifiQuality = "settings.wifiPlaybackQuality"
         static let cellularQuality = "settings.cellularPlaybackQuality"
         static let downloadQuality = "settings.downloadQuality"
@@ -269,6 +274,7 @@ final class SettingsManager: ObservableObject {
         static let wifiPrefetchCount = "settings.wifiPrefetchCount"
         static let cellularPrefetchCount = "settings.cellularPrefetchCount"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
+        static let vocalSeparationEnabled = "settings.vocalSeparationEnabled"
         static let vocalSeparationMemoryWarningDismissed = "settings.vocalSeparationMemoryWarningDismissed"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
     }
@@ -320,6 +326,49 @@ final class SettingsManager: ObservableObject {
 
     @Published var playbackSourceMode: PlaybackSourceMode {
         didSet { RunLog.setting("音源模式", oldValue, playbackSourceMode); UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.sourceMode) }
+    }
+
+    /// When enabled, the track's own platform is asked first and plays immediately
+    /// if it meets the expected quality; when disabled, every enabled platform and
+    /// custom source races strictly in `audioSourceOrder`.
+    @Published var preferTrackOwnPlatform: Bool {
+        didSet {
+            RunLog.setting("优先歌曲原属平台", oldValue, preferTrackOwnPlatform)
+            UserDefaults.standard.set(preferTrackOwnPlatform, forKey: Keys.preferTrackOwnPlatform)
+        }
+    }
+
+    /// Unified priority order of official platforms (`platform:<rawValue>`) and
+    /// imported custom sources (`custom:<scriptID>`).
+    @Published var audioSourceOrder: [String] {
+        didSet {
+            UserDefaults.standard.set(audioSourceOrder, forKey: Keys.audioSourceOrder)
+        }
+    }
+
+    /// Official platform raw values excluded from automatic audio resolution and
+    /// the quality-capsule probe. Does not affect library/browse visibility.
+    @Published var disabledAudioPlatforms: Set<String> {
+        didSet {
+            UserDefaults.standard.set(Array(disabledAudioPlatforms).sorted(), forKey: Keys.disabledAudioPlatforms)
+        }
+    }
+
+    /// Priority order of lyrics sources (`LyricsSource.rawValue`).
+    @Published var lyricsSourceOrder: [String] {
+        didSet {
+            UserDefaults.standard.set(lyricsSourceOrder, forKey: Keys.lyricsSourceOrder)
+            Task { await LyricsSelectionCache.shared.clear() }
+        }
+    }
+
+    /// Lyrics sources (`LyricsSource.rawValue`) excluded from automatic selection.
+    /// They remain available for manual selection in the player menu.
+    @Published var disabledLyricsSources: Set<String> {
+        didSet {
+            UserDefaults.standard.set(Array(disabledLyricsSources).sorted(), forKey: Keys.disabledLyricsSources)
+            Task { await LyricsSelectionCache.shared.clear() }
+        }
     }
 
     private var isApplyingLevel = false
@@ -602,6 +651,16 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("宽屏封面流", oldValue, wideCoverFlowEnabled); UserDefaults.standard.set(wideCoverFlowEnabled, forKey: Keys.wideCoverFlowEnabled) }
     }
 
+    /// Experimental feature switch controlling whether the Sing / vocal-separation
+    /// microphone button is shown in the lyrics view.
+    @Published var vocalSeparationEnabled: Bool {
+        didSet {
+            RunLog.setting("实时人声分离开关", oldValue, vocalSeparationEnabled)
+            UserDefaults.standard.set(vocalSeparationEnabled, forKey: Keys.vocalSeparationEnabled)
+            SingModeController.shared.handleModelAvailabilityChanged()
+        }
+    }
+
     /// Whether the user has dismissed the RAM usage warning when enabling Sing mode.
     /// Automatically reset when the installed vocal-separation model is removed.
     @Published var vocalSeparationMemoryWarningDismissed: Bool {
@@ -645,6 +704,11 @@ final class SettingsManager: ObservableObject {
         }
         preferSpatialAudio = defaults.bool(forKey: Keys.preferSpatialAudio)
         playbackSourceMode = defaults.string(forKey: Keys.sourceMode).flatMap(PlaybackSourceMode.init) ?? .auto
+        preferTrackOwnPlatform = defaults.object(forKey: Keys.preferTrackOwnPlatform) as? Bool ?? true
+        audioSourceOrder = defaults.stringArray(forKey: Keys.audioSourceOrder) ?? []
+        disabledAudioPlatforms = Set(defaults.stringArray(forKey: Keys.disabledAudioPlatforms) ?? [])
+        lyricsSourceOrder = defaults.stringArray(forKey: Keys.lyricsSourceOrder) ?? []
+        disabledLyricsSources = Set(defaults.stringArray(forKey: Keys.disabledLyricsSources) ?? [])
         defaults.removeObject(forKey: Keys.autoPreferSource)
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback
         autoScanLocalMusic = defaults.bool(forKey: Keys.autoScanLocalMusic)
@@ -693,6 +757,7 @@ final class SettingsManager: ObservableObject {
         customDownloadDirectoryPath = defaults.string(forKey: Keys.customDownloadDirectory)
         #endif
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true
+        vocalSeparationEnabled = defaults.bool(forKey: Keys.vocalSeparationEnabled)
         vocalSeparationMemoryWarningDismissed = defaults.bool(forKey: Keys.vocalSeparationMemoryWarningDismissed)
         defaults.set(false, forKey: Keys.mainWindowAmbientBackground)
         let storedAmbientBackgroundIntensity = defaults.object(
@@ -702,5 +767,100 @@ final class SettingsManager: ObservableObject {
             max(storedAmbientBackgroundIntensity, Self.mainWindowAmbientBackgroundIntensityRange.lowerBound),
             Self.mainWindowAmbientBackgroundIntensityRange.upperBound
         )
+    }
+
+    // MARK: - Audio & Lyrics Source Preferences
+
+    func isAudioPlatformEnabled(_ provider: MusicProvider) -> Bool {
+        !disabledAudioPlatforms.contains(provider.rawValue)
+    }
+
+    func setAudioPlatformEnabled(_ provider: MusicProvider, enabled: Bool) {
+        if enabled {
+            disabledAudioPlatforms.remove(provider.rawValue)
+        } else {
+            disabledAudioPlatforms.insert(provider.rawValue)
+        }
+    }
+
+    /// Merges the saved order with currently available platforms and custom sources.
+    func resolvedAudioSourceKeys(platforms: [MusicProvider], customSources: [CustomSource]) -> [String] {
+        let defaultKeys = platforms.map(AudioSourcePreferenceKey.platform)
+            + customSources.map { AudioSourcePreferenceKey.custom($0.id) }
+        let valid = Set(defaultKeys)
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for key in audioSourceOrder where valid.contains(key) && seen.insert(key).inserted {
+            ordered.append(key)
+        }
+        for key in defaultKeys where seen.insert(key).inserted {
+            ordered.append(key)
+        }
+        return ordered
+    }
+
+    func resetAudioSourcePreferences() {
+        preferTrackOwnPlatform = true
+        audioSourceOrder = []
+        disabledAudioPlatforms = []
+    }
+
+    func isLyricsSourceEnabled(_ source: LyricsSource) -> Bool {
+        !disabledLyricsSources.contains(source.rawValue)
+    }
+
+    func setLyricsSourceEnabled(_ source: LyricsSource, enabled: Bool) {
+        if enabled {
+            disabledLyricsSources.remove(source.rawValue)
+        } else {
+            disabledLyricsSources.insert(source.rawValue)
+        }
+    }
+
+    /// Orders `active` lyrics sources according to `lyricsSourceOrder`, appending
+    /// newly discovered sources in their default order.
+    func resolvedLyricsSources(active: [LyricsSource]) -> [LyricsSource] {
+        let byRaw = Dictionary(uniqueKeysWithValues: active.map { ($0.rawValue, $0) })
+        var ordered: [LyricsSource] = []
+        var seen = Set<LyricsSource>()
+        for raw in lyricsSourceOrder {
+            if let source = byRaw[raw], seen.insert(source).inserted {
+                ordered.append(source)
+            }
+        }
+        for source in active where seen.insert(source).inserted {
+            ordered.append(source)
+        }
+        return ordered
+    }
+
+    func resetLyricsSourcePreferences() {
+        lyricsSourceOrder = []
+        disabledLyricsSources = []
+    }
+}
+
+/// Stable keys for unified ordering of official music platforms and imported custom sources.
+enum AudioSourcePreferenceKey {
+    static func platform(_ provider: MusicProvider) -> String {
+        "platform:\(provider.rawValue)"
+    }
+
+    static func custom(_ scriptID: String) -> String {
+        "custom:\(scriptID)"
+    }
+
+    static func provider(from key: String) -> MusicProvider? {
+        guard key.hasPrefix("platform:") else { return nil }
+        return MusicProvider(rawValue: String(key.dropFirst("platform:".count)))
+    }
+
+    static func customID(from key: String) -> String? {
+        guard key.hasPrefix("custom:") else { return nil }
+        return String(key.dropFirst("custom:".count))
+    }
+
+    static func rank(for key: String, order: [String]) -> Int {
+        order.firstIndex(of: key) ?? Int.max
     }
 }

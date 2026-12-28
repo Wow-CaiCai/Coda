@@ -169,12 +169,13 @@ final class NowPlayingManager {
         #endif
         let isPlaying = player?.isPlaying ?? false
         let rate = isPlaying ? 1.0 : 0.0
+        let elapsed = player?.livePlaybackTime ?? 0.0
         info = [
             MPMediaItemPropertyTitle: track.name,
             MPMediaItemPropertyArtist: track.artistNames,
             MPMediaItemPropertyAlbumTitle: track.album.name,
             MPMediaItemPropertyPlaybackDuration: duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
             MPNowPlayingInfoPropertyPlaybackRate: rate,
             // Declare the session as audio so system surfaces treat it as a
             // complete now-playing app (best-effort hardening for #36/#40).
@@ -192,7 +193,7 @@ final class NowPlayingManager {
         #endif
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
-        elapsedAnchor = (0.0, rate, ProcessInfo.processInfo.systemUptime)
+        elapsedAnchor = (elapsed, rate, ProcessInfo.processInfo.systemUptime)
         refreshLikeState()
 
         artworkTask?.cancel()
@@ -211,7 +212,7 @@ final class NowPlayingManager {
                 guard let self, !Task.isCancelled else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+                self.publishInfoWithFreshElapsed()
             }
             if let image = await ImageCache.shared.image(for: url, onCachedImage: apply) {
                 apply(image)
@@ -232,6 +233,17 @@ final class NowPlayingManager {
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
+    }
+
+    private func publishInfoWithFreshElapsed() {
+        if let player {
+            let elapsed = player.livePlaybackTime
+            let rate = player.isPlaying ? (elapsedAnchor?.rate ?? 1.0) : 0.0
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+            info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+            elapsedAnchor = (elapsed, rate, ProcessInfo.processInfo.systemUptime)
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     func clear() {
@@ -283,12 +295,7 @@ final class NowPlayingManager {
         appliedLyricLine = line
         applyLockScreenLyricFields(line)
         // Keep elapsed time fresh so reassigning nowPlayingInfo never jumps the lock-screen scrubber.
-        let elapsed = player.livePlaybackTime
-        let rate = player.isPlaying ? 1.0 : 0.0
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
-        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
-        elapsedAnchor = (elapsed, rate, ProcessInfo.processInfo.systemUptime)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        publishInfoWithFreshElapsed()
     }
 
     @available(iOS 26.0, *)
@@ -341,7 +348,7 @@ final class NowPlayingManager {
 
             guard let self, !Task.isCancelled else { return }
             self.info[key] = animatedArtwork
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+            self.publishInfoWithFreshElapsed()
         }
     }
     #endif

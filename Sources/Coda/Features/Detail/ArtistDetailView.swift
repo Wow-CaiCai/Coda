@@ -320,6 +320,7 @@ struct ArtistDetailView: View {
                     $0.id == artistID || (provider.descriptor.followsArtistsByName && $0.name == response.artist.name)
                 } || response.artist.followed
             }
+            PlatformPages.shared.setArtistFollowed(isFollowed, provider: provider, artistID: artistID)
             isLoadingFollow = false
 
             do {
@@ -521,6 +522,7 @@ struct ArtistDetailView: View {
         let target = !isFollowed
         let binding = MusicProviderContext.shared.authenticationKey
         isFollowed = target
+        PlatformPages.shared.setArtistFollowed(target, provider: provider, artistID: artistID)
         Task {
             defer { isUpdatingFollow = false }
             do {
@@ -531,6 +533,7 @@ struct ArtistDetailView: View {
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
                 isFollowed = !target
+                PlatformPages.shared.setArtistFollowed(!target, provider: provider, artistID: artistID)
                 ToastCenter.shared.show(error.localizedDescription)
             }
         }

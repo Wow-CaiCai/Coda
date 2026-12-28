@@ -60,10 +60,12 @@ private struct TrackDownloadControl: View {
     }
 
     var body: some View {
+        let isCompletedIdle = isDownloaded && status == nil && !isSubmitting
         Button(action: activate) {
             TrackDownloadButtonIcon(isActive: isActive || isSubmitting, isComplete: isDownloaded && status == nil,
                                     showsFraction: isActive, progress: state.progress)
-                .foregroundStyle(isDownloaded && status == nil && !isSubmitting ? Color.secondary : Theme.accent)
+                .foregroundStyle(isCompletedIdle ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.accent))
+                .detailVibrantSecondary(isCompletedIdle)
                 .frame(width: 24, height: 24)
                 .contentShape(Circle())
         }

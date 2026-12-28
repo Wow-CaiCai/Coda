@@ -554,7 +554,6 @@ struct CoverFlowOverlay: View {
             }
             .foregroundStyle(.primary)
             .frame(width: side, height: side)
-            .modifier(FloatingGlassSurface(shape: Circle(), interactive: true))
             .contentShape(Circle())
         }
         #if os(macOS)
@@ -564,6 +563,9 @@ struct CoverFlowOverlay: View {
         .fixedSize()
         #endif
         .tint(.primary)
+        .frame(width: side, height: side)
+        .modifier(FloatingGlassSurface(shape: Circle(), interactive: true))
+        .contentShape(Circle())
         .padding(.top, topInset)
         .padding(.trailing, topTrailingControlInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
@@ -635,7 +637,6 @@ struct CoverFlowOverlay: View {
             }
             .foregroundStyle(.primary)
             .frame(width: side, height: side)
-            .modifier(FloatingGlassSurface(shape: Circle(), interactive: true))
             .contentShape(Circle())
         }
         #if os(macOS)
@@ -645,6 +646,9 @@ struct CoverFlowOverlay: View {
         .fixedSize()
         #endif
         .tint(.primary)
+        .frame(width: side, height: side)
+        .modifier(FloatingGlassSurface(shape: Circle(), interactive: true))
+        .contentShape(Circle())
         .padding(.top, topInset)
         .padding(.trailing, topTrailingControlInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)

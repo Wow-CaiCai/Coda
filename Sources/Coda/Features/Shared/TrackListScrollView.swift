@@ -189,6 +189,7 @@ struct MusicTrackPanel: View {
     var trailingText: ((Track) -> String?)?
     var selection: Binding<Set<Int>>? = nil
     var onPlayTrack: (() -> Void)? = nil
+    var alphabetSections: [AlphabetSection]? = nil
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.musicLibraryContentWidth) private var contentWidth
     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = Theme.Layout.trackRowHeight
@@ -226,6 +227,7 @@ struct MusicTrackPanel: View {
                       onLastTrackAppear: horizontalLayout == nil ? onLastTrackAppear : nil,
                       selection: selection,
                       horizontalLayout: horizontalLayout,
+                      alphabetSections: horizontalLayout == nil ? alphabetSections : nil,
                       onPlayTrack: onPlayTrack)
     }
 
@@ -626,6 +628,9 @@ struct MusicLibraryHeader: View {
     var selectDownloads: (() -> Void)? = nil
     var scanLocal: (() -> Void)? = nil
     var isScanningLocal = false
+    var importLocalFiles: (() -> Void)? = nil
+    var importLocalFolder: (() -> Void)? = nil
+    var isImportingLocal = false
     var openDownloadDirectory: (() -> Void)? = nil
     var changeDownloadDirectory: (() -> Void)? = nil
     var isChangingDownloadDirectory = false
@@ -715,6 +720,9 @@ struct MusicLibraryHeader: View {
                     selectDownloads: selectDownloads,
                     scanLocal: scanLocal,
                     isScanningLocal: isScanningLocal,
+                    importLocalFiles: importLocalFiles,
+                    importLocalFolder: importLocalFolder,
+                    isImportingLocal: isImportingLocal,
                     openDownloadDirectory: openDownloadDirectory,
                     changeDownloadDirectory: changeDownloadDirectory,
                     isChangingDownloadDirectory: isChangingDownloadDirectory,
@@ -743,6 +751,9 @@ struct MusicLibraryMoreMenuItems: View {
     var selectDownloads: (() -> Void)? = nil
     var scanLocal: (() -> Void)? = nil
     var isScanningLocal = false
+    var importLocalFiles: (() -> Void)? = nil
+    var importLocalFolder: (() -> Void)? = nil
+    var isImportingLocal = false
     var openDownloadDirectory: (() -> Void)? = nil
     var changeDownloadDirectory: (() -> Void)? = nil
     var isChangingDownloadDirectory = false
@@ -782,6 +793,29 @@ struct MusicLibraryMoreMenuItems: View {
             Button(action: selectDownloads) { Label("选择", systemImage: "checkmark.circle") }
                 .disabled(tracks.isEmpty)
                 .accessibilityIdentifier("select-downloads")
+        }
+        if importLocalFiles != nil || importLocalFolder != nil {
+            Menu {
+                if let importLocalFiles {
+                    Button(action: importLocalFiles) {
+                        Label("选择歌曲文件", systemImage: "music.note")
+                    }
+                    .accessibilityIdentifier("import-local-audio-files")
+                }
+                if let importLocalFolder {
+                    Button(action: importLocalFolder) {
+                        Label("选择文件夹", systemImage: "folder")
+                    }
+                    .accessibilityIdentifier("import-local-audio-folder")
+                }
+            } label: {
+                Label(
+                    isImportingLocal ? String(localized: "正在导入本地音乐…") : String(localized: "导入本地音乐"),
+                    systemImage: "folder.badge.plus"
+                )
+            }
+            .disabled(isImportingLocal || isScanningLocal)
+            .accessibilityIdentifier("import-local-music")
         }
         if let scanLocal {
             Button(action: scanLocal) {
@@ -916,16 +950,34 @@ enum MusicLibrarySort: String, CaseIterable {
         }
     }
 
-    func tracks(_ tracks: [Track], matching filter: String) -> [Track] {
-        let order: PlaylistTrackSort
+    var playlistSort: PlaylistTrackSort {
         switch self {
-        case .original: order = .addedNewestFirst
-        case .reversed: order = .addedOldestFirst
-        case .song: order = .songName
-        case .album: order = .albumName
-        case .artist: order = .artistName
+        case .original: return .addedNewestFirst
+        case .reversed: return .addedOldestFirst
+        case .song: return .songName
+        case .album: return .albumName
+        case .artist: return .artistName
         }
-        return order.sorted(Self.filter(tracks, matching: filter))
+    }
+
+    var supportsAlphabetIndex: Bool { playlistSort.supportsAlphabetIndex }
+
+    func tracks(_ tracks: [Track], matching filter: String) -> [Track] {
+        playlistSort.sorted(Self.filter(tracks, matching: filter))
+    }
+
+    func alphabetIndexData(
+        for sortedTracks: [Track],
+        filter: String,
+        rowIDs: [String]? = nil,
+        usesSectionHeaders: Bool
+    ) -> AlphabetIndexData? {
+        playlistSort.alphabetIndexData(
+            for: sortedTracks,
+            filter: filter,
+            rowIDs: rowIDs,
+            usesSectionHeaders: usesSectionHeaders
+        )
     }
 }
 

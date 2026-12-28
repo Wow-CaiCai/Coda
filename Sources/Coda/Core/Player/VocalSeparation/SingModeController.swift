@@ -116,15 +116,20 @@ final class SingModeController: ObservableObject {
     /// True only when the current track has a complete local downloaded or cached file on disk.
     @Published private(set) var isCurrentTrackCached: Bool = false
 
+    /// Whether the real-time vocal separation toggle is enabled in Labs settings.
+    var isFeatureEnabled: Bool {
+        SettingsManager.shared.vocalSeparationEnabled
+    }
+
     /// Whether an on-device vocal-separation model is installed and compiled.
     var isModelReady: Bool {
         VocalModelManager.shared.isReady
     }
 
     /// In Apple Music Sing, the vertical slider is visible directly above the mic button whenever
-    /// Sing mode is ON, a model is installed, and the current track is locally cached/downloaded.
+    /// the Labs toggle is ON, Sing mode is ON, a model is installed, and the current track is locally cached/downloaded.
     var isSliderVisible: Bool {
-        isSingModeEnabled && isModelReady && isCurrentTrackCached
+        isFeatureEnabled && isSingModeEnabled && isModelReady && isCurrentTrackCached
     }
 
     /// URL of the currently playing song's active stem cache file (spared when clearing temporary files).
@@ -210,7 +215,7 @@ final class SingModeController: ObservableObject {
     /// Apple Music Sing mic button action: toggles ON/OFF (only enabled on cached/downloaded tracks).
     /// Resets vocal level to the default karaoke balance (`0.25`) if it was previously dragged to 100% to exit.
     func toggleSingMode() {
-        guard isModelReady, isCurrentTrackCached else { return }
+        guard isFeatureEnabled, isModelReady, isCurrentTrackCached else { return }
         if !isSingModeEnabled {
             if sliderValue >= 0.90 {
                 sliderValue = 0.25
@@ -229,12 +234,12 @@ final class SingModeController: ObservableObject {
         isSingModeEnabled = false
     }
 
-    /// Called by `VocalModelManager` when model state changes.
+    /// Called by `SettingsManager` when the Labs toggle changes or by `VocalModelManager` when model state changes.
     func handleModelAvailabilityChanged() {
         let currentURL = VocalModelManager.shared.compiledModelURL
         Task { await modelStore.evict(unlessMatching: currentURL) }
         objectWillChange.send()
-        if !isModelReady {
+        if !isFeatureEnabled || !isModelReady {
             if isSingModeEnabled {
                 isSingModeEnabled = false
             } else {
@@ -275,7 +280,7 @@ final class SingModeController: ObservableObject {
     func handleTrackChanged() {
         teardownPipeline(clearUserIntent: false)
         refreshCurrentTrackAvailability()
-        guard isSingModeEnabled, isModelReady else { return }
+        guard isFeatureEnabled, isSingModeEnabled, isModelReady else { return }
         activateForCurrentTrack(isColdStart: false)
     }
 
@@ -287,7 +292,7 @@ final class SingModeController: ObservableObject {
 
     func handleLocalCacheCompleted(fileURL: URL) {
         refreshCurrentTrackAvailability()
-        guard isSingModeEnabled, isModelReady else { return }
+        guard isFeatureEnabled, isSingModeEnabled, isModelReady else { return }
         guard pipeline == nil || activeSourceURL != fileURL else { return }
         activate(withLocalFileURL: fileURL, isColdStart: true)
     }
@@ -323,7 +328,7 @@ final class SingModeController: ObservableObject {
 
     private func activateForCurrentTrack(isColdStart: Bool) {
         refreshCurrentTrackAvailability()
-        guard isModelReady, let player = playerService else {
+        guard isFeatureEnabled, isModelReady, let player = playerService else {
             teardownPipeline(clearUserIntent: false)
             return
         }
@@ -406,6 +411,7 @@ final class SingModeController: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self,
                           self.activationToken == token,
+                          self.isFeatureEnabled,
                           self.isSingModeEnabled,
                           self.isModelReady,
                           self.playerService?.currentCompleteLocalAudioURL == fileURL else {

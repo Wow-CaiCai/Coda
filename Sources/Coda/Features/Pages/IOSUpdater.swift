@@ -199,8 +199,16 @@ struct IOSUpdaterSheet: View {
     @StateObject private var updater = IOSUpdater.shared
     @Environment(\.dismiss) private var dismiss
 
+    private var hasReleaseNotes: Bool {
+        if case .available(let release) = updater.phase,
+           let notes = release.notes, !notes.isEmpty {
+            return true
+        }
+        return false
+    }
+
     var body: some View {
-        VStack(spacing: 22) {
+        VStack(spacing: hasReleaseNotes ? 16 : 22) {
             switch updater.phase {
             case .checking:
                 ProgressView()
@@ -214,11 +222,26 @@ struct IOSUpdaterSheet: View {
 
             case .available(let release):
                 Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 44)).foregroundStyle(Theme.accent)
+                    .font(.system(size: hasReleaseNotes ? 36 : 44)).foregroundStyle(Theme.accent)
                 VStack(spacing: Theme.Spacing.tight) {
                     Text("发现新版本 \(release.version)").font(Theme.Typography.cardTitle)
                     Text("当前版本 \(ReleaseChecker.currentVersion)")
                         .font(Theme.Typography.caption).foregroundStyle(.secondary)
+                }
+                if let notes = release.notes, !notes.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("更新内容")
+                            .font(Theme.Typography.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ScrollView {
+                            ReleaseNotesView(markdown: notes)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.primary.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
                 }
                 Text("已装 TrollStore（巨魔）将自动安装；否则用「下载 IPA」手动侧载")
                     .font(Theme.Typography.caption).foregroundStyle(.secondary)
@@ -264,8 +287,9 @@ struct IOSUpdaterSheet: View {
             }
         }
         .padding(Theme.Spacing.largeSection)
-        .frame(maxWidth: .infinity)
-        .presentationDetents([.height(360)])
+        .frame(maxWidth: .infinity, maxHeight: hasReleaseNotes ? .infinity : nil)
+        .presentationDetents(hasReleaseNotes ? [.height(540), .large] : [.height(360)])
+        .presentationDragIndicator(hasReleaseNotes ? .visible : .automatic)
     }
 
     private func primaryButton(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
@@ -288,6 +312,79 @@ struct IOSUpdaterSheet: View {
 
     private var doneButton: some View {
         Button("完成") { dismiss() }.buttonStyle(.pressable)
+    }
+}
+
+/// Renders GitHub release Markdown notes line-by-line so headings, bullet lists,
+/// and inline formatting display cleanly on iOS 16+.
+private struct ReleaseNotesView: View {
+    let markdown: String
+
+    private enum Line {
+        case spacer
+        case heading(String)
+        case bullet(String)
+        case body(String)
+    }
+
+    private var lines: [Line] {
+        markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { raw -> Line in
+                let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty { return .spacer }
+                if trimmed.hasPrefix("#") {
+                    let text = trimmed.drop { $0 == "#" }.trimmingCharacters(in: .whitespaces)
+                    return text.isEmpty ? .spacer : .heading(text)
+                }
+                if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                    return .bullet(String(trimmed.dropFirst(2)))
+                }
+                return .body(trimmed)
+            }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                switch line {
+                case .spacer:
+                    Color.clear.frame(height: 4)
+                case .heading(let text):
+                    inlineMarkdownText(text)
+                        .font(Theme.Typography.secondary.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.top, 2)
+                case .bullet(let text):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(Theme.Typography.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        inlineMarkdownText(text)
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                case .body(let text):
+                    inlineMarkdownText(text)
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.primary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private func inlineMarkdownText(_ raw: String) -> Text {
+        if let attributed = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attributed)
+        }
+        return Text(verbatim: raw)
     }
 }
 

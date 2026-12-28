@@ -205,7 +205,12 @@ struct PlaylistDetailView: View {
             if let detail = displayedDetail {
                 let filteredTracks = model.loadedScope == account.offlineScope ? model.filteredTracks : []
                 let hasSearchQuery = !model.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                SongCollectionSplitPage {
+                let alphabetIndex = model.sortOrder.alphabetIndexData(
+                    for: filteredTracks,
+                    filter: model.filter,
+                    usesSectionHeaders: usesPhoneHeader
+                )
+                SongCollectionSplitPage(alphabetIndex: alphabetIndex) {
                     collectionHeader(detail)
                 } content: {
                     #if os(iOS)
@@ -258,7 +263,8 @@ struct PlaylistDetailView: View {
                             removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
                             onRemoved: { track in Task { await model.remove(track) } },
                             recommendationContext: recommendationContext,
-                            onRecommendationReduced: { model.replaceRecommendation($0, with: $1) }
+                            onRecommendationReduced: { model.replaceRecommendation($0, with: $1) },
+                            alphabetSections: alphabetIndex?.usesSectionHeaders == true ? alphabetIndex?.sections : nil
                         )
                     }
 

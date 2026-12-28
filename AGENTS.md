@@ -61,6 +61,23 @@
 - 另一种同样表现的原因：小按钮紧贴在带 `DragGesture(minimumDistance: 0)` 的控件（如进度条 `PlayerSlider`）旁边。iPad 手指接触半径约 30pt，会伸进相邻手势区域，iOS 16 把触摸交给那个手势视图，按钮收不到点击。这种情况加 `contentShape` 无效；做法是在两者共同的父视图上加 `simultaneousGesture(SpatialTapGesture())`，按点击位置是否落在按钮实际绘制的外形内（测量出的 frame，与显示面积一致，不额外放宽）转发同一动作，且该父视图不能在按钮自身的命中路径上（否则 Pencil 点击会触发两次）。示例：播放页音质按钮（`NowPlayingScrubber` 与 `NowPlayingQualityControl.open`）。
 - 模拟器鼠标点击是精确点，无法复现此问题；新增或修改这类按钮后，需由用户在 iPadOS 16 真机用手指确认。
 
+## 巨魔（TrollStore）IPA 签名与 Siri / Keychain 权限（反复踩坑问题）
+
+- **Siri 权限受限（“当前证书受限”）的根因**：
+  - `SiriCapabilityDiagnostics` 优先检查 `embedded.mobileprovision`，不存在时再读主 Mach-O 的嵌入式 entitlements 中的 `com.apple.developer.siri`。
+  - 若 IPA 带有不含 Siri 权限的 `embedded.mobileprovision`（例如用普通/个人 `cert.zip` 证书签名），或构建时 `CODE_SIGNING_ALLOWED=NO` 未写入任何 entitlements（TrollStore 自动兜底模板不含 Siri），巨魔安装后都会报“当前证书受限”。
+- **iOS 16 登录数据丢失 & 无法登录（Keychain `-34018` `errSecMissingEntitlement`）的根因**：
+  - TrollStore 仅在二进制**完全没有任何 entitlements** 时才会自动补齐默认的 `TROLLTROLL.*` Keychain 权限；一旦为启用 Siri 写入了任意 entitlement，TrollStore 就会原样保留该 plist，不再自动补全 Keychain 项。
+  - 若只写了 `com.apple.developer.siri`（`v0.1.703`/`0.1.704`），或只补了无 10 位 TeamID 前缀的裸 `<bundle-id>` 且缺少 `com.apple.developer.team-identifier`（`v0.1.705`），iOS 16 的 `securityd` 会直接拒绝所有 `SecItem*` 读写（`-34018`），表现为旧登录态读不到、重新登录也保存失败；换回旧版后因 Keychain 分组恢复，旧数据又可见。
+- **硬性规则（打包通用 / 巨魔 IPA 时必须全部满足）**：
+  1. 严禁嵌入 `embedded.mobileprovision`（不得使用 `Scripts/sign-ios-ipa.sh` 或 `cert.zip` 签发布版 IPA）。
+  2. 必须通过 `Scripts/prepare-trollstore-ipa.sh` 伪签名，且嵌入的 entitlements **必须同时包含以下 4 项**（不得使用裸 `<bundle-id>`，必须带 10 位 TeamID 前缀，默认 `TROLLTROLL`）：
+     - `application-identifier`: `TROLLTROLL.<bundle-id>`
+     - `com.apple.developer.team-identifier`: `TROLLTROLL`
+     - `keychain-access-groups`: `["TROLLTROLL.<bundle-id>", "TROLLTROLL.*", "com.apple.token"]`
+     - `com.apple.developer.siri`: `true`
+  3. 打包 zip 前必须用 `codesign -d --entitlements - Payload/CodaIOS.app` 实测确认以上 4 项全部存在，且 `Payload/CodaIOS.app/embedded.mobileprovision` 不存在。
+
 ## 真机自动化检查与测试
 
 - 默认不要唤起 iPhone / iPad 上显示“Automation Running”的自动化测试，包括 XCUITest、测试 Runner 和通过 `xcodebuild test` / `test-without-building` 启动的真机测试。

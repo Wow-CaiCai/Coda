@@ -3,10 +3,14 @@
 <plist version="1.0">
 <dict>
 	<key>application-identifier</key>
-	<string>wow.caicai.coda</string>
+	<string>TROLLTROLL.wow.caicai.coda</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>TROLLTROLL</string>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>wow.caicai.coda</string>
+		<string>TROLLTROLL.wow.caicai.coda</string>
+		<string>TROLLTROLL.*</string>
+		<string>com.apple.token</string>
 	</array>
 	<key>com.apple.developer.siri</key>
 	<true/>

@@ -258,7 +258,7 @@ struct TrackRow: View {
 
     private var rowVerticalPadding: CGFloat {
         #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .phone && style != .albumTrack {
+        if Theme.Layout.usesCompactPhoneTrackRows && style != .albumTrack {
             return 3
         }
         return (denseRows || style != .albumTrack) ? Theme.Spacing.tight : Theme.Spacing.small
@@ -317,9 +317,9 @@ struct TrackRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if style == .full && !isCompact {
-                if track.album.id != 0, !track.album.name.isEmpty {
+                if LocalImportedMusic.canOpenAlbum(for: track), !track.album.name.isEmpty {
                     Button {
-                        openDestination(.album(track.album.id))
+                        LocalImportedMusic.shared.openAlbum(for: track) { openDestination($0) }
                     } label: {
                         Text(track.album.name)
                             .font(.system(size: 12))
@@ -342,6 +342,7 @@ struct TrackRow: View {
                 Text(reason)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.tertiary)
+                    .detailVibrantSecondary()
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
@@ -351,6 +352,7 @@ struct TrackRow: View {
                 Text(trailingText)
                     .font(Theme.Typography.caption.monospacedDigit())
                     .foregroundStyle(.tertiary)
+                    .detailVibrantSecondary()
             }
 
             if showsTrailingActions {
@@ -361,8 +363,7 @@ struct TrackRow: View {
         .padding(.vertical, rowVerticalPadding)
         // Keep the row and its virtual scroll extent in agreement (#3).
         .frame(height: style == .albumTrack ? nil : rowHeight)
-        .opacity(needsNetwork ? 0.38 : (isPlayable ? 1 : 0.45))
-        .saturation(needsNetwork ? 0.25 : 1)
+        .modifier(TrackRowAvailabilityEffect(needsNetwork: needsNetwork, isPlayable: isPlayable))
         #if os(iOS)
         .background(
             RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
@@ -441,9 +442,9 @@ struct TrackRow: View {
         .disabled(needsNetwork || !isPlayable)
         .accessibilityLabel("播放：\(track.name)")
         #else
-        if track.album.id != 0, !track.album.name.isEmpty {
+        if LocalImportedMusic.canOpenAlbum(for: track), !track.album.name.isEmpty {
             Button {
-                openDestination(.album(track.album.id))
+                LocalImportedMusic.shared.openAlbum(for: track) { openDestination($0) }
             } label: {
                 artworkImage
             }
@@ -455,16 +456,35 @@ struct TrackRow: View {
         #endif
     }
 
+    private var showsArtworkPlayingOverlay: Bool {
+        isCurrent && showsArtwork
+    }
+
     @ViewBuilder
     private var artworkImage: some View {
-        if isCompact {
-            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128), animated: false)
-                .frame(width: artworkSize, height: artworkSize)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+        let base = Group {
+            if isCompact {
+                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128), animated: false)
+                    .frame(width: artworkSize, height: artworkSize)
+            } else {
+                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false)
+                    .frame(width: style == .likedMusic ? 48 : 42, height: style == .likedMusic ? 48 : 42)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+
+        if showsArtworkPlayingOverlay {
+            base
+                .overlay {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
+                            .fill(Color.black.opacity(0.45))
+                        PlayingIndicator(animating: rowPlayback.isAnimating)
+                    }
+                    .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
+                }
         } else {
-            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false)
-                .frame(width: style == .likedMusic ? 48 : 42, height: style == .likedMusic ? 48 : 42)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+            base
         }
     }
 
@@ -477,9 +497,10 @@ struct TrackRow: View {
             .detailVibrantSecondary()
             .lineLimit(1)
         #else
-        if track.artists.count == 1, let artist = track.artists.first, artist.id != 0, !artist.name.isEmpty {
+        let artists = LocalImportedMusic.navigableArtists(for: track)
+        if artists.count == 1, let artist = artists.first {
             Button {
-                openDestination(.artist(artist.id))
+                LocalImportedMusic.shared.openArtist(artist, for: track) { openDestination($0) }
             } label: {
                 Text(artist.name)
             }
@@ -488,32 +509,29 @@ struct TrackRow: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .accessibilityLabel("打开歌手：\(artist.name)")
-        } else {
-            let artists = track.artists.filter { $0.id != 0 && !$0.name.isEmpty }
-            if artists.isEmpty {
-                Text(track.artistNames)
-                    .font(Theme.Typography.secondary)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            } else {
-                HStack(spacing: 0) {
-                    ForEach(Array(artists.enumerated()), id: \.offset) { index, artist in
-                        if index > 0 {
-                            Text(" / ")
-                        }
-                        Button {
-                            openDestination(.artist(artist.id))
-                        } label: {
-                            Text(artist.name)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("打开歌手：\(artist.name)")
-                    }
-                }
+        } else if artists.isEmpty {
+            Text(track.artistNames)
                 .font(Theme.Typography.secondary)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+        } else {
+            HStack(spacing: 0) {
+                ForEach(Array(artists.enumerated()), id: \.offset) { index, artist in
+                    if index > 0 {
+                        Text(" / ")
+                    }
+                    Button {
+                        LocalImportedMusic.shared.openArtist(artist, for: track) { openDestination($0) }
+                    } label: {
+                        Text(artist.name)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开歌手：\(artist.name)")
+                }
             }
+            .font(Theme.Typography.secondary)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
         }
         #endif
     }
@@ -533,7 +551,7 @@ struct TrackRow: View {
     @ViewBuilder
     private var leadingIndicator: some View {
         ZStack {
-            if isCurrent && !highlightsTopRanks {
+            if isCurrent && !highlightsTopRanks && !showsArtworkPlayingOverlay {
                 PlayingIndicator(animating: rowPlayback.isAnimating)
                     .foregroundStyle(Theme.accent)
                     .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
@@ -579,7 +597,8 @@ struct TrackRow: View {
                 } label: {
                     Image(systemName: rowPlayback.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isCurrent ? Theme.accent : Color.secondary)
+                        .foregroundStyle(isCurrent ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
+                        .detailVibrantSecondary(!isCurrent)
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
@@ -605,7 +624,7 @@ struct TrackRow: View {
 
             if let chartRank {
                 ZStack(alignment: .center) {
-                    if isCurrent {
+                    if isCurrent && !showsArtworkPlayingOverlay {
                         PlayingIndicator(animating: rowPlayback.isAnimating)
                             .foregroundStyle(Theme.accent)
                             .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
@@ -613,14 +632,15 @@ struct TrackRow: View {
                         VStack(alignment: .center, spacing: 3) {
                             Text(String(chartRank))
                                 .font(.system(size: 13, weight: .medium).monospacedDigit())
-                                .foregroundStyle(chartRank <= 3 ? Color.red : Color.secondary)
+                                .foregroundStyle(chartRank <= 3 ? AnyShapeStyle(Color.red) : AnyShapeStyle(.secondary))
+                                .detailVibrantSecondary(chartRank > 3)
                             chartMovement(rank: chartRank)
                         }
                     }
                 }
                 .frame(width: Self.chartRankColumnWidth, alignment: .center)
             } else if showsMoreMenu {
-                if isCurrent && style != .albumTrack {
+                if isCurrent && style != .albumTrack && !showsArtworkPlayingOverlay {
                     PlayingIndicator(animating: rowPlayback.isAnimating)
                         .foregroundStyle(Theme.accent)
                         .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
@@ -636,15 +656,16 @@ struct TrackRow: View {
                 // End the duration and its playback replacement on the row's
                 // trailing inset, mirroring the artwork on the leading inset,
                 // so both columns of a two-column list look the same width.
+                let showsTrailingPlayingIndicator = isCompact && isCurrent && !showsArtworkPlayingOverlay
                 ZStack {
                     Text(Formatters.duration(track.duration))
                         .font(Theme.Typography.caption.monospacedDigit())
                         .foregroundStyle(!isCompact && style == .likedMusic ? .secondary : .tertiary)
                         .detailVibrantSecondary()
                         .frame(maxWidth: .infinity, alignment: .trailing)
-                        .opacity(isCompact && isCurrent ? 0 : 1)
-                        .accessibilityHidden(isCompact && isCurrent)
-                    if isCompact && isCurrent {
+                        .opacity(showsTrailingPlayingIndicator ? 0 : 1)
+                        .accessibilityHidden(showsTrailingPlayingIndicator)
+                    if showsTrailingPlayingIndicator {
                         PlayingIndicator(animating: rowPlayback.isAnimating)
                             .foregroundStyle(Theme.accent)
                             .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
@@ -661,11 +682,13 @@ struct TrackRow: View {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
+                .detailVibrantSecondary()
                 .accessibilityLabel("已下载")
         } else if downloadState.isCached {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
+                .detailVibrantSecondary()
                 .accessibilityLabel("已缓存")
         }
     }
@@ -714,6 +737,7 @@ struct TrackRow: View {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.secondary)
+                .detailVibrantSecondary()
                 .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
@@ -726,6 +750,7 @@ struct TrackRow: View {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.secondary)
+                .detailVibrantSecondary()
                 .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
@@ -772,6 +797,25 @@ struct TrackRow: View {
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
                 .accessibilityLabel("暂无排名变化数据")
+        }
+    }
+}
+
+private struct TrackRowAvailabilityEffect: ViewModifier {
+    let needsNetwork: Bool
+    let isPlayable: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if needsNetwork {
+            content
+                .opacity(0.38)
+                .saturation(0.25)
+        } else if !isPlayable {
+            content
+                .opacity(0.45)
+        } else {
+            content
         }
     }
 }
@@ -876,25 +920,25 @@ private struct TrackRowContextMenuContent: View {
         }
         #endif
         Divider()
-        if track.album.id != 0 {
+        if LocalImportedMusic.canOpenAlbum(for: track) {
             Button {
-                payload.openDestination(.album(track.album.id))
+                LocalImportedMusic.shared.openAlbum(for: track) { payload.openDestination($0) }
             } label: {
                 Label("查看专辑", systemImage: "music.note.list")
             }
         }
-        let validArtists = track.artists.filter { $0.id != 0 && !$0.name.isEmpty }
+        let validArtists = LocalImportedMusic.navigableArtists(for: track)
         if validArtists.count == 1, let artist = validArtists.first {
             Button {
-                payload.openDestination(.artist(artist.id))
+                LocalImportedMusic.shared.openArtist(artist, for: track) { payload.openDestination($0) }
             } label: {
                 Label("查看歌手", systemImage: "music.mic")
             }
         } else if !validArtists.isEmpty {
             Menu {
-                ForEach(validArtists) { artist in
+                ForEach(Array(validArtists.enumerated()), id: \.offset) { _, artist in
                     Button {
-                        payload.openDestination(.artist(artist.id))
+                        LocalImportedMusic.shared.openArtist(artist, for: track) { payload.openDestination($0) }
                     } label: {
                         #if os(iOS)
                         Label(artist.name, systemImage: "music.mic")
@@ -1039,22 +1083,22 @@ private enum TrackRowMacMenu {
 
         menu.addItem(.separator())
 
-        if track.album.id != 0 {
+        if LocalImportedMusic.canOpenAlbum(for: track) {
             menu.addItem(ActionItem(title: String(localized: "查看专辑"), systemImage: "music.note.list") {
-                payload.openDestination(.album(track.album.id))
+                LocalImportedMusic.shared.openAlbum(for: track) { payload.openDestination($0) }
             })
         }
-        let validArtists = track.artists.filter { $0.id != 0 && !$0.name.isEmpty }
+        let validArtists = LocalImportedMusic.navigableArtists(for: track)
         if validArtists.count == 1, let artist = validArtists.first {
             menu.addItem(ActionItem(title: String(localized: "查看歌手"), systemImage: "music.mic") {
-                payload.openDestination(.artist(artist.id))
+                LocalImportedMusic.shared.openArtist(artist, for: track) { payload.openDestination($0) }
             })
         } else if !validArtists.isEmpty {
             let sub = NSMenu()
             sub.autoenablesItems = false
             for artist in validArtists {
                 sub.addItem(ActionItem(title: artist.name) {
-                    payload.openDestination(.artist(artist.id))
+                    LocalImportedMusic.shared.openArtist(artist, for: track) { payload.openDestination($0) }
                 })
             }
             let item = NSMenuItem(title: String(localized: "查看歌手"), action: nil, keyEquivalent: "")
@@ -1221,7 +1265,7 @@ private struct SpectrumBars: NSViewRepresentable {
     let tabVisibility: TabVisibility?
     func makeNSView(context: Context) -> SpectrumBarsView { SpectrumBarsView(color: color) }
     func updateNSView(_ view: SpectrumBarsView, context: Context) {
-        view.update(animating: animating, tabVisibility: tabVisibility)
+        view.update(animating: animating, color: color, tabVisibility: tabVisibility)
     }
     static func dismantleNSView(_ view: SpectrumBarsView, coordinator: ()) {
         view.update(animating: false, tabVisibility: nil)
@@ -1234,7 +1278,7 @@ private struct SpectrumBars: UIViewRepresentable {
     let tabVisibility: TabVisibility?
     func makeUIView(context: Context) -> SpectrumBarsView { SpectrumBarsView(color: color) }
     func updateUIView(_ view: SpectrumBarsView, context: Context) {
-        view.update(animating: animating, tabVisibility: tabVisibility)
+        view.update(animating: animating, color: color, tabVisibility: tabVisibility)
     }
     static func dismantleUIView(_ view: SpectrumBarsView, coordinator: ()) {
         view.update(animating: false, tabVisibility: nil)
@@ -1252,6 +1296,7 @@ final class SpectrumBarsView: PlatformView {
         + CGFloat(AudioSpectrum.bandCount - 1) * spacing
 
     private var bars: [CALayer] = []
+    private var currentColor: Color = Theme.accent
     private var timer: Timer?
     private var startedAt = CACurrentMediaTime()
     private let spectrumConsumerID = UUID()
@@ -1274,7 +1319,14 @@ final class SpectrumBarsView: PlatformView {
         }
     }
 
-    func update(animating: Bool, tabVisibility: TabVisibility?) {
+    func update(animating: Bool, color: Color? = nil, tabVisibility: TabVisibility?) {
+        if let color, color != currentColor {
+            currentColor = color
+            let cgColor = PlatformColor(color).cgColor
+            for bar in bars {
+                bar.backgroundColor = cgColor
+            }
+        }
         var needsSync = false
         if tabVisibility !== self.tabVisibility {
             self.tabVisibility = tabVisibility
@@ -1434,6 +1486,7 @@ final class SpectrumBarsView: PlatformView {
 
     private func buildBars(color: Color) {
         guard let host = hostLayer else { return }
+        currentColor = color
         let color = PlatformColor(color).cgColor
         for _ in 0..<AudioSpectrum.bandCount {
             let bar = CALayer()
@@ -1585,6 +1638,7 @@ struct TrackListView: View {
     var selection: Binding<Set<Int>>?
     var layout: Layout = .stack
     var horizontalLayout: HorizontalLayout?
+    var alphabetSections: [AlphabetSection]? = nil
     var onPlayTrack: (() -> Void)? = nil
 
     // Playback state belongs to TrackRow; the list only starts playback.
@@ -1640,6 +1694,21 @@ struct TrackListView: View {
                                 .accessibilityHidden(true)
                         }
                     }
+                } else if let alphabetSections, !alphabetSections.isEmpty {
+                    LazyVStack(alignment: .leading, spacing: rowSpacing) {
+                        ForEach(alphabetSections) { section in
+                            Text(section.letter)
+                                .font(Theme.Typography.secondary.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .detailVibrantSecondary()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, Theme.Layout.trackRowHorizontalInset)
+                                .padding(.top, section.range.lowerBound == 0 ? 4 : 14)
+                                .padding(.bottom, 4)
+                                .id(AlphabetScrollAnchor.section(section.letter))
+                            rows(in: section.range)
+                        }
+                    }
                 } else {
                     LazyVStack(spacing: rowSpacing) { rows(in: tracks.indices) }
                 }
@@ -1653,15 +1722,10 @@ struct TrackListView: View {
         }
     }
 
-    private struct IndexedRowID: Hashable {
-        let custom: String?
-        let trackID: Int
-    }
-
     private struct LazyIndexedRows: RandomAccessCollection {
         struct Element: Identifiable {
             let index: Int
-            let id: IndexedRowID
+            let id: TrackListRowID
         }
         let tracks: [Track]
         let rowIDs: [String]?
@@ -1670,9 +1734,9 @@ struct TrackListView: View {
         var endIndex: Int { range.upperBound }
         subscript(position: Int) -> Element {
             if let custom = rowIDs?[position] {
-                return Element(index: position, id: IndexedRowID(custom: custom, trackID: 0))
+                return Element(index: position, id: TrackListRowID(custom: custom, trackID: 0))
             }
-            return Element(index: position, id: IndexedRowID(custom: nil, trackID: tracks[position].id))
+            return Element(index: position, id: TrackListRowID(custom: nil, trackID: tracks[position].id))
         }
     }
 
@@ -1717,7 +1781,8 @@ struct TrackListView: View {
                     HStack(spacing: 0) {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 20))
-                            .foregroundStyle(selected ? Theme.accent : Color.secondary)
+                            .foregroundStyle(selected ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
+                            .detailVibrantSecondary(!selected)
                             .frame(width: 32)
                         row.disabled(true).allowsHitTesting(false).accessibilityHidden(true)
                     }
@@ -1758,6 +1823,11 @@ struct TrackListView: View {
             // A horizontal grid fills each column from top to bottom.
             let rows = max(1, horizontalLayout.rows)
             return index % rows < rows - 1 && index + 1 < tracks.count
+        }
+        if columns == 1, let alphabetSections, !alphabetSections.isEmpty {
+            if alphabetSections.contains(where: { $0.range.upperBound == index + 1 }) {
+                return false
+            }
         }
         return index + max(1, columns) < tracks.count
     }

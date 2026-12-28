@@ -1804,7 +1804,9 @@ private extension SettingsPage {
         switch self {
         case .general: return String(localized: "外观")
         case .shortcuts: return String(localized: "快捷键")
-        case .audioAndCache: return String(localized: "音质与缓存")
+        case .audioAndCache: return String(localized: "播放与缓存")
+        case .audioSourcePreferences: return String(localized: "音源优先级与开关")
+        case .lyricsSourcePreferences: return String(localized: "歌词优选顺序")
         case .autoMix: return String(localized: "歌曲过渡")
         case .labs: return String(localized: "实验性功能")
         case .customSources: return String(localized: "自定义源管理")

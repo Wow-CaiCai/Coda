@@ -30,12 +30,17 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
     var phoneLayout = PhonePageLayout()
     private let callerFile: StaticString
     private let callerLine: UInt
+    var alphabetIndex: AlphabetIndexData? = nil
     @ViewBuilder var sidebar: () -> Sidebar
     @ViewBuilder var content: () -> Content
+    @StateObject private var alphabetTracker = AlphabetIndexScrollTracker()
+    @ObservedObject private var playerChrome = PlayerChromeState.shared
 
-    init(file: StaticString = #fileID, line: UInt = #line,
+    init(alphabetIndex: AlphabetIndexData? = nil,
+         file: StaticString = #fileID, line: UInt = #line,
          @ViewBuilder sidebar: @escaping () -> Sidebar,
          @ViewBuilder content: @escaping () -> Content) {
+        self.alphabetIndex = alphabetIndex
         self.callerFile = file
         self.callerLine = line
         self.sidebar = sidebar
@@ -53,9 +58,41 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
         return min(preferred, max(280, (totalWidth * 0.45).rounded()))
     }
 
+    private var activeAlphabetIndex: AlphabetIndexData? {
+        guard let alphabetIndex, alphabetIndex.isEnabled else { return nil }
+        return alphabetIndex
+    }
+
+    private var scrollActivityHandler: (@MainActor () -> Void)? {
+        guard activeAlphabetIndex != nil else { return nil }
+        let tracker = alphabetTracker
+        return {
+            tracker.noteScrollActivity()
+        }
+    }
+
     var body: some View {
-        if phoneLayout.isEnabled {
-            ScenePreservingScrollView(file: callerFile, line: callerLine) {
+        Group {
+            if phoneLayout.isEnabled {
+                phoneBody
+            } else {
+                splitBody
+            }
+        }
+        .onChange(of: activeAlphabetIndex?.letters) { letters in
+            if letters == nil {
+                alphabetTracker.hideImmediately()
+            }
+        }
+    }
+
+    private var phoneBody: some View {
+        ScrollViewReader { proxy in
+            ScenePreservingScrollView(
+                onUserScrollActivity: scrollActivityHandler,
+                file: callerFile,
+                line: callerLine
+            ) {
                 VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                     sidebar()
                     content()
@@ -65,27 +102,48 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             #endif
-        } else {
-            GeometryReader { geometry in
-                let leftWidth = Self.sidebarWidth(for: geometry.size.width)
-                let rightWidth = max(1, geometry.size.width - leftWidth)
-                #if os(macOS)
-                let bottomClearance = LandscapeChromeBar.clearance
-                #else
-                // iPad wide windows already reserve bottom bar clearance via
-                // IPadPlayerContentInset.
-                let bottomClearance: CGFloat = 0
-                #endif
-                let sidebarHeight = max(200, geometry.size.height - bottomClearance)
+            .overlay(alignment: .bottomTrailing) {
+                if let activeAlphabetIndex {
+                    AlphabetIndexBar(
+                        letters: activeAlphabetIndex.letters,
+                        tracker: alphabetTracker
+                    ) { letter in
+                        scrollToLetter(letter, in: activeAlphabetIndex, proxy: proxy)
+                    }
+                    .padding(.trailing, 14)
+                    .padding(.top, 140)
+                    .padding(.bottom, phoneAlphabetBottomPadding)
+                }
+            }
+        }
+    }
 
-                HStack(alignment: .top, spacing: 0) {
-                    sidebar()
-                        .environment(\.detailSidebarLayout,
-                                     DetailSidebarLayout(width: leftWidth, availableHeight: sidebarHeight))
-                        .frame(width: leftWidth, height: sidebarHeight, alignment: .top)
-                        .padding(.bottom, bottomClearance)
+    private var splitBody: some View {
+        GeometryReader { geometry in
+            let leftWidth = Self.sidebarWidth(for: geometry.size.width)
+            let rightWidth = max(1, geometry.size.width - leftWidth)
+            #if os(macOS)
+            let bottomClearance = LandscapeChromeBar.clearance
+            #else
+            // iPad wide windows already reserve bottom bar clearance via
+            // IPadPlayerContentInset.
+            let bottomClearance: CGFloat = 0
+            #endif
+            let sidebarHeight = max(200, geometry.size.height - bottomClearance)
 
-                    ScenePreservingScrollView(file: callerFile, line: callerLine) {
+            HStack(alignment: .top, spacing: 0) {
+                sidebar()
+                    .environment(\.detailSidebarLayout,
+                                 DetailSidebarLayout(width: leftWidth, availableHeight: sidebarHeight))
+                    .frame(width: leftWidth, height: sidebarHeight, alignment: .top)
+                    .padding(.bottom, bottomClearance)
+
+                ScrollViewReader { proxy in
+                    ScenePreservingScrollView(
+                        onUserScrollActivity: scrollActivityHandler,
+                        file: callerFile,
+                        line: callerLine
+                    ) {
                         VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                             content()
                             PlayerClearanceSpacer()
@@ -95,11 +153,57 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
                     #if os(iOS)
                     .scrollDismissesKeyboard(.interactively)
                     #endif
-                    .environment(\.musicLibraryContentWidth, rightWidth)
-                    .frame(width: rightWidth, height: geometry.size.height, alignment: .top)
+                    .overlay(alignment: .bottomTrailing) {
+                        if let activeAlphabetIndex {
+                            AlphabetIndexBar(
+                                letters: activeAlphabetIndex.letters,
+                                tracker: alphabetTracker
+                            ) { letter in
+                                scrollToLetter(letter, in: activeAlphabetIndex, proxy: proxy)
+                            }
+                            .padding(.trailing, splitAlphabetTrailingPadding)
+                            .padding(.top, 72)
+                            .padding(.bottom, max(20, bottomClearance + 20))
+                        }
+                    }
                 }
-                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+                .environment(\.musicLibraryContentWidth, rightWidth)
+                .frame(width: rightWidth, height: geometry.size.height, alignment: .top)
             }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+        }
+    }
+
+    private var phoneAlphabetBottomPadding: CGFloat {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return 20
+        } else if #available(iOS 26.0, *) {
+            return 18
+        } else {
+            return playerChrome.hasCurrentTrack
+                ? Theme.Layout.FloatingChrome.fullChromeClearance
+                : Theme.Layout.FloatingChrome.tabBarClearance
+        }
+        #else
+        return LandscapeChromeBar.clearance + 20
+        #endif
+    }
+
+    private var splitAlphabetTrailingPadding: CGFloat {
+        #if os(macOS)
+        return 18
+        #else
+        return 16
+        #endif
+    }
+
+    private func scrollToLetter(_ letter: String, in index: AlphabetIndexData, proxy: ScrollViewProxy) {
+        let anchor: UnitPoint = phoneLayout.isEnabled ? UnitPoint(x: 0.5, y: 0.12) : .top
+        if index.usesSectionHeaders {
+            proxy.scrollTo(AlphabetScrollAnchor.section(letter), anchor: anchor)
+        } else if let rowID = index.firstRowTargets[letter] {
+            proxy.scrollTo(rowID, anchor: anchor)
         }
     }
 }

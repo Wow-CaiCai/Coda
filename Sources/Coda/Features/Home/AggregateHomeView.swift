@@ -574,7 +574,12 @@ private struct AggregateSongsPage: View {
 
     var body: some View {
         let displayed = sort.tracks(tracks, matching: filter)
-        SongCollectionSplitPage {
+        let alphabetIndex = sort.alphabetIndexData(
+            for: displayed,
+            filter: filter,
+            usesSectionHeaders: usesPhoneHeader
+        )
+        SongCollectionSplitPage(alphabetIndex: alphabetIndex) {
             if isLoading {
                 MusicLibraryHeaderSkeleton(showsSaveButton: false)
             } else {
@@ -599,7 +604,8 @@ private struct AggregateSongsPage: View {
                     showsAlbumSubtitle: !usesPhoneHeader,
                     showsMoreMenu: true,
                     recommendationContext: isDaily && page.provider.supports(.recommendationFeedback) ? .daily : nil,
-                    onRecommendationReduced: { home?.replaceDaily($0, with: $1) }
+                    onRecommendationReduced: { home?.replaceDaily($0, with: $1) },
+                    alphabetSections: alphabetIndex?.usesSectionHeaders == true ? alphabetIndex?.sections : nil
                 )
             }
         }

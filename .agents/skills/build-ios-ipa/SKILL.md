@@ -12,13 +12,15 @@ description: >-
 
 ## Rules
 
-- **Never certificate-sign the IPA** (do not use `Scripts/sign-ios-ipa.sh` or `cert.zip`; never embed `embedded.mobileprovision`).
-- **Always run `Scripts/prepare-trollstore-ipa.sh`** to apply ad-hoc / ldid pseudo-signing with the minimal universal entitlements (for TrollStore direct install and resigning tools like Feather / ESign / AltStore / Sideloadly). Never skip it, otherwise TrollStore installs will miss `com.apple.developer.siri` ("当前证书受限").
-- The embedded entitlements **must always include all three** entries matching the app's `CFBundleIdentifier`:
-  1. `application-identifier` (`<bundle-id>`)
-  2. `keychain-access-groups` (`["<bundle-id>"]`) — omitting this causes iOS Keychain `-34018` (`errSecMissingEntitlement`), logging out all accounts and failing to save credentials.
-  3. `com.apple.developer.siri` (`true`) — required for Control Center media suggestions / Siri on TrollStore.
-- Always verify the embedded entitlements with `codesign -d --entitlements -` before zipping the IPA.
+- **Never certificate-sign the IPA** (do not use `Scripts/sign-ios-ipa.sh` or `cert.zip`; never embed `embedded.mobileprovision`). Leaving `embedded.mobileprovision` without Siri capability causes `SiriCapabilityDiagnostics` and iOS to report "当前证书受限".
+- **Always run `Scripts/prepare-trollstore-ipa.sh`** to apply ad-hoc / ldid pseudo-signing with the complete TrollStore entitlements (no `embedded.mobileprovision`). Never skip it, otherwise TrollStore installs will miss `com.apple.developer.siri` ("当前证书受限").
+- **Important TrollStore pitfall**: TrollStore only injects its default `TROLLTROLL.*` Keychain fallback when a binary has **zero** entitlements. Once `com.apple.developer.siri` is embedded, TrollStore preserves our entitlements verbatim and does **not** add Keychain keys. Furthermore, iOS 16 `securityd` rejects bare `<bundle-id>` without a 10-character TeamID prefix and `com.apple.developer.team-identifier` (`-34018` `errSecMissingEntitlement`, causing lost logins and inability to sign in).
+- The embedded entitlements **must always include all four** entries (with the 10-character TeamID prefix `TROLLTROLL` matching TrollStore's convention):
+  1. `application-identifier` (`TROLLTROLL.<bundle-id>`)
+  2. `com.apple.developer.team-identifier` (`TROLLTROLL`)
+  3. `keychain-access-groups` (`["TROLLTROLL.<bundle-id>", "TROLLTROLL.*", "com.apple.token"]`) — never use bare `<bundle-id>` without TeamID prefix.
+  4. `com.apple.developer.siri` (`true`) — required for Control Center media suggestions / Siri on TrollStore.
+- Always verify before zipping that `Payload/CodaIOS.app/embedded.mobileprovision` does **not** exist and `codesign -d --entitlements -` contains all four entries above.
 - **Only option is sync vs. no-sync**: sync to iCloud Drive by default; skip step 5 when the user asks not to sync (e.g. "不同步").
 
 ## Steps
@@ -39,9 +41,10 @@ description: >-
 3. Apply universal / TrollStore pseudo-signing (Keychain + Siri entitlements, no `embedded.mobileprovision`) and verify entitlements on `Payload/CodaIOS.app`:
    ```sh
    bash Scripts/prepare-trollstore-ipa.sh /tmp/coda-ios-ipa-payload/Payload/CodaIOS.app
+   test ! -f /tmp/coda-ios-ipa-payload/Payload/CodaIOS.app/embedded.mobileprovision
    codesign -d --entitlements - /tmp/coda-ios-ipa-payload/Payload/CodaIOS.app
    ```
-   Confirm output contains `application-identifier`, `keychain-access-groups` (both matching `CFBundleIdentifier`), and `com.apple.developer.siri = true`.
+   Confirm `embedded.mobileprovision` is absent and the output contains all four entries: `application-identifier = TROLLTROLL.<bundle-id>`, `com.apple.developer.team-identifier = TROLLTROLL`, `keychain-access-groups = ["TROLLTROLL.<bundle-id>", "TROLLTROLL.*", "com.apple.token"]`, and `com.apple.developer.siri = true`.
 
 4. Package `dist/Coda-iOS-<version>.ipa` inside the sandbox (read `<version>` from `MARKETING_VERSION` in `Sources/iOS&iPadOS/Config/Shared.xcconfig`, e.g. `0.1.705`):
    ```sh

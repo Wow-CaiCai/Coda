@@ -326,6 +326,16 @@ private struct QueueRow: View {
                     CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false)
                         .frame(width: 36, height: 36)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay {
+                            if isCurrent {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.black.opacity(0.45))
+                                    PlayingIndicator(animating: player.isPlaying)
+                                }
+                                .accessibilityLabel(player.isPlaying ? "正在播放" : "已暂停")
+                            }
+                        }
                     VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                         Text(track.name)
                             .font(Theme.Typography.caption.weight(.medium))
@@ -351,9 +361,7 @@ private struct QueueRow: View {
             #endif
 
             ZStack {
-                if isCurrent {
-                    PlayingIndicator(animating: player.isPlaying)
-                } else if isHovering {
+                if !isCurrent && isHovering {
                     Button {
                         if let upcomingIndex { player.removeUpcoming(at: upcomingIndex, matching: track.id) }
                         else { player.removeFromUpcoming(track) }

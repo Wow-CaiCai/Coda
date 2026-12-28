@@ -1,6 +1,6 @@
 import Foundation
 
-struct ArtistRef: Codable, Hashable, Identifiable {
+struct ArtistRef: Codable, Hashable, Identifiable, Sendable {
     let id: Int
     let name: String
 

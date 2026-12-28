@@ -132,8 +132,13 @@ struct LikedSongsView: View {
             name: single?.summary.name ?? String(localized: "我喜欢的音乐"),
             enabled: !tracks.isEmpty && !isLoading
         )
+        let alphabetIndex = sort.alphabetIndexData(
+            for: displayed,
+            filter: filter,
+            usesSectionHeaders: trackLayout.phoneLayout.isEnabled
+        )
 
-        SongCollectionSplitPage {
+        SongCollectionSplitPage(alphabetIndex: alphabetIndex) {
             if isLoading && provider == nil {
                 MusicLibraryHeaderSkeleton(showsSaveButton: false)
             } else {
@@ -194,7 +199,8 @@ struct LikedSongsView: View {
                     },
                     onPlayTrack: single == nil ? {
                         RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
-                    } : nil
+                    } : nil,
+                    alphabetSections: alphabetIndex?.usesSectionHeaders == true ? alphabetIndex?.sections : nil
                 )
             }
         }

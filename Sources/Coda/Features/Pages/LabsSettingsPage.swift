@@ -79,53 +79,66 @@ struct LabsSettingsPage: View {
     @ViewBuilder
     private var vocalSeparationSection: some View {
         Section {
-            modelStatusRow
-
-            if modelManager.state.isBusy {
-                Button("取消", role: .destructive) {
-                    modelManager.cancelOngoingOperation()
+            Toggle(isOn: $settings.vocalSeparationEnabled) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+                    Text("实时人声分离")
+                    Text("在歌词页显示麦克风按钮，开启跟唱与伴奏模式")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
                 }
-            } else {
-                Button {
-                    modelManager.downloadDefaultModel()
-                } label: {
-                    Label(
-                        modelManager.isReady ? "重新下载默认模型" : "下载默认模型",
-                        systemImage: "arrow.down.circle"
-                    )
-                }
-                .accessibilityIdentifier("downloadDefaultVocalModelButton")
+            }
+            .accessibilityLabel("实时人声分离")
+            .accessibilityIdentifier("vocalSeparationToggle")
 
-                Button {
-                    presentLocalModelPicker()
-                } label: {
-                    Label(
-                        modelManager.isReady ? "重新从本地导入模型" : "从本地导入模型",
-                        systemImage: "square.and.arrow.down"
-                    )
-                }
-                .accessibilityIdentifier("importVocalModelButton")
+            if settings.vocalSeparationEnabled {
+                modelStatusRow
 
-                Button {
-                    showingDownloadSheet = true
-                } label: {
-                    Label("从直链下载模型", systemImage: "icloud.and.arrow.down")
-                }
-                .accessibilityIdentifier("downloadVocalModelButton")
-
-                if modelManager.isReady {
-                    Button(role: .destructive) {
-                        showingDeleteConfirm = true
-                    } label: {
-                        Label("删除已导入模型", systemImage: "trash")
+                if modelManager.state.isBusy {
+                    Button("取消", role: .destructive) {
+                        modelManager.cancelOngoingOperation()
                     }
-                    .accessibilityIdentifier("removeVocalModelButton")
+                } else {
+                    Button {
+                        modelManager.downloadDefaultModel()
+                    } label: {
+                        Label(
+                            modelManager.isReady ? "重新下载默认模型" : "下载默认模型",
+                            systemImage: "arrow.down.circle"
+                        )
+                    }
+                    .accessibilityIdentifier("downloadDefaultVocalModelButton")
+
+                    Button {
+                        presentLocalModelPicker()
+                    } label: {
+                        Label(
+                            modelManager.isReady ? "重新从本地导入模型" : "从本地导入模型",
+                            systemImage: "square.and.arrow.down"
+                        )
+                    }
+                    .accessibilityIdentifier("importVocalModelButton")
+
+                    Button {
+                        showingDownloadSheet = true
+                    } label: {
+                        Label("从直链下载模型", systemImage: "icloud.and.arrow.down")
+                    }
+                    .accessibilityIdentifier("downloadVocalModelButton")
+
+                    if modelManager.isReady {
+                        Button(role: .destructive) {
+                            showingDeleteConfirm = true
+                        } label: {
+                            Label("删除已导入模型", systemImage: "trash")
+                        }
+                        .accessibilityIdentifier("removeVocalModelButton")
+                    }
                 }
             }
         } header: {
             Text("实时人声分离")
         } footer: {
-            Text("默认模型来自 GitHub Releases，支持 .zip / .aar / .mlpackage 模型文件，仅在本机离线运行。在歌词页点击麦克风即可随时开启或关闭，关闭后将自动释放模型内存。")
+            Text("默认模型来自 GitHub Releases，支持 .zip / .aar / .mlpackage 模型文件，仅在本机离线运行。开启后在歌词页点击麦克风即可随时开启或关闭，关闭后将自动释放模型内存。")
         }
     }
 

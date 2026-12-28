@@ -274,10 +274,12 @@ public final class BackgroundPlaybackCoordinator {
         name: String
     ) async -> [Track] {
         let scope: String?
-        if provider == AccountStore.shared.provider {
-            scope = AccountStore.shared.offlineScope
+        if provider == AccountStore.shared.provider, let active = AccountStore.shared.offlineScope {
+            scope = active
         } else if let uid = AggregateMode.shared.userID(of: provider) {
             scope = "\(provider.rawValue):\(uid)"
+        } else if let liveUID = MusicAccountManager.shared.liveUserID(of: provider) {
+            scope = "\(provider.rawValue):\(liveUID)"
         } else {
             scope = nil
         }

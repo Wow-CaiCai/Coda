@@ -690,6 +690,7 @@ final class PlayerService: ObservableObject {
         guard resumes else { return }
         engine.play()
         isPlaying = engine.state == .playing || engine.state == .loading
+        progress = livePlaybackTime
         NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
     }
 
@@ -699,7 +700,7 @@ final class PlayerService: ObservableObject {
         try? setSessionCategory(mixing: sessionMixesWithOthers)
         try? AVAudioSession.sharedInstance().setActive(true)
         guard isPlaying, let track = currentTrack else { return }
-        startPlaying(track, resumeAt: progress)
+        startPlaying(track, resumeAt: livePlaybackTime)
     }
 
     private func handleAudioInterruption(_ note: Notification) {
@@ -730,6 +731,7 @@ final class PlayerService: ObservableObject {
                 // the system releases our audio session.
                 engine.pause()
                 isPlaying = false
+                progress = livePlaybackTime
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
                 persistState()
             }
@@ -772,6 +774,7 @@ final class PlayerService: ObservableObject {
             } else if notifyIfBlocked {
                 ToastCenter.shared.show(String(localized: "音频被其他软件或系统打断，已暂停播放"))
             }
+            progress = livePlaybackTime
             NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
         } else if let track = currentTrack {
             startPlaying(track, resumeAt: progress)
@@ -893,6 +896,7 @@ final class PlayerService: ObservableObject {
             isPlaying = engine.state == .playing || engine.state == .loading
             if isPlaying { scrobbleStartIfNeeded() }
         }
+        progress = livePlaybackTime
         NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
     }
 
@@ -901,7 +905,7 @@ final class PlayerService: ObservableObject {
         wasPlayingBeforeInterruption = false
         resumeOnForegroundAfterInterruption = false
         #endif
-        if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
+        if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(livePlaybackTime))") }
         fmLoadID = nil
         cancelQishuiFeedLoad()
         if let resolution = trackResolution, resolution.generation == resolveGeneration {
@@ -914,6 +918,7 @@ final class PlayerService: ObservableObject {
         engine.pause()
         isPlaying = false
         AudioSpectrum.shared.reset()
+        progress = livePlaybackTime
         NowPlayingManager.shared.updateElapsed(progress, rate: 0)
         persistPositionCheckpoint()
     }
@@ -1588,7 +1593,7 @@ final class PlayerService: ObservableObject {
         guard stall.began.duration(to: now) >= .seconds(90), stall.awake >= .seconds(8) else { return }
         playbackStall = nil
         let count = stallRecoveries?.trackID == track.id ? stallRecoveries!.count : 0
-        let resumeAt = progress
+        let resumeAt = livePlaybackTime
         PlaybackDiagnostics.note("stall \(track.id) for \(Int(stall.began.duration(to: now).components.seconds))s "
             + "awake=\(Int(stall.awake.components.seconds))s engine=\(engine.state) resolving=\(trackResolution != nil) "
             + "recoveries=\(count) -> \(count < 2 ? "restart at \(Int(resumeAt))" : "pause")")
@@ -1618,8 +1623,8 @@ final class PlayerService: ObservableObject {
         #endif
         if !isBackground, abs(seconds - progress) > 0.45 {
             progress = seconds
-            NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
+        NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         if isPlaying, lastPlaybackCheckpoint.duration(to: .now) >= .seconds(20) { persistPositionCheckpoint() }
         if lastAutoMixCheck.duration(to: .now) >= .milliseconds(250) {
             lastAutoMixCheck = .now
@@ -2723,7 +2728,7 @@ final class PlayerService: ObservableObject {
         // the listener just picked is asked even when a copy is kept.
         let scope = DownloadManager.scope
         let offline = usesOfflineQueue
-        let activeProviders = LyricsSource.activeProviders
+        let activeProviders = LyricsSource.autoProviders
         var showedStored = false
         if !userInitiated, let localLRC = await LocalImportedMusic.shared.localLyrics(for: track.id) {
             guard !Task.isCancelled, isCurrent() else { return }
@@ -2783,13 +2788,13 @@ final class PlayerService: ObservableObject {
             resolvedLyricsSource = selection.source
             updateLyricsCursor(at: livePlaybackTime)
             await keepLyrics(OfflineLyrics(requested: source, selection: selection, checks: await checks.values,
-                                           activeProviders: LyricsSource.activeProviders), for: track)
+                                           activeProviders: LyricsSource.autoProviders), for: track)
         } catch {
             guard !Task.isCancelled, isCurrent() else { return }
             if (error as? AlternativeLyricsAPI.Failure) == .noMatch {
                 // "None found" is worth keeping too, so the song does not search again.
                 await keepLyrics(OfflineLyrics(requested: source, selection: nil, checks: await checks.values,
-                                               activeProviders: LyricsSource.activeProviders), for: track)
+                                               activeProviders: LyricsSource.autoProviders), for: track)
                 guard isCurrent() else { return }
             }
             lyricsLoadFailed = lyrics == nil
@@ -3615,7 +3620,7 @@ final class PlayerService: ObservableObject {
         return PlaybackSession(accountID: playbackAccountID, queue: queue, orderedQueue: activeQueue,
                                currentIndex: currentIndex, currentTrack: currentTrack, playNext: playNextList,
                                source: source, repeatMode: repeatMode.rawValue, shuffled: shuffleEnabled,
-                               automaticOrder: false, isFM: isFMMode, progress: progress)
+                               automaticOrder: false, isFM: isFMMode, progress: livePlaybackTime)
     }
 
     func resume(_ session: PlaybackSession) throws {
@@ -3642,6 +3647,7 @@ final class PlayerService: ObservableObject {
             RunLog.warning(.playback, "后台续播激活音频会话失败：\(error.localizedDescription)")
         }
         if isPlaying {
+            progress = livePlaybackTime
             NowPlayingManager.shared.updateElapsed(progress, rate: 1)
             return true
         }
@@ -3651,6 +3657,7 @@ final class PlayerService: ObservableObject {
             engine.play()
             isPlaying = engine.state == .playing || engine.state == .loading
             if isPlaying { scrobbleStartIfNeeded() }
+            progress = livePlaybackTime
             NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
         }
         return true
@@ -3730,10 +3737,11 @@ final class PlayerService: ObservableObject {
 
     private func persistState() {
         lastPlaybackCheckpoint = .now
+        let currentProgress = livePlaybackTime
         let state = PlaybackState(session: playbackSession, recentContexts: recentContexts, audioQualityBadge: audioQualityBadgeState)
         PlaybackStateStorage.save(state, to: Self.stateFileURL)
         let checkpoint = currentTrack.map {
-            PlaybackPositionCheckpoint(trackID: $0.id, currentIndex: currentIndex, progress: progress)
+            PlaybackPositionCheckpoint(trackID: $0.id, currentIndex: currentIndex, progress: currentProgress)
         }
         PlaybackStateStorage.save(checkpoint, to: Self.positionFileURL)
     }
@@ -3741,7 +3749,7 @@ final class PlayerService: ObservableObject {
     private func persistPositionCheckpoint() {
         lastPlaybackCheckpoint = .now
         let checkpoint = currentTrack.map {
-            PlaybackPositionCheckpoint(trackID: $0.id, currentIndex: currentIndex, progress: progress)
+            PlaybackPositionCheckpoint(trackID: $0.id, currentIndex: currentIndex, progress: livePlaybackTime)
         }
         PlaybackStateStorage.save(checkpoint, to: Self.positionFileURL)
     }

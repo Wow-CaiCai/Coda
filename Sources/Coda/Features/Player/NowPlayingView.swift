@@ -1795,31 +1795,100 @@ private struct NowPlayingTrackInfoRow: View {
         alignment: HorizontalAlignment,
         textAlignment: TextAlignment
     ) -> some View {
-        let trackID = player.currentTrack?.id ?? 0
-        let trackName = player.currentTrack?.name ?? ""
-        let artistNames = player.currentTrack?.artistNames ?? ""
-        return Group {
+        NowPlayingTrackMetadataBlock(
+            track: player.currentTrack,
+            titleFont: titleFont,
+            subtitleFont: subtitleFont,
+            usesQueueRowSizing: usesQueueRowSizing,
+            metadataWidth: metadataWidth,
+            metadataLineSpacing: metadataLineSpacing,
+            isMarqueeActive: isMarqueeActive,
+            alignment: alignment,
+            textAlignment: textAlignment,
+            onOpenDestination: onOpenDestination
+        )
+        .equatable()
+    }
+
+    /// 「收藏」 replaces the separate heart and add-to-playlist buttons; it
+    /// opens every playlist of the user's, 「我喜欢」 included.
+    private func favoriteButton(for track: Track) -> some View {
+        PlayerFavoriteButton(
+            track: track, size: 16, weight: .semibold, side: 44, tint: .white,
+            isSelected: playlistPanelSelected || showAddToPlaylist,
+            circleBackgroundDiameter: 34,
+            onOpen: { if let onAddToPlaylist { onAddToPlaylist() } else { showAddToPlaylist = true } }
+        )
+        .accessibilityIdentifier("iPadAddToPlaylistButton")
+    }
+}
+
+private struct NowPlayingTrackMetadataBlock: View, Equatable {
+    // Isolate metadata & the multi-artist Menu from `PlayerService` ticks so
+    // playback/lyric updates do not invalidate an open iOS `UIMenu`.
+    let track: Track?
+    let titleFont: Font
+    let subtitleFont: Font
+    let usesQueueRowSizing: Bool
+    let metadataWidth: CGFloat?
+    let metadataLineSpacing: CGFloat?
+    let isMarqueeActive: Bool
+    let alignment: HorizontalAlignment
+    let textAlignment: TextAlignment
+    let onOpenDestination: (Destination) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.track?.id == rhs.track?.id
+            && lhs.track?.name == rhs.track?.name
+            && lhs.track?.artists == rhs.track?.artists
+            && lhs.track?.artistNames == rhs.track?.artistNames
+            && lhs.titleFont == rhs.titleFont
+            && lhs.subtitleFont == rhs.subtitleFont
+            && lhs.usesQueueRowSizing == rhs.usesQueueRowSizing
+            && lhs.metadataWidth == rhs.metadataWidth
+            && lhs.metadataLineSpacing == rhs.metadataLineSpacing
+            && lhs.isMarqueeActive == rhs.isMarqueeActive
+            && lhs.alignment == rhs.alignment
+            && lhs.textAlignment == rhs.textAlignment
+    }
+
+    var body: some View {
+        let trackID = track?.id ?? 0
+        let trackName = track?.name ?? ""
+        let artistNames = track.map(NowPlayingTrackDestinationLinks<EmptyView>.displayArtistNames(for:)) ?? ""
+        let subtitleColor = Color.white.opacity(usesQueueRowSizing ? 0.55 : 0.62)
+        Group {
             if let availableWidth = metadataWidth, availableWidth > 0 {
                 SyncedMarqueePair(
                     resetKey: "\(trackID)-\(trackName)-\(artistNames)-\(usesQueueRowSizing)",
                     spacing: metadataLineSpacing ?? Theme.Spacing.micro,
                     alignment: alignment,
-                    showsSecondary: player.currentTrack != nil,
-                    isActive: isMarqueeActive
+                    showsSecondary: track != nil,
+                    isActive: isMarqueeActive,
+                    wrapSecondary: track.map { currentTrack in
+                        { row in
+                            AnyView(
+                                NowPlayingTrackDestinationLinks(
+                                    track: currentTrack,
+                                    font: subtitleFont,
+                                    color: subtitleColor,
+                                    onOpenDestination: onOpenDestination
+                                ) {
+                                    row
+                                }
+                            )
+                        }
+                    }
                 ) {
                     Text(trackName)
                         .font(titleFont)
                         .foregroundStyle(.white.opacity(usesQueueRowSizing ? 0.95 : 1))
                         .lineLimit(1)
                 } secondary: {
-                    if let track = player.currentTrack {
-                        NowPlayingTrackDestinationLinks(
-                            track: track,
-                            font: subtitleFont,
-                            color: .white.opacity(usesQueueRowSizing ? 0.55 : 0.62),
-                            onOpenDestination: onOpenDestination
-                        )
-                    }
+                    Text(artistNames)
+                        .font(subtitleFont)
+                        .foregroundStyle(subtitleColor)
+                        .lineLimit(1)
                 }
                 .frame(width: availableWidth, alignment: Alignment(horizontal: alignment, vertical: .center))
             } else {
@@ -1830,7 +1899,7 @@ private struct NowPlayingTrackInfoRow: View {
                             .foregroundStyle(.white)
                             .lineLimit(1)
                     }
-                    if let track = player.currentTrack {
+                    if let track {
                         NowPlayingTrackDestinationLinks(
                             track: track,
                             font: subtitleFont,
@@ -1844,18 +1913,6 @@ private struct NowPlayingTrackInfoRow: View {
         .multilineTextAlignment(textAlignment)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("immersiveTrackMetadata")
-    }
-
-    /// 「收藏」 replaces the separate heart and add-to-playlist buttons; it
-    /// opens every playlist of the user's, 「我喜欢」 included.
-    private func favoriteButton(for track: Track) -> some View {
-        PlayerFavoriteButton(
-            track: track, size: 16, weight: .semibold, side: 44, tint: .white,
-            isSelected: playlistPanelSelected || showAddToPlaylist,
-            circleBackgroundDiameter: 34,
-            onOpen: { if let onAddToPlaylist { onAddToPlaylist() } else { showAddToPlaylist = true } }
-        )
-        .accessibilityIdentifier("iPadAddToPlaylistButton")
     }
 }
 
@@ -1899,6 +1956,8 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             && lhs.track.name == rhs.track.name
             && lhs.track.provider == rhs.track.provider
             && lhs.track.album.id == rhs.track.album.id
+            && lhs.track.album.name == rhs.track.album.name
+            && lhs.track.artists == rhs.track.artists
             && lhs.tint == rhs.tint
             && lhs.accessibilityID == rhs.accessibilityID
             && lhs.showsLyricsAdjustment == rhs.showsLyricsAdjustment
@@ -2028,22 +2087,25 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: open)
         }
         Divider()
-        if track.album.id != 0 {
-            let album = track.album
-            Button { open(.album(album.id)) } label: {
+        if LocalImportedMusic.canOpenAlbum(for: track) {
+            Button {
+                LocalImportedMusic.shared.openAlbum(for: track, open: open)
+            } label: {
                 Label("查看专辑", systemImage: "music.note.list")
             }
         }
-        let validArtists = track.artists.filter { $0.id != 0 }
+        let validArtists = LocalImportedMusic.navigableArtists(for: track)
         if validArtists.count == 1, let artist = validArtists.first {
-            Button { open(.artist(artist.id)) } label: {
+            Button {
+                LocalImportedMusic.shared.openArtist(artist, for: track, open: open)
+            } label: {
                 Label("查看歌手", systemImage: "music.mic")
             }
         } else if !validArtists.isEmpty {
             Menu {
-                ForEach(validArtists) { artist in
+                ForEach(Array(validArtists.enumerated()), id: \.offset) { _, artist in
                     Button {
-                        open(.artist(artist.id))
+                        LocalImportedMusic.shared.openArtist(artist, for: track, open: open)
                     } label: {
                         #if os(iOS)
                         Label(artist.name, systemImage: "music.mic")
@@ -2464,6 +2526,7 @@ struct NowPlayingScrubber: View {
 private struct LyricsSourceMenu: View {
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var plugins = PluginManager.shared
+    @ObservedObject private var settings = SettingsManager.shared
 
     private var selectedSourceTitle: String {
         let mode = LyricsSource.saved(for: player.currentTrack?.id ?? 0)
@@ -2474,24 +2537,39 @@ private struct LyricsSourceMenu: View {
         return "当前：\(source.title) · \(format)"
     }
 
-    private var sources: [LyricsSource] {
+    private var groupedSources: (enabled: [LyricsSource], disabled: [LyricsSource]) {
         _ = plugins.lyricProviders
-        return LyricsSource.menuSources(including: [player.lyricsSource, player.resolvedLyricsSource].compactMap { $0 })
+        _ = settings.lyricsSourceOrder
+        _ = settings.disabledLyricsSources
+        return LyricsSource.orderedMenuSources(including: [player.lyricsSource, player.resolvedLyricsSource].compactMap { $0 })
+    }
+
+    @ViewBuilder
+    private func sourceButton(_ source: LyricsSource) -> some View {
+        Button {
+            Task { await player.selectLyricsSource(source) }
+        } label: {
+            if source == player.lyricsSource {
+                Label(source.title, systemImage: "checkmark")
+            } else {
+                Text(source.title)
+            }
+        }
+        .disabled(player.lyricsSourcesWithoutLyrics.contains(source))
     }
 
     var body: some View {
+        let grouped = groupedSources
         Menu {
-            ForEach(sources) { source in
-                Button {
-                    Task { await player.selectLyricsSource(source) }
-                } label: {
-                    if source == player.lyricsSource {
-                        Label(source.title, systemImage: "checkmark")
-                    } else {
-                        Text(source.title)
-                    }
+            sourceButton(.automatic)
+            ForEach(grouped.enabled) { source in
+                sourceButton(source)
+            }
+            if !grouped.disabled.isEmpty {
+                Divider()
+                ForEach(grouped.disabled) { source in
+                    sourceButton(source)
                 }
-                .disabled(player.lyricsSourcesWithoutLyrics.contains(source))
             }
             if !selectedSourceTitle.isEmpty {
                 Divider()

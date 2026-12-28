@@ -79,9 +79,6 @@ struct IOSInlinePlaybackQueueView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            #if os(iOS)
-            .environment(\.editMode, .constant(.active))
-            #endif
             .mask {
                 LinearGradient(stops: [
                     .init(color: .clear, location: 0),
@@ -90,6 +87,9 @@ struct IOSInlinePlaybackQueueView: View {
                     .init(color: .clear, location: 1)
                 ], startPoint: .top, endPoint: .bottom)
             }
+            #if os(iOS)
+            .environment(\.editMode, .constant(.active))
+            #endif
         }
         .foregroundStyle(.white)
         .padding(.horizontal, flushPanelEdges ? 0 : Theme.Layout.trackListInset)
@@ -184,8 +184,7 @@ private struct InlineQueueTrackRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .opacity(needsNetwork ? 0.38 : 1)
-        .saturation(needsNetwork ? 0.25 : 1)
+        .modifier(InlineQueueOfflineEffect(needsNetwork: needsNetwork))
         .disabled(needsNetwork)
         .allowsHitTesting(!needsNetwork)
         .contextMenu {
@@ -198,6 +197,21 @@ private struct InlineQueueTrackRow: View {
         }
         .accessibilityAction(named: Text("下移")) {
             if canMoveDown { onMoveDown() }
+        }
+    }
+}
+
+private struct InlineQueueOfflineEffect: ViewModifier {
+    let needsNetwork: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if needsNetwork {
+            content
+                .opacity(0.38)
+                .saturation(0.25)
+        } else {
+            content
         }
     }
 }

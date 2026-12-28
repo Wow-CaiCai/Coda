@@ -3,15 +3,19 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Reserves the 44×44 horizontal slot beside Romaji / Translation buttons for the
-/// always-visible Sing control, without making `NowPlayingView` observe high-frequency
+/// Reserves the 44×44 horizontal slot beside Romaji / Translation buttons when the
+/// Sing control is enabled in Labs, without making `NowPlayingView` observe high-frequency
 /// slider updates.
 struct SingControlLayoutSpacer: View {
+    @ObservedObject private var settings = SettingsManager.shared
+
     var body: some View {
-        Color.clear
-            .frame(width: 44, height: 44)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        if settings.vocalSeparationEnabled {
+            Color.clear
+                .frame(width: 44, height: 44)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -58,12 +62,12 @@ struct AppleMusicSingControl: View {
         }
     }
 
+    @ObservedObject private var settings = SettingsManager.shared
     @ObservedObject private var controller = SingModeController.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var lastBoundaryHit: Int = 0 // -1 = bottom (0%), 1 = top (100%), 0 = middle
     @State private var preparingRotation: Double = 0
-    @State private var micAnimationTrigger: Int = 0
     @State private var micWiggleAngle: Double = 0
     @State private var sparklePulse: Bool = false
     @State private var micMotionTask: Task<Void, Never>?
@@ -78,6 +82,12 @@ struct AppleMusicSingControl: View {
     private let capsuleHeight: CGFloat = 114
 
     var body: some View {
+        if settings.vocalSeparationEnabled {
+            singControlBody
+        }
+    }
+
+    private var singControlBody: some View {
         let isExpanded = controller.isSliderVisible
         let staysDockedAtBottom = controlsCollapsed && isExpanded
         let hiddenWithControls = controlsCollapsed && !isExpanded
@@ -92,7 +102,7 @@ struct AppleMusicSingControl: View {
             ? (exitedWhileDocked ? 0.94 : 0.82)
             : 1.0
 
-        ZStack(alignment: .bottom) {
+        return ZStack(alignment: .bottom) {
             morphingCapsuleVisual(isExpanded: isExpanded)
                 .allowsHitTesting(false)
 
@@ -364,47 +374,58 @@ struct AppleMusicSingControl: View {
             .accessibilityIdentifier("appleMusicSingSlider")
     }
 
-    // MARK: - Apple Music Sing Tilted Stage Mic (`music.mic`) + Sparkles
+    // MARK: - Apple Music Sing Custom Vector Mic + Sparkles
 
-    @ViewBuilder
     private func singAnimatedGlyph(sparkleScale: CGFloat) -> some View {
-        if #available(iOS 17.0, macOS 14.0, *), !reduceMotion {
-            appleMusicSingGlyph(sparkleScale: sparkleScale)
-                .symbolEffect(.bounce.up.byLayer, value: micAnimationTrigger)
-        } else {
-            appleMusicSingGlyph(sparkleScale: sparkleScale)
-        }
+        appleMusicSingGlyph(sparkleScale: sparkleScale)
     }
 
     private func appleMusicSingGlyph(sparkleScale: CGFloat) -> some View {
-        ZStack {
-            // Apple's official tilted handheld karaoke microphone SF Symbol
-            Image(systemName: "music.mic")
-                .font(.system(size: 13.5, weight: .bold))
-                .offset(x: -1, y: 1)
+        let iconSize: CGFloat = 24
+        let unit = iconSize / 100.0
 
-            // Signature 3-star sparkle cluster around the mic head
-            Image(systemName: "sparkle")
-                .font(.system(size: 6, weight: .bold))
-                .scaleEffect(sparkleScale)
-                .offset(x: 7, y: -7)
+        return ZStack {
+            // Solid split-grille microphone head (upper & lower hemispheres)
+            SingMicHeadShape()
+                .fill()
 
-            Image(systemName: "sparkle")
-                .font(.system(size: 4.2, weight: .bold))
-                .scaleEffect(sparkleScale)
-                .offset(x: 9.5, y: -2)
+            // Hollow tapered microphone handle + bottom plug tail
+            SingMicHandleShape()
+                .stroke(
+                    style: StrokeStyle(
+                        lineWidth: 5.2 * unit,
+                        lineCap: .round,
+                        lineJoin: .round
+                    )
+                )
 
-            Image(systemName: "sparkle")
-                .font(.system(size: 3.8, weight: .bold))
+            // Top-left sparkle
+            SingSparkleShape()
+                .fill()
+                .frame(width: 23.0 * unit, height: 23.0 * unit)
                 .scaleEffect(sparkleScale)
-                .offset(x: -8, y: -6)
+                .position(x: 27.0 * unit, y: 30.0 * unit)
+
+            // Bottom-right large sparkle
+            SingSparkleShape()
+                .fill()
+                .frame(width: 27.0 * unit, height: 27.0 * unit)
+                .scaleEffect(sparkleScale)
+                .position(x: 73.5 * unit, y: 59.0 * unit)
+
+            // Bottom small sparkle
+            SingSparkleShape()
+                .fill()
+                .frame(width: 18.0 * unit, height: 18.0 * unit)
+                .scaleEffect(sparkleScale)
+                .position(x: 46.5 * unit, y: 78.5 * unit)
         }
+        .frame(width: iconSize, height: iconSize)
     }
 
     // MARK: - Micro-Animation & Haptics (iOS 16+ Compatible)
 
     private func playOpenMicMotion() {
-        micAnimationTrigger &+= 1
         guard !reduceMotion else { return }
         micMotionTask?.cancel()
         withAnimation(.spring(response: 0.24, dampingFraction: 0.45)) {
@@ -456,5 +477,86 @@ struct AppleMusicSingControl: View {
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.impactOccurred(intensity: 0.85)
         #endif
+    }
+}
+
+// MARK: - Custom Vector Shapes for Apple Music Sing Glyph
+
+private struct SingMicHeadShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height) / 100.0
+        let center = CGPoint(x: 0, y: -20.0 * s)
+        let radius = 14.5 * s
+
+        var path = Path()
+        // Upper grille hemisphere
+        path.addArc(
+            center: center,
+            radius: radius,
+            startAngle: .degrees(189.93),
+            endAngle: .degrees(350.07),
+            clockwise: false
+        )
+        path.closeSubpath()
+
+        // Lower grille hemisphere
+        path.addArc(
+            center: center,
+            radius: radius,
+            startAngle: .degrees(7.93),
+            endAngle: .degrees(172.07),
+            clockwise: false
+        )
+        path.closeSubpath()
+
+        let transform = CGAffineTransform(
+            translationX: rect.minX + 48.5 * s,
+            y: rect.minY + 48.5 * s
+        ).rotated(by: .pi / 4)
+        return path.applying(transform)
+    }
+}
+
+private struct SingMicHandleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height) / 100.0
+
+        var path = Path()
+        // Hollow tapered handle
+        path.move(to: CGPoint(x: -6.8 * s, y: -7.5 * s))
+        path.addLine(to: CGPoint(x: -4.8 * s, y: 27.0 * s))
+        path.addArc(
+            center: CGPoint(x: 0, y: 27.0 * s),
+            radius: 4.8 * s,
+            startAngle: .degrees(180),
+            endAngle: .degrees(0),
+            clockwise: true
+        )
+        path.addLine(to: CGPoint(x: 6.8 * s, y: -7.5 * s))
+        path.closeSubpath()
+
+        // Bottom plug / cable tail
+        path.move(to: CGPoint(x: 0, y: 32.5 * s))
+        path.addLine(to: CGPoint(x: 0, y: 39.0 * s))
+
+        let transform = CGAffineTransform(
+            translationX: rect.minX + 48.5 * s,
+            y: rect.minY + 48.5 * s
+        ).rotated(by: .pi / 4)
+        return path.applying(transform)
+    }
+}
+
+private struct SingSparkleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        var path = Path()
+        path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        path.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.midY), control: center)
+        path.addQuadCurve(to: CGPoint(x: rect.midX, y: rect.maxY), control: center)
+        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.midY), control: center)
+        path.addQuadCurve(to: CGPoint(x: rect.midX, y: rect.minY), control: center)
+        path.closeSubpath()
+        return path
     }
 }

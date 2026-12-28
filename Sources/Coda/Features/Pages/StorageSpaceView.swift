@@ -214,29 +214,22 @@ struct StorageSpaceSections: View {
 
                 #if os(macOS)
                 macDownloadDirectoryRow
-                #endif
 
                 Toggle(isOn: $settings.autoScanLocalMusic) {
                     Label {
                         VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                             Text("自动扫描本地音乐")
-                            #if os(iOS)
-                            Text("进入「已下载」页面时自动扫描「文件 - Coda」中的本地音频")
-                                .font(Theme.Typography.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            #else
                             Text("进入「已下载」页面时自动扫描自定义下载目录中的本地音频")
                                 .font(Theme.Typography.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            #endif
                         }
                     } icon: {
                         Image(systemName: "folder.badge.gearshape")
                     }
                 }
                 .accessibilityIdentifier("storageAutoScanLocalMusic")
+                #endif
 
                 ForEach(StorageItem.visible, id: \.self) { item in
                     itemRow(item)

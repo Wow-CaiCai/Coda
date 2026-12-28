@@ -9,6 +9,8 @@ enum SettingsPage: Hashable {
     case shortcuts
     #endif
     case audioAndCache
+    case audioSourcePreferences
+    case lyricsSourcePreferences
     case autoMix
     case labs
     case customSources
@@ -51,7 +53,7 @@ struct SettingsView: View {
                 #else
                 SettingsPageLink(page: .general, title: "通用", systemImage: "gearshape")
                 #endif
-                SettingsPageLink(page: .audioAndCache, title: "音质与缓存", systemImage: "hifispeaker") {
+                SettingsPageLink(page: .audioAndCache, title: "播放与缓存", systemImage: "hifispeaker") {
                     Text(settings.usesCellularQuality ? settings.cellularPlaybackQuality.title : settings.wifiPlaybackQuality.title)
                 }
                 AutoMixSettingsLink()
@@ -92,6 +94,8 @@ struct SettingsPageView: View {
         case .shortcuts: ShortcutSettingsView()
         #endif
         case .audioAndCache: AudioAndCacheSettingsPage()
+        case .audioSourcePreferences: AudioSourcePreferencesPage()
+        case .lyricsSourcePreferences: LyricsSourcePreferencesPage()
         case .autoMix: AutoMixSettingsPage()
         case .labs: LabsSettingsPage()
         case .customSources: CustomSourcesSettingsPage()
@@ -162,7 +166,7 @@ private struct SyncSettingsLink: View {
 // MARK: - Pages
 
 /// The grouped form shared by the settings root and its pages.
-private struct SettingsPageForm<Content: View>: View {
+struct SettingsPageForm<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -189,7 +193,7 @@ struct SettingsPageHeader: View {
     }
 }
 
-private extension View {
+extension View {
     func settingsPageTitle(_ title: LocalizedStringKey) -> some View {
         navigationTitle(title)
             #if os(iOS)
@@ -294,12 +298,30 @@ private struct GeneralSettingsPage: View {
 
 private struct AudioAndCacheSettingsPage: View {
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var plugins = PluginManager.shared
+
+    private var lyricsStatusText: String {
+        _ = plugins.lyricProviders
+        let all = LyricsSource.activeProviders
+        let enabledCount = all.filter { settings.isLyricsSourceEnabled($0) }.count
+        return "\(enabledCount)/\(all.count)"
+    }
 
     var body: some View {
         SettingsPageForm {
-            SettingsPageHeader("音质与缓存")
+            SettingsPageHeader("播放与缓存")
 
             PlaybackSourceModeSection()
+
+            Section {
+                SettingsPageLink(page: .lyricsSourcePreferences, title: "歌词优选顺序", systemImage: "quote.bubble") {
+                    Text(lyricsStatusText)
+                }
+            } header: {
+                Text("歌词")
+            } footer: {
+                Text("设置自动优选的歌词来源与顺序，本地同名 .lrc 歌词始终优先。")
+            }
 
             Section {
                 #if os(macOS)
@@ -328,9 +350,9 @@ private struct AudioAndCacheSettingsPage: View {
                 Text("播放音质")
             } footer: {
                 #if os(macOS)
-                Text("音源达不到期望音质时，自动选用可播放的最高音质。")
+                Text("达不到期望音质时，自动选用最高可用音质。")
                 #else
-                Text("按当前网络环境自动选择期望音质；音源达不到期望音质时，自动选用可播放的最高音质。")
+                Text("按网络自动选择音质，达不到时选用最高可用音质。")
                 #endif
             }
 
@@ -360,13 +382,13 @@ private struct AudioAndCacheSettingsPage: View {
                 Text("自动预缓存")
             } footer: {
                 #if os(macOS)
-                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存时不触发。")
+                Text("播放时提前缓存后续歌曲，关闭音频缓存时不生效。")
                 #else
-                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存或低电量模式下不触发。")
+                Text("播放时提前缓存后续歌曲，关闭音频缓存或低电量时不生效。")
                 #endif
             }
         }
-        .navigationTitle("音质与缓存")
+        .navigationTitle("播放与缓存")
     }
 }
 

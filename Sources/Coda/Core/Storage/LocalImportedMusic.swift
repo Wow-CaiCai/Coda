@@ -5,6 +5,7 @@ import os.log
 import SwiftUI
 #if os(iOS)
 import UIKit
+import UniformTypeIdentifiers
 #else
 import AppKit
 #endif
@@ -37,6 +38,34 @@ final class LocalImportedMusic: ObservableObject {
         let album: String
         let durationMS: Int
         let coverFileName: String?
+        let artists: [ArtistRef]?
+        let albumID: Int?
+
+        init(
+            relativePath: String,
+            byteCount: Int64,
+            modifiedAt: TimeInterval,
+            id: Int,
+            title: String,
+            artist: String,
+            album: String,
+            durationMS: Int,
+            coverFileName: String?,
+            artists: [ArtistRef]? = nil,
+            albumID: Int? = nil
+        ) {
+            self.relativePath = relativePath
+            self.byteCount = byteCount
+            self.modifiedAt = modifiedAt
+            self.id = id
+            self.title = title
+            self.artist = artist
+            self.album = album
+            self.durationMS = durationMS
+            self.coverFileName = coverFileName
+            self.artists = artists
+            self.albumID = albumID
+        }
     }
 
     private nonisolated static let log = Logger(subsystem: "wow.caicai.coda", category: "local-import")
@@ -52,6 +81,7 @@ final class LocalImportedMusic: ObservableObject {
     private var entriesByID: [Int: Entry] = [:]
     private var cacheByPath: [String: CachedIndexEntry] = [:]
     private var failedMatchTrackIDs: Set<Int> = []
+    private var resolvingDestinationKeys: Set<String> = []
     private var cacheLoaded = false
     private var scanToken = UUID()
     private var autoMatchTask: Task<Void, Never>?
@@ -133,6 +163,396 @@ final class LocalImportedMusic: ObservableObject {
         let added: Int
         let total: Int
     }
+
+    #if os(iOS)
+    enum ExternalImportMode: Sendable {
+        case copy
+        case move
+    }
+
+    struct ExternalImportSummary: Sendable, Equatable {
+        var imported: Int = 0
+        var skippedDuplicates: Int = 0
+        var alreadyInCoda: Int = 0
+        var copiedInsteadOfMoved: Int = 0
+        var failed: Int = 0
+        var discoveredAudio: Int = 0
+    }
+
+    /// Content types accepted by the iOS audio file picker (includes `.audio` plus
+    /// explicit extensions such as FLAC so none are greyed out on older iOS versions).
+    static var importableAudioContentTypes: [UTType] {
+        var types: [UTType] = [.audio]
+        for ext in audioExtensions.sorted() {
+            if let utType = UTType(filenameExtension: ext), !types.contains(utType) {
+                types.append(utType)
+            }
+        }
+        return types
+    }
+
+    /// Destination subfolder inside `On My iPhone ▸ Coda` (`Documents/本地导入`).
+    /// Reuses an existing folder created under another interface language.
+    private nonisolated static func localImportDirectory(under documents: URL) -> URL {
+        let fm = FileManager.default
+        for name in ["本地导入", "Local Imports"] {
+            let candidate = documents.appendingPathComponent(name, isDirectory: true)
+            if fm.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return documents.appendingPathComponent(String(localized: "本地导入"), isDirectory: true)
+    }
+
+    /// Imports user-selected external audio files or folders into `Documents/本地导入`
+    /// by copying or moving them. Accompanying `.lrc` lyrics and folder cover images
+    /// are carried along while unrelated files are skipped.
+    func importExternal(urls: [URL], mode: ExternalImportMode) async -> ExternalImportSummary {
+        guard !CodaPaths.isOfflineUITest, !urls.isEmpty,
+              let documents = Self.scanRootDirectory else {
+            return ExternalImportSummary()
+        }
+        await diskTask?.value
+        return await Task.detached(priority: .userInitiated) {
+            Self.performExternalImport(urls: urls, mode: mode, documents: documents)
+        }.value
+    }
+
+    private nonisolated static func performExternalImport(
+        urls: [URL],
+        mode: ExternalImportMode,
+        documents: URL
+    ) -> ExternalImportSummary {
+        let fm = FileManager.default
+        let docsStd = documents.standardizedFileURL.resolvingSymlinksInPath()
+        let docsPath = docsStd.path
+        let importRoot = localImportDirectory(under: documents)
+        let managedDownloadsPath = CodaPaths.publicDownloads?
+            .standardizedFileURL.resolvingSymlinksInPath().path
+
+        var summary = ExternalImportSummary()
+
+        for sourceURL in urls {
+            let didStartAccess = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if didStartAccess { sourceURL.stopAccessingSecurityScopedResource() }
+            }
+
+            let sourceStd = sourceURL.standardizedFileURL.resolvingSymlinksInPath()
+            let isDirectory = (try? sourceURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+
+            // Already inside Coda's Documents folder: do not duplicate or delete; a scan picks it up.
+            if sourceStd.path == docsPath || sourceStd.path.hasPrefix(docsPath + "/") {
+                if isDirectory {
+                    let count = countAudioFiles(in: sourceURL, excludingRootPath: managedDownloadsPath)
+                    summary.discoveredAudio += count
+                    summary.alreadyInCoda += count
+                } else if audioExtensions.contains(sourceURL.pathExtension.lowercased()) {
+                    summary.discoveredAudio += 1
+                    summary.alreadyInCoda += 1
+                }
+                continue
+            }
+
+            if isDirectory {
+                importExternalDirectory(
+                    sourceURL,
+                    into: importRoot,
+                    mode: mode,
+                    summary: &summary
+                )
+            } else {
+                guard audioExtensions.contains(sourceURL.pathExtension.lowercased()) else { continue }
+                summary.discoveredAudio += 1
+                do {
+                    try fm.createDirectory(at: importRoot, withIntermediateDirectories: true)
+                } catch {
+                    log.error("Failed to create import directory: \(error.localizedDescription, privacy: .public)")
+                    summary.failed += 1
+                    continue
+                }
+                importSingleAudioFile(
+                    sourceURL,
+                    into: importRoot,
+                    mode: mode,
+                    carrySidecarLRC: true,
+                    summary: &summary
+                )
+            }
+        }
+
+        return summary
+    }
+
+    private nonisolated static func countAudioFiles(in directory: URL, excludingRootPath: String?) -> Int {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isHiddenKey]
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return 0 }
+        var count = 0
+        while let item = enumerator.nextObject() as? URL {
+            guard audioExtensions.contains(item.pathExtension.lowercased()),
+                  let values = try? item.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true,
+                  values.isHidden != true else { continue }
+            if let excludingRootPath {
+                let itemPath = item.standardizedFileURL.resolvingSymlinksInPath().path
+                if itemPath == excludingRootPath || itemPath.hasPrefix(excludingRootPath + "/") {
+                    continue
+                }
+            }
+            count += 1
+        }
+        return count
+    }
+
+    private nonisolated static func importExternalDirectory(
+        _ sourceDir: URL,
+        into importRoot: URL,
+        mode: ExternalImportMode,
+        summary: inout ExternalImportSummary
+    ) {
+        let fm = FileManager.default
+        let sourceRootStd = sourceDir.standardizedFileURL.resolvingSymlinksInPath()
+        let sourceRootPath = sourceRootStd.path
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isHiddenKey]
+        guard let enumerator = fm.enumerator(
+            at: sourceDir,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return }
+
+        var audioFiles: [(url: URL, relativeDir: String)] = []
+        var visitedSubdirs: [URL] = []
+
+        while let item = enumerator.nextObject() as? URL {
+            guard let values = try? item.resourceValues(forKeys: Set(keys)),
+                  values.isHidden != true else { continue }
+            if values.isDirectory == true {
+                visitedSubdirs.append(item)
+                continue
+            }
+            guard values.isRegularFile == true else { continue }
+            guard audioExtensions.contains(item.pathExtension.lowercased()) else { continue }
+            let parentStd = item.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+            let relDir: String
+            if parentStd.path == sourceRootPath {
+                relDir = ""
+            } else if parentStd.path.hasPrefix(sourceRootPath + "/") {
+                relDir = String(parentStd.path.dropFirst(sourceRootPath.count + 1))
+            } else {
+                relDir = ""
+            }
+            audioFiles.append((item, relDir))
+        }
+
+        guard !audioFiles.isEmpty else { return }
+        summary.discoveredAudio += audioFiles.count
+
+        let folderName = sourceDir.lastPathComponent.isEmpty ? "Imported" : sourceDir.lastPathComponent
+        let destFolderRoot = importRoot.appendingPathComponent(folderName, isDirectory: true)
+
+        var directoriesWithAudio: [(sourceDir: URL, destDir: URL)] = []
+        var seenSourceDirPaths = Set<String>()
+
+        for entry in audioFiles {
+            let targetDir = entry.relativeDir.isEmpty
+                ? destFolderRoot
+                : destFolderRoot.appendingPathComponent(entry.relativeDir, isDirectory: true)
+            do {
+                try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            } catch {
+                log.error("Failed to create subfolder \(targetDir.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                summary.failed += 1
+                continue
+            }
+
+            let sourceParent = entry.url.deletingLastPathComponent()
+            let sourceParentPath = sourceParent.standardizedFileURL.resolvingSymlinksInPath().path
+            if seenSourceDirPaths.insert(sourceParentPath).inserted {
+                directoriesWithAudio.append((sourceParent, targetDir))
+            }
+
+            importSingleAudioFile(
+                entry.url,
+                into: targetDir,
+                mode: mode,
+                carrySidecarLRC: true,
+                summary: &summary
+            )
+        }
+
+        // Carry along folder cover images (cover.jpg, folder.png, etc.) for directories with audio.
+        for pair in directoriesWithAudio {
+            importFolderCovers(from: pair.sourceDir, to: pair.destDir, mode: mode)
+        }
+
+        // Clean up empty source directories bottom-up after moving.
+        if mode == .move {
+            let candidates = visitedSubdirs.sorted {
+                $0.pathComponents.count > $1.pathComponents.count
+            } + [sourceDir]
+            for dir in candidates {
+                if let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
+                    try? fm.removeItem(at: dir)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func importSingleAudioFile(
+        _ sourceURL: URL,
+        into destDir: URL,
+        mode: ExternalImportMode,
+        carrySidecarLRC: Bool,
+        summary: inout ExternalImportSummary
+    ) {
+        let fm = FileManager.default
+        let sourceSize = fileSize(of: sourceURL)
+        let originalName = sourceURL.lastPathComponent
+        let baseName = sourceURL.deletingPathExtension().lastPathComponent
+        let ext = sourceURL.pathExtension
+
+        var targetURL = destDir.appendingPathComponent(originalName)
+        if fm.fileExists(atPath: targetURL.path) {
+            if let sourceSize, let existingSize = fileSize(of: targetURL), sourceSize == existingSize {
+                summary.skippedDuplicates += 1
+                return
+            }
+            targetURL = uniqueDestinationURL(in: destDir, baseName: baseName, ext: ext)
+        }
+
+        switch transferFile(from: sourceURL, to: targetURL, mode: mode) {
+        case .transferred:
+            summary.imported += 1
+        case .copiedInsteadOfMoved:
+            summary.imported += 1
+            summary.copiedInsteadOfMoved += 1
+        case .failed:
+            summary.failed += 1
+            return
+        }
+
+        if carrySidecarLRC {
+            let sourceLRC = sourceURL.deletingPathExtension().appendingPathExtension("lrc")
+            if fm.isReadableFile(atPath: sourceLRC.path) {
+                let targetLRC = targetURL.deletingPathExtension().appendingPathExtension("lrc")
+                if !fm.fileExists(atPath: targetLRC.path) {
+                    _ = transferFile(from: sourceLRC, to: targetLRC, mode: mode)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func importFolderCovers(
+        from sourceDir: URL,
+        to destDir: URL,
+        mode: ExternalImportMode
+    ) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: sourceDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for item in items {
+            let isRegular = (try? item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+            guard isRegular else { continue }
+            let stem = item.deletingPathExtension().lastPathComponent.lowercased()
+            let ext = item.pathExtension.lowercased()
+            guard folderCoverNames.contains(stem), imageExtensions.contains(ext) else { continue }
+            let dest = destDir.appendingPathComponent(item.lastPathComponent)
+            if !fm.fileExists(atPath: dest.path) {
+                _ = transferFile(from: item, to: dest, mode: mode)
+            }
+        }
+    }
+
+    private enum FileTransferOutcome {
+        case transferred
+        case copiedInsteadOfMoved
+        case failed
+    }
+
+    private nonisolated static func transferFile(
+        from source: URL,
+        to destination: URL,
+        mode: ExternalImportMode
+    ) -> FileTransferOutcome {
+        let fm = FileManager.default
+        switch mode {
+        case .copy:
+            if coordinatedCopy(from: source, to: destination) {
+                return .transferred
+            }
+            return .failed
+        case .move:
+            do {
+                try fm.moveItem(at: source, to: destination)
+                return .transferred
+            } catch {
+                // Cross-volume, iCloud ubiquitous item, or provider without direct move:
+                // coordinate a copy first, then attempt to remove the original.
+                guard coordinatedCopy(from: source, to: destination) else {
+                    return .failed
+                }
+                do {
+                    try fm.removeItem(at: source)
+                    return .transferred
+                } catch let removeError {
+                    log.warning("Copied local file but failed to remove source \(source.lastPathComponent, privacy: .public): \(removeError.localizedDescription, privacy: .public)")
+                    return .copiedInsteadOfMoved
+                }
+            }
+        }
+    }
+
+    /// Copies `source` through `NSFileCoordinator` so iCloud Drive / File Provider
+    /// placeholders are materialized on demand before copying.
+    private nonisolated static func coordinatedCopy(from source: URL, to destination: URL) -> Bool {
+        let fm = FileManager.default
+        var coordinatorError: NSError?
+        var copyError: Error?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: source, options: [], error: &coordinatorError) { readableURL in
+            do {
+                try fm.copyItem(at: readableURL, to: destination)
+            } catch {
+                copyError = error
+            }
+        }
+        if let err = coordinatorError ?? copyError {
+            log.error("Failed to copy local file \(source.lastPathComponent, privacy: .public): \(err.localizedDescription, privacy: .public)")
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func fileSize(of url: URL) -> Int64? {
+        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+            return Int64(size)
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber {
+            return size.int64Value
+        }
+        return nil
+    }
+
+    private nonisolated static func uniqueDestinationURL(in dir: URL, baseName: String, ext: String) -> URL {
+        let fm = FileManager.default
+        var index = 1
+        while true {
+            let candidateName = ext.isEmpty ? "\(baseName) (\(index))" : "\(baseName) (\(index)).\(ext)"
+            let candidate = dir.appendingPathComponent(candidateName)
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            index += 1
+        }
+    }
+    #endif
 
     /// Scans the local music root for user-imported audio files, skipping files managed by `OfflineStore`.
     @discardableResult
@@ -376,6 +796,7 @@ final class LocalImportedMusic: ObservableObject {
             return false
         }
         let (newSize, newModDate) = stats
+        let matchedArtists = matched.artists.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let updatedCached = CachedIndexEntry(
             relativePath: entry.relativePath,
             byteCount: newSize,
@@ -385,7 +806,9 @@ final class LocalImportedMusic: ObservableObject {
             artist: matched.artistNames,
             album: matched.album.name,
             durationMS: entry.track.durationMS > 0 ? entry.track.durationMS : matched.durationMS,
-            coverFileName: coverFileName ?? oldCover
+            coverFileName: coverFileName ?? oldCover,
+            artists: matchedArtists.isEmpty ? nil : matchedArtists,
+            albumID: matched.album.id != 0 ? matched.album.id : nil
         )
         let applied = await applyUpdatedEntry(
             updatedCached,
@@ -558,6 +981,7 @@ final class LocalImportedMusic: ObservableObject {
                 let usedFilenameAsTitle = (oldCached?.title ?? entryTitle) == oldParsed.title && (oldCached?.album ?? "").isEmpty
                 let updatedTitle = usedFilenameAsTitle ? newParsed.title : (oldCached?.title ?? entryTitle)
                 let updatedArtist = usedFilenameAsTitle && (oldCached?.artist ?? "").isEmpty ? newParsed.artist : (oldCached?.artist ?? entryArtist)
+                let keepOnlineIDs = !usedFilenameAsTitle
 
                 let updatedCached = CachedIndexEntry(
                     relativePath: newRelativePath,
@@ -568,7 +992,9 @@ final class LocalImportedMusic: ObservableObject {
                     artist: updatedArtist,
                     album: oldCached?.album ?? entryAlbum,
                     durationMS: entryDurationMS,
-                    coverFileName: newCoverFileName
+                    coverFileName: newCoverFileName,
+                    artists: keepOnlineIDs ? oldCached?.artists : nil,
+                    albumID: keepOnlineIDs ? oldCached?.albumID : nil
                 )
                 return .success(updatedCached, newURL)
             }.value
@@ -833,6 +1259,276 @@ final class LocalImportedMusic: ObservableObject {
         return text
     }
 
+    // MARK: - Artist & album navigation
+
+    /// Returns navigable artists for `track`: online tracks require a non-zero ID,
+    /// while locally imported tracks can also resolve artists by name on demand.
+    static func navigableArtists(for track: Track) -> [ArtistRef] {
+        guard track.id < 0, shared.isLocalImport(track.id) else {
+            return track.artists.filter { $0.id != 0 && !$0.name.isEmpty }
+        }
+        return track.artists.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    /// True when `track` can navigate to an album page (directly or via on-demand
+    /// resolution for locally imported tracks that carry an album name).
+    static func canOpenAlbum(for track: Track) -> Bool {
+        if track.album.id != 0 { return true }
+        guard track.id < 0, shared.isLocalImport(track.id) else { return false }
+        return !track.album.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Opens the artist page for `artist`, resolving an online artist ID on demand
+    /// when `track` is a locally imported file whose cached ID is missing or stale.
+    func openArtist(
+        _ artist: ArtistRef,
+        for track: Track,
+        open: @escaping @MainActor (Destination) -> Void
+    ) {
+        if isUsableOnlineID(artist.id) {
+            open(.artist(artist.id))
+            return
+        }
+        guard isLocalImport(track.id) else { return }
+        let name = artist.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let network = DownloadManager.shared.network
+        if network.isKnown && !network.connected {
+            ToastCenter.shared.show(String(localized: "当前无网络连接"))
+            return
+        }
+        let key = "artist:\(track.id):\(name.lowercased())"
+        guard resolvingDestinationKeys.insert(key).inserted else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.resolvingDestinationKeys.remove(key) }
+            if let resolvedID = await self.resolveArtistID(named: name, for: track) {
+                open(.artist(resolvedID))
+                await self.cacheResolvedArtist(name: name, id: resolvedID, for: track.id)
+            } else {
+                ToastCenter.shared.show(String(localized: "未找到歌手「\(name)」"))
+            }
+        }
+    }
+
+    /// Opens the album page for `track`, resolving an online album ID on demand
+    /// when `track` is a locally imported file whose cached ID is missing or stale.
+    func openAlbum(
+        for track: Track,
+        open: @escaping @MainActor (Destination) -> Void
+    ) {
+        if isUsableOnlineID(track.album.id) {
+            open(.album(track.album.id))
+            return
+        }
+        guard isLocalImport(track.id) else { return }
+        let albumName = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !albumName.isEmpty else { return }
+        let network = DownloadManager.shared.network
+        if network.isKnown && !network.connected {
+            ToastCenter.shared.show(String(localized: "当前无网络连接"))
+            return
+        }
+        let key = "album:\(track.id):\(albumName.lowercased())"
+        guard resolvingDestinationKeys.insert(key).inserted else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.resolvingDestinationKeys.remove(key) }
+            if let resolvedID = await self.resolveAlbumID(named: albumName, for: track) {
+                open(.album(resolvedID))
+                await self.cacheResolvedAlbum(id: resolvedID, for: track.id)
+            } else {
+                ToastCenter.shared.show(String(localized: "未找到专辑「\(albumName)」"))
+            }
+        }
+    }
+
+    private func isUsableOnlineID(_ id: Int) -> Bool {
+        if id > 0 { return true }
+        if id < 0 { return PlatformCatalogStore.shared.provider(ofID: id) != nil }
+        return false
+    }
+
+    private func orderedSearchProviders(requiring features: [MusicServiceFeature]) -> [MusicProvider] {
+        let current = MusicProviderContext.shared.current
+        let fallbacks = AggregateMode.shared.searchProviders.filter { $0 != current }.prefix(2)
+        return ([current] + fallbacks).filter { provider in
+            features.allSatisfy(provider.supports)
+        }
+    }
+
+    private func resolveArtistID(named name: String, for track: Track) async -> Int? {
+        let targetIdentity = SearchIdentity.artist(ArtistSummary(id: 0, name: name, picUrl: nil))
+        let normName = Self.normalizeQuery(name)
+        let providers = orderedSearchProviders(requiring: [.searchArtists, .artistDetail])
+
+        for provider in providers {
+            guard let searcher = PlatformRegistry.platform(for: provider) as? any PlatformSearching else { continue }
+            let found = await MusicProviderContext.scope(provider) {
+                (try? await searcher.search(name, kind: .artists, limit: 15, offset: 0).artists) ?? []
+            }
+            if let targetIdentity {
+                let exact = found.filter { artist in
+                    SearchIdentity.artist(artist).map(targetIdentity.matches) == true
+                }
+                if let hit = exact.first(where: { $0.picUrl?.isEmpty == false }) ?? exact.first {
+                    return hit.id
+                }
+            }
+            if !normName.isEmpty {
+                let normalizedMatches = found.filter { Self.normalizeQuery($0.name) == normName }
+                if let hit = normalizedMatches.first(where: { $0.picUrl?.isEmpty == false }) ?? normalizedMatches.first {
+                    return hit.id
+                }
+            }
+        }
+
+        let trimmedTitle = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return nil }
+        let currentProvider = MusicProviderContext.shared.current
+        let fallbackProviders = Array(AggregateMode.shared.searchProviders.filter { $0 != currentProvider }.prefix(1))
+        if let matched = await Self.searchBestMatch(
+            title: trimmedTitle,
+            artist: track.artistNames,
+            durationMS: track.durationMS,
+            currentProvider: currentProvider,
+            fallbackProviders: fallbackProviders
+        ) {
+            let validArtists = matched.artists.filter { $0.id != 0 && !$0.name.isEmpty }
+            if let exact = validArtists.first(where: { Self.normalizeQuery($0.name) == normName }) {
+                return exact.id
+            }
+            if validArtists.count == 1, let only = validArtists.first {
+                return only.id
+            }
+        }
+        return nil
+    }
+
+    private func resolveAlbumID(named albumName: String, for track: Track) async -> Int? {
+        let artistName = track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetIdentity = SearchIdentity.album(named: albumName, artist: artistName, trackCount: 0)
+        let normAlbum = Self.normalizeQuery(albumName)
+        let normArtist = Self.normalizeQuery(artistName)
+        let queries = artistName.isEmpty ? [albumName] : ["\(albumName) \(artistName)", albumName]
+        let providers = orderedSearchProviders(requiring: [.searchAlbums, .albumDetail])
+
+        for provider in providers {
+            guard let searcher = PlatformRegistry.platform(for: provider) as? any PlatformSearching else { continue }
+            for query in queries {
+                let found = await MusicProviderContext.scope(provider) {
+                    (try? await searcher.search(query, kind: .albums, limit: 15, offset: 0).albums) ?? []
+                }
+                if let targetIdentity {
+                    let exact = found.filter { album in
+                        SearchIdentity.album(album).map(targetIdentity.matches) == true
+                    }
+                    if let hit = exact.first(where: { $0.picUrl?.isEmpty == false }) ?? exact.first {
+                        return hit.id
+                    }
+                }
+                if !normAlbum.isEmpty {
+                    let normalizedMatches = found.filter { album in
+                        guard Self.normalizeQuery(album.name) == normAlbum else { return false }
+                        guard !normArtist.isEmpty else { return true }
+                        let cArtist = Self.normalizeQuery(album.artistName)
+                        return cArtist == normArtist || cArtist.contains(normArtist) || normArtist.contains(cArtist)
+                    }
+                    if let hit = normalizedMatches.first(where: { $0.picUrl?.isEmpty == false }) ?? normalizedMatches.first {
+                        return hit.id
+                    }
+                }
+            }
+        }
+
+        let trimmedTitle = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return nil }
+        let currentProvider = MusicProviderContext.shared.current
+        let fallbackProviders = Array(AggregateMode.shared.searchProviders.filter { $0 != currentProvider }.prefix(1))
+        if let matched = await Self.searchBestMatch(
+            title: trimmedTitle,
+            artist: artistName,
+            durationMS: track.durationMS,
+            currentProvider: currentProvider,
+            fallbackProviders: fallbackProviders
+        ), matched.album.id != 0 {
+            let matchedNormAlbum = Self.normalizeQuery(matched.album.name)
+            if normAlbum.isEmpty || matchedNormAlbum == normAlbum
+                || matchedNormAlbum.contains(normAlbum) || normAlbum.contains(matchedNormAlbum) {
+                return matched.album.id
+            }
+        }
+        return nil
+    }
+
+    private func cacheResolvedArtist(name: String, id: Int, for trackID: Int) async {
+        guard let entry = entriesByID[trackID],
+              let cached = cacheByPath[entry.relativePath] else { return }
+        let existingArtists: [ArtistRef]
+        if let saved = cached.artists, !saved.isEmpty {
+            existingArtists = saved
+        } else {
+            existingArtists = entry.track.artists
+        }
+        let targetNorm = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var updatedArtists = existingArtists.map { artist -> ArtistRef in
+            if artist.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetNorm {
+                return ArtistRef(id: id, name: artist.name)
+            }
+            return artist
+        }
+        if !updatedArtists.contains(where: { $0.id == id }) {
+            updatedArtists.append(ArtistRef(id: id, name: name))
+        }
+        let updatedCached = CachedIndexEntry(
+            relativePath: cached.relativePath,
+            byteCount: cached.byteCount,
+            modifiedAt: cached.modifiedAt,
+            id: cached.id,
+            title: cached.title,
+            artist: cached.artist,
+            album: cached.album,
+            durationMS: cached.durationMS,
+            coverFileName: cached.coverFileName,
+            artists: updatedArtists,
+            albumID: cached.albumID
+        )
+        _ = await applyUpdatedEntry(
+            updatedCached,
+            fileURL: entry.fileURL,
+            modifiedAt: entry.modifiedAt,
+            expectedTrackID: trackID,
+            expectedFileURL: entry.fileURL
+        )
+    }
+
+    private func cacheResolvedAlbum(id: Int, for trackID: Int) async {
+        guard let entry = entriesByID[trackID],
+              let cached = cacheByPath[entry.relativePath] else { return }
+        let updatedCached = CachedIndexEntry(
+            relativePath: cached.relativePath,
+            byteCount: cached.byteCount,
+            modifiedAt: cached.modifiedAt,
+            id: cached.id,
+            title: cached.title,
+            artist: cached.artist,
+            album: cached.album,
+            durationMS: cached.durationMS,
+            coverFileName: cached.coverFileName,
+            artists: cached.artists,
+            albumID: id
+        )
+        _ = await applyUpdatedEntry(
+            updatedCached,
+            fileURL: entry.fileURL,
+            modifiedAt: entry.modifiedAt,
+            expectedTrackID: trackID,
+            expectedFileURL: entry.fileURL
+        )
+    }
+
     // MARK: - Background scanning
 
     private struct ScanResult: Sendable {
@@ -933,10 +1629,15 @@ final class LocalImportedMusic: ObservableObject {
             guard probeSidecarCover else { return nil }
             return sidecarCoverURL(for: fileURL)?.absoluteString
         }()
-        let artists: [ArtistRef] = cached.artist.isEmpty
-            ? []
-            : [ArtistRef(id: 0, name: cached.artist)]
-        let album = AlbumRef(id: 0, name: cached.album, picUrl: coverURL)
+        let artists: [ArtistRef]
+        if let cachedArtists = cached.artists, !cachedArtists.isEmpty {
+            artists = cachedArtists
+        } else if !cached.artist.isEmpty {
+            artists = parseArtistNames(cached.artist).map { ArtistRef(id: 0, name: $0) }
+        } else {
+            artists = []
+        }
+        let album = AlbumRef(id: cached.albumID ?? 0, name: cached.album, picUrl: coverURL)
         let track = Track(
             localID: cached.id,
             name: cached.title,
@@ -951,6 +1652,18 @@ final class LocalImportedMusic: ObservableObject {
             byteCount: cached.byteCount,
             modifiedAt: modifiedAt
         )
+    }
+
+    /// Splits multi-artist tag strings such as `周杰伦 / 费玉清` or `A; B` without
+    /// breaking band names that contain commas or ampersands (e.g. `Earth, Wind & Fire`).
+    private nonisolated static func parseArtistNames(_ raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let parts = trimmed
+            .components(separatedBy: CharacterSet(charactersIn: "/、;；"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? [trimmed] : parts
     }
 
     // MARK: - Tag & sidecar readers

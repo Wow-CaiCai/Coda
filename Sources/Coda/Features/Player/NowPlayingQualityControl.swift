@@ -443,6 +443,15 @@ private struct NowPlayingQualityPopoverContent: View {
         .onChange(of: settings.playbackSourceMode) { _ in
             sourceProbe.reset()
         }
+        .onChange(of: settings.disabledAudioPlatforms) { _ in
+            sourceProbe.reset()
+        }
+        .onChange(of: settings.audioSourceOrder) { _ in
+            sourceProbe.reset()
+        }
+        .onChange(of: settings.preferTrackOwnPlatform) { _ in
+            sourceProbe.reset()
+        }
         .onDisappear {
             capProbeTask?.cancel()
             sourceProbe.reset()
@@ -740,14 +749,23 @@ private struct NowPlayingQualityPopoverContent: View {
 
     private func sourceEntriesList(_ entries: [InlineSourceProbeModel.Entry], track: Track) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(entries) { entry in
-                switch entry {
-                case .official:
-                    officialSourceRow(track: track)
-                case .platform(let probe):
-                    platformSourceRow(probe)
-                case .custom(let source):
-                    customSourceRow(source)
+            if entries.isEmpty {
+                Text("暂无已启用的音源")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(entries) { entry in
+                    switch entry {
+                    case .official:
+                        officialSourceRow(track: track)
+                    case .platform(let probe):
+                        platformSourceRow(probe)
+                    case .custom(let source):
+                        customSourceRow(source)
+                    }
                 }
             }
         }
@@ -761,13 +779,18 @@ private struct NowPlayingQualityPopoverContent: View {
     }
 
     private func canSwitchSource(for track: Track) -> Bool {
-        let hasOtherOfficial = AggregateMode.shared.browsingProviders.contains(where: { $0 != track.provider })
-            || !PluginManager.shared.foreignAudioSources.isEmpty
+        let disabled = settings.disabledAudioPlatforms
+        let hasOtherOfficial = AggregateMode.shared.browsingProviders.contains(where: {
+            $0 != track.provider && !disabled.contains($0.rawValue)
+        }) || PluginManager.shared.foreignAudioSources.contains(where: { source in
+            source.id.platform.map { !disabled.contains($0.rawValue) } ?? true
+        })
+        let ownEnabled = !disabled.contains(track.provider.rawValue)
         switch settings.playbackSourceMode {
         case .auto:
-            return customSources.hasEnabledSources || hasOtherOfficial
+            return customSources.hasEnabledSources || hasOtherOfficial || (!isPlayingOfficial && ownEnabled)
         case .official:
-            return hasOtherOfficial || !isPlayingOfficial
+            return hasOtherOfficial || (!isPlayingOfficial && ownEnabled)
         case .custom:
             return customSources.enabledSources.count > 1
                 || (customSources.hasEnabledSources && player.currentExternalSourceID != .custom)
@@ -1027,6 +1050,8 @@ private struct NowPlayingQualityPopoverContent: View {
         options: [AudioQualityOption]
     ) {
         guard DownloadManager.shared.network.connected else { return }
+        let targetProvider = sourceID?.platform ?? track.provider
+        guard settings.isAudioPlatformEnabled(targetProvider) else { return }
         let key = "\(account.offlineScope ?? "anon"):\(track.id):\(sourceID?.rawValue ?? "own")"
         guard probedCapKey != key, player.officialQualityCap(for: track.id, sourceID: sourceID) == nil else { return }
         guard let highest = options.max(by: {
@@ -1202,6 +1227,8 @@ private final class InlineSourceProbeModel: ObservableObject {
     @Published private(set) var sources: [DownloadSourceSearch.Source] = []
 
     private var trackID: Int?
+    private var probedTrackProvider: MusicProvider = .netease
+    private var showOfficial = true
     private var probedMode: PlaybackSourceMode?
     private var hasStarted = false
     private var officialTask: Task<Void, Never>?
@@ -1218,21 +1245,24 @@ private final class InlineSourceProbeModel: ObservableObject {
     }
 
     /// Available sources first, in-flight sources in the middle, unavailable
-    /// sources sunk to the bottom (preserving relative order within each group),
-    /// filtered to match the active `PlaybackSourceMode`.
+    /// sources sunk to the bottom. Within each group, entries follow the user's
+    /// unified `audioSourceOrder` (keeping `.official` first when
+    /// `preferTrackOwnPlatform` is enabled).
     func sortedEntries(for mode: PlaybackSourceMode) -> [Entry] {
         var bucket0: [Entry] = []
         var bucket1: [Entry] = []
         var bucket2: [Entry] = []
 
         if mode.usesOfficial {
-            switch officialState {
-            case .available:
-                bucket0.append(.official)
-            case .idle, .checking:
-                bucket1.append(.official)
-            case .unavailable:
-                bucket2.append(.official)
+            if showOfficial {
+                switch officialState {
+                case .available:
+                    bucket0.append(.official)
+                case .idle, .checking:
+                    bucket1.append(.official)
+                case .unavailable:
+                    bucket2.append(.official)
+                }
             }
 
             for probe in platformProbes {
@@ -1259,7 +1289,30 @@ private final class InlineSourceProbeModel: ObservableObject {
             }
         }
 
-        return bucket0 + bucket1 + bucket2
+        let settings = SettingsManager.shared
+        let order = settings.audioSourceOrder
+        let preferOwn = settings.preferTrackOwnPlatform
+        let ownProvider = probedTrackProvider
+        func entryRank(_ entry: Entry) -> Int {
+            switch entry {
+            case .official:
+                return preferOwn ? -1 : AudioSourcePreferenceKey.rank(for: AudioSourcePreferenceKey.platform(ownProvider), order: order)
+            case .platform(let probe):
+                let key = probe.sourceID.platform.map(AudioSourcePreferenceKey.platform) ?? probe.sourceID.rawValue
+                return AudioSourcePreferenceKey.rank(for: key, order: order)
+            case .custom(let source):
+                return AudioSourcePreferenceKey.rank(for: AudioSourcePreferenceKey.custom(source.id), order: order)
+            }
+        }
+        func sortBucket(_ items: [Entry]) -> [Entry] {
+            items.enumerated().sorted { lhs, rhs in
+                let lr = entryRank(lhs.element)
+                let rr = entryRank(rhs.element)
+                return lr != rr ? lr < rr : lhs.offset < rhs.offset
+            }.map(\.element)
+        }
+
+        return sortBucket(bucket0) + sortBucket(bucket1) + sortBucket(bucket2)
     }
 
     /// Ensures a `DownloadSourceSearch` exists for `track` so already-known
@@ -1339,20 +1392,27 @@ private final class InlineSourceProbeModel: ObservableObject {
             reset()
         }
         trackID = track.id
+        probedTrackProvider = track.provider
         probedMode = mode
         hasStarted = true
 
         if mode.usesOfficial {
-            if !force, let currentOfficialQuality {
-                officialState = .available(currentOfficialQuality)
-            } else {
-                officialState = .checking
-                officialTask = Task { [weak self] in
-                    let (state, data) = await Self.checkOfficial(track: track)
-                    guard !Task.isCancelled, let self, self.trackID == track.id else { return }
-                    self.officialState = state
-                    self.officialSongData = data
+            let ownEnabled = SettingsManager.shared.isAudioPlatformEnabled(track.provider)
+            showOfficial = ownEnabled
+            if showOfficial {
+                if !force, let currentOfficialQuality {
+                    officialState = .available(currentOfficialQuality)
+                } else {
+                    officialState = .checking
+                    officialTask = Task { [weak self] in
+                        let (state, data) = await Self.checkOfficial(track: track)
+                        guard !Task.isCancelled, let self, self.trackID == track.id else { return }
+                        self.officialState = state
+                        self.officialSongData = data
+                    }
                 }
+            } else {
+                officialState = .idle
             }
 
             let wantedQuality = SettingsManager.shared.preferredPlaybackQuality
@@ -1427,6 +1487,7 @@ private final class InlineSourceProbeModel: ObservableObject {
         searchCancellable = nil
         officialState = .idle
         officialSongData = nil
+        showOfficial = true
         platformProbes = []
         sources = []
         trackID = nil

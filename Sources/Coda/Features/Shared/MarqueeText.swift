@@ -24,6 +24,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
     var pauseDuration: Double = 3.0
     var speed: CGFloat = 28
     var gap: CGFloat = 40
+    var wrapSecondary: ((AnyView) -> AnyView)? = nil
     @ViewBuilder let primary: () -> Primary
     @ViewBuilder let secondary: () -> Secondary
 
@@ -97,6 +98,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                     rowScrollDuration: secondaryScrollDuration,
                     cycleStartTime: activeStartTime,
                     onMeasure: { updateSize(&secondarySize, to: $0) },
+                    wrap: wrapSecondary,
                     content: secondary
                 )
             }
@@ -124,6 +126,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
         rowScrollDuration: Double,
         cycleStartTime: CFTimeInterval,
         onMeasure: @escaping (CGSize) -> Void,
+        wrap: ((AnyView) -> AnyView)? = nil,
         @ViewBuilder content: () -> RowContent
     ) -> some View {
         let frameAlignment = Alignment(horizontal: alignment, vertical: .center)
@@ -164,17 +167,27 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                         totalDuration: totalCycleDuration,
                         cycleStartTime: cycleStartTime
                     )
-                    MarqueeStripHost(spec: spec, colorScheme: colorScheme) {
+                    let strip = MarqueeStripHost(spec: spec, colorScheme: colorScheme) {
                         HStack(spacing: gap) {
                             content().lineLimit(1).fixedSize(horizontal: true, vertical: true)
                             content().lineLimit(1).fixedSize(horizontal: true, vertical: true)
                         }
                     }
                     .frame(width: containerWidth, height: rowHeight, alignment: .leading)
+                    if let wrap {
+                        wrap(AnyView(strip.allowsHitTesting(false)))
+                    } else {
+                        strip
+                    }
                 } else {
-                    content()
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: frameAlignment)
+                    if let wrap {
+                        wrap(AnyView(content().lineLimit(1)))
+                            .frame(maxWidth: .infinity, alignment: frameAlignment)
+                    } else {
+                        content()
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: frameAlignment)
+                    }
                 }
             }
     }
@@ -371,6 +384,7 @@ private struct MarqueeStripHost<Content: View>: UIViewRepresentable {
             super.init(frame: .zero)
             backgroundColor = .clear
             clipsToBounds = true
+            isUserInteractionEnabled = false
 
             if #available(iOS 16.4, *) {
                 hosting.safeAreaRegions = []
@@ -503,6 +517,8 @@ private struct MarqueeStripHost<Content: View>: NSViewRepresentable {
         private var appliedColorScheme: ColorScheme?
 
         override var isFlipped: Bool { true }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         init(rootView: AnyView, resetKey: String, colorScheme: ColorScheme) {
             self.hosting = NSHostingView(rootView: rootView)

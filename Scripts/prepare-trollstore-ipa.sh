@@ -32,18 +32,32 @@ fi
 # Strip any personal provisioning profile so the universal IPA works on any device.
 rm -f "$APP_PATH/embedded.mobileprovision"
 
-# Resolve the app's CFBundleIdentifier so application-identifier and
-# keychain-access-groups always match the bundle (required by iOS Keychain /
-# securityd; without them SecItem* fails with -34018 errSecMissingEntitlement).
+# Resolve the app's CFBundleIdentifier and inject a complete TrollStore-compatible
+# entitlements set:
+#   - 10-char TeamID prefix (`TROLLTROLL`, matching TrollStore's own fallback) on
+#     `application-identifier` and `keychain-access-groups`, plus
+#     `com.apple.developer.team-identifier` and `com.apple.token`.
+#   - Without a 10-char TeamID prefix and `com.apple.developer.team-identifier`,
+#     iOS 16 securityd rejects SecItem* calls with -34018 (errSecMissingEntitlement).
+#   - Including `TROLLTROLL.*` also preserves Keychain compatibility with TrollStore's
+#     default fallback group.
+TEAM_ID="${CODA_TROLLSTORE_TEAM_ID:-TROLLTROLL}"
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist" 2>/dev/null || echo "wow.caicai.coda")"
+APP_ID="${TEAM_ID}.${BUNDLE_ID}"
 WORK_ENTITLEMENTS="$(mktemp /tmp/coda-trollstore-entitlements.XXXXXX.plist)"
 trap 'rm -f "$WORK_ENTITLEMENTS"' EXIT
 cp "$ENTITLEMENTS" "$WORK_ENTITLEMENTS"
-/usr/libexec/PlistBuddy -c "Set :application-identifier $BUNDLE_ID" "$WORK_ENTITLEMENTS" 2>/dev/null \
-  || /usr/libexec/PlistBuddy -c "Add :application-identifier string $BUNDLE_ID" "$WORK_ENTITLEMENTS"
+/usr/libexec/PlistBuddy -c "Set :application-identifier $APP_ID" "$WORK_ENTITLEMENTS" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :application-identifier string $APP_ID" "$WORK_ENTITLEMENTS"
+/usr/libexec/PlistBuddy -c "Set :com.apple.developer.team-identifier $TEAM_ID" "$WORK_ENTITLEMENTS" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $TEAM_ID" "$WORK_ENTITLEMENTS"
 /usr/libexec/PlistBuddy -c "Delete :keychain-access-groups" "$WORK_ENTITLEMENTS" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :keychain-access-groups array" "$WORK_ENTITLEMENTS"
-/usr/libexec/PlistBuddy -c "Add :keychain-access-groups:0 string $BUNDLE_ID" "$WORK_ENTITLEMENTS"
+/usr/libexec/PlistBuddy -c "Add :keychain-access-groups:0 string $APP_ID" "$WORK_ENTITLEMENTS"
+/usr/libexec/PlistBuddy -c "Add :keychain-access-groups:1 string ${TEAM_ID}.*" "$WORK_ENTITLEMENTS"
+/usr/libexec/PlistBuddy -c "Add :keychain-access-groups:2 string com.apple.token" "$WORK_ENTITLEMENTS"
+/usr/libexec/PlistBuddy -c "Set :com.apple.developer.siri true" "$WORK_ENTITLEMENTS" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :com.apple.developer.siri bool true" "$WORK_ENTITLEMENTS"
 
 if command -v ldid >/dev/null 2>&1; then
   if [[ -d "$APP_PATH/Frameworks" ]]; then
@@ -54,7 +68,7 @@ if command -v ldid >/dev/null 2>&1; then
     shopt -u nullglob
   fi
   ldid -S"$WORK_ENTITLEMENTS" "$APP_PATH"
-  echo "✅ Pseudo-signed with ldid + SiriMinimal.entitlements ($BUNDLE_ID)"
+  echo "✅ Pseudo-signed with ldid + SiriMinimal.entitlements ($APP_ID)"
 else
   if [[ -d "$APP_PATH/Frameworks" ]]; then
     shopt -s nullglob
@@ -64,7 +78,7 @@ else
     shopt -u nullglob
   fi
   codesign --force --sign - --entitlements "$WORK_ENTITLEMENTS" --timestamp=none "$APP_PATH"
-  echo "✅ Ad-hoc signed with codesign + SiriMinimal.entitlements ($BUNDLE_ID; install ldid if preferred)"
+  echo "✅ Ad-hoc signed with codesign + SiriMinimal.entitlements ($APP_ID; install ldid if preferred)"
 fi
 
 if [[ -n "$OUTPUT_IPA" ]]; then

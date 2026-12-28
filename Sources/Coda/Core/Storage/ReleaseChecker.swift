@@ -22,6 +22,15 @@ enum ReleaseChecker {
         let url: URL
         /// Direct download URL of the iOS IPA asset, when present.
         let ipaURL: URL?
+        /// Markdown release notes from GitHub's `body` field, when non-empty.
+        let notes: String?
+
+        init(version: String, url: URL, ipaURL: URL?, notes: String? = nil) {
+            self.version = version
+            self.url = url
+            self.ipaURL = ipaURL
+            self.notes = notes
+        }
     }
 
     static var currentVersion: String {
@@ -48,8 +57,10 @@ enum ReleaseChecker {
         let assets = obj["assets"] as? [[String: Any]] ?? []
         let ipa = assets.first { ($0["name"] as? String)?.lowercased().hasSuffix(".ipa") == true }
         let ipaURL = (ipa?["browser_download_url"] as? String).flatMap(URL.init)
+        let rawBody = (obj["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes = (rawBody?.isEmpty == false) ? rawBody : nil
         return Release(version: tag.hasPrefix("v") ? String(tag.dropFirst()) : tag,
-                       url: url, ipaURL: ipaURL)
+                       url: url, ipaURL: ipaURL, notes: notes)
     }
 
     /// True when `remote` is newer than `local` (numeric dotted compare).

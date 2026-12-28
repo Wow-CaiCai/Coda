@@ -44,9 +44,9 @@ enum MediaSuggestionRoute: Equatable, Hashable {
                 self = .favorites
             } else if parts.count == 2,
                       let provider = MusicProvider(rawValue: parts[0]),
-                      let id = Int(parts[1]), id > 0 {
+                      let id = Int(parts[1]), id != 0 {
                 self = .playlist(provider: provider, id: id)
-            } else if parts.count == 1, let id = Int(parts[0]), id > 0 {
+            } else if parts.count == 1, let id = Int(parts[0]), id != 0 {
                 self = .playlist(provider: nil, id: id)
             } else {
                 return nil

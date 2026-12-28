@@ -71,18 +71,34 @@ struct CustomAudioSource: AudioSource {
     /// serves the tier, the one the song last played from, the track's own
     /// platform, then each platform by how often the script found songs there.
     static func entries(_ query: AudioSourceQuery, quality: AudioQuality, spatial: Bool = false,
-                        store: CustomSourceStore = .shared) async -> [Entry] {
+                        store: CustomSourceStore = .shared,
+                        scriptID: String? = nil) async -> [Entry] {
         let goal = QualityRace.Goal(wanted: quality, spatial: spatial)
         let ranked: [(entry: Entry, score: Double)] = await MainActor.run {
             let results = CustomSourceResults.shared
             let stats = CustomSourceStats.shared
             let last = results.lastChosen(query)
+            let order = SettingsManager.shared.audioSourceOrder
             let everyPlatform = Dictionary(uniqueKeysWithValues: searchablePlatforms.map { ($0, [String]()) })
-            return store.enabledSources.flatMap { script in
+            let targetScripts = store.enabledSources.filter { scriptID == nil || $0.id == scriptID }
+            let scriptOrderBonus: [String: Double] = {
+                guard scriptID == nil, targetScripts.count > 1 else { return [:] }
+                let ordered = targetScripts.enumerated().sorted { lhs, rhs in
+                    let lr = AudioSourcePreferenceKey.rank(for: AudioSourcePreferenceKey.custom(lhs.element.id), order: order)
+                    let rr = AudioSourcePreferenceKey.rank(for: AudioSourcePreferenceKey.custom(rhs.element.id), order: order)
+                    return lr != rr ? lr < rr : lhs.offset < rhs.offset
+                }.map(\.element.id)
+                let count = ordered.count
+                return Dictionary(uniqueKeysWithValues: ordered.enumerated().map { idx, id in
+                    (id, 15.0 * Double(count - 1 - idx) / Double(max(1, count - 1)))
+                })
+            }()
+            return targetScripts.flatMap { script in
                 // Platforms the script declared last time it loaded, or every one before that.
                 let declared = script.capabilities ?? everyPlatform
+                let orderBonus = scriptOrderBonus[script.id] ?? 0
                 return platforms(for: query.origin, declared: declared).map { platform in
-                    var score = stats.successRate(script.id, platform: platform) * 10
+                    var score = stats.successRate(script.id, platform: platform) * 10 + orderBonus
                     if platform == platforms(for: query.origin, declared: everyPlatform).first { score += 20 }
                     if last?.sourceID == script.id, last?.platform == platform { score += 50 }
                     let known = tokenOrder.compactMap { token -> AudioSourceStream? in
@@ -162,8 +178,9 @@ struct CustomAudioSource: AudioSource {
     ///   this race ends a little before it, so its best answer counts there.
     func resolve(_ query: AudioSourceQuery, goal: QualityRace.Goal, store: CustomSourceStore,
                  window: TimeInterval = QualityRace.window,
+                 scriptID: String? = nil,
                  within outer: QualityRace.Deadline? = nil) async throws -> AudioSourceStream? {
-        let entries = await Self.entries(query, quality: goal.wanted, spatial: goal.spatial, store: store)
+        let entries = await Self.entries(query, quality: goal.wanted, spatial: goal.spatial, store: store, scriptID: scriptID)
         guard !entries.isEmpty else { return nil }
         let states = entries.map(EntryState.init)
         await Self.prepare(states, goal: goal, store: store)

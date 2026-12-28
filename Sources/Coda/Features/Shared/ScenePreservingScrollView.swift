@@ -8,6 +8,7 @@ struct ScenePreservingScrollView<Content: View>: View {
     var isPrimaryContent = true
     var snapsToItems = false
     var horizontalContentMargin: CGFloat? = nil
+    var onUserScrollActivity: (@MainActor () -> Void)? = nil
     @ViewBuilder var content: () -> Content
     @Environment(\.compactWindowLayout) private var compactWindowLayout
     @Environment(\.mainColumnGeometry) private var mainColumnGeometry
@@ -81,6 +82,7 @@ struct ScenePreservingScrollView<Content: View>: View {
 
     init(_ axes: Axis.Set = .vertical, showsIndicators: Bool = true, isPrimaryContent: Bool = true,
          snapsToItems: Bool = false, horizontalContentMargin: CGFloat? = nil,
+         onUserScrollActivity: (@MainActor () -> Void)? = nil,
          file: StaticString = #fileID, line: UInt = #line,
          @ViewBuilder content: @escaping () -> Content) {
         self.axes = axes
@@ -88,6 +90,7 @@ struct ScenePreservingScrollView<Content: View>: View {
         self.isPrimaryContent = isPrimaryContent
         self.snapsToItems = snapsToItems
         self.horizontalContentMargin = horizontalContentMargin
+        self.onUserScrollActivity = onUserScrollActivity
         self.content = content
         #if os(iOS)
         _position = StateObject(wrappedValue: SceneScrollPosition(label: "\(file):\(line)"))
@@ -103,7 +106,8 @@ struct ScenePreservingScrollView<Content: View>: View {
                     store: axes.contains(.vertical) ? scrollStore : nil, page: scrollPage,
                     isPrimaryContent: isPrimaryContent && axes == .vertical,
                     allowsChromeOverflow: allowsChromeOverflow,
-                    ignoresTopSafeArea: delaysTopScrollBlurUntilHeroExits))
+                    ignoresTopSafeArea: delaysTopScrollBlurUntilHeroExits,
+                    onUserScrollActivity: onUserScrollActivity))
                 #endif
                 .padding(.vertical, verticalClearance)
                 .padding(.leading, leadingChromeOverflow)
@@ -125,6 +129,8 @@ struct ScenePreservingScrollView<Content: View>: View {
         .modifier(IPadScrollOverflow(enabled: allowsChromeOverflow))
         #elseif os(macOS)
         .modifier(DesktopScrollOverflow(enabled: allowsChromeOverflow))
+        .modifier(DesktopScrollActivityObserver(enabled: axes.contains(.vertical) && onUserScrollActivity != nil,
+                                                onActivity: onUserScrollActivity))
         #endif
     }
 }
@@ -155,6 +161,37 @@ private struct DesktopScrollOverflow: ViewModifier {
     func body(content: Content) -> some View {
         if enabled {
             content.scrollClipDisabled()
+        } else {
+            content
+        }
+    }
+}
+
+private struct DesktopScrollActivityObserver: ViewModifier {
+    let enabled: Bool
+    let onActivity: (@MainActor () -> Void)?
+    @State private var hasSettled = false
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled, let onActivity {
+            content
+                .onScrollPhaseChange { _, newPhase in
+                    if newPhase == .interacting || newPhase == .decelerating {
+                        onActivity()
+                    }
+                }
+                .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                    geometry.contentOffset.y
+                } action: { oldValue, newValue in
+                    guard hasSettled else {
+                        hasSettled = true
+                        return
+                    }
+                    if abs(newValue - oldValue) > 1.5 {
+                        onActivity()
+                    }
+                }
         } else {
             content
         }
@@ -663,10 +700,12 @@ private struct SceneScrollProbe: UIViewRepresentable {
     var searchesDescendants = false
     var allowsChromeOverflow = false
     var ignoresTopSafeArea = false
+    var onUserScrollActivity: (@MainActor () -> Void)? = nil
 
     func makeUIView(context: Context) -> Probe {
         position?.configure(store: store, page: page)
         position?.setIgnoresTopSafeArea(ignoresTopSafeArea)
+        position?.onUserScrollActivity = onUserScrollActivity
         let probe = Probe()
         probe.isUserInteractionEnabled = false
         probe.position = position
@@ -679,6 +718,7 @@ private struct SceneScrollProbe: UIViewRepresentable {
     func updateUIView(_ view: Probe, context: Context) {
         position?.configure(store: store, page: page)
         position?.setIgnoresTopSafeArea(ignoresTopSafeArea)
+        position?.onUserScrollActivity = onUserScrollActivity
         view.isPrimaryContent = isPrimaryContent
         view.searchesDescendants = searchesDescendants
         view.allowsChromeOverflow = allowsChromeOverflow
@@ -898,6 +938,8 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
     private var ignoresTopSafeArea = false
     let pullDown = ScrollTopPullDown()
     var onTopScrollChange: ((CGFloat) -> Void)?
+    var onUserScrollActivity: (@MainActor () -> Void)?
+    private var lastReportedActivityY: CGFloat?
 
     var currentTopScrollDistance: CGFloat {
         guard let scrollView else { return 0 }
@@ -968,6 +1010,20 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
                 let scrolled = max(0, scroll.contentOffset.y + scroll.adjustedContentInset.top)
                 self.onTopScrollChange?(scrolled)
                 self.updatePullDown(for: scroll)
+                if !self.applying, !self.restoring, !self.suspended,
+                   (scroll.isTracking || scroll.isDragging || scroll.isDecelerating) {
+                    let y = scroll.contentOffset.y
+                    if let lastY = self.lastReportedActivityY {
+                        if abs(y - lastY) > 1.5 {
+                            self.lastReportedActivityY = y
+                            if let onUserScrollActivity = self.onUserScrollActivity {
+                                MainActor.assumeIsolated { onUserScrollActivity() }
+                            }
+                        }
+                    } else {
+                        self.lastReportedActivityY = y
+                    }
+                }
                 guard !self.applying, !self.followInsets(of: scroll) else { return }
                 if self.restoring { self.scheduleRestore() }
                 else if !self.suspended && !self.startsAtTop { self.offset = self.recorded(scroll) }

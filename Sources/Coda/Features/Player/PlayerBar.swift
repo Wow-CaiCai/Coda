@@ -134,55 +134,51 @@ struct AdaptiveCapsulePlayerBar: View {
     ) -> some View {
         ZStack(alignment: .bottom) {
             HStack(spacing: 4) {
-                HStack(spacing: 9) {
+                HStack(spacing: 4) {
+                    let titleText = player.currentTrack?.name ?? String(localized: "未在播放")
+                    let subtitle = subtitleText
                     Button(action: showNowPlaying) {
-                        CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
-                            .frame(width: 32, height: 32)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-                            )
-                            .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
+                        HStack(spacing: 9) {
+                            CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
+                                .frame(width: 32, height: 32)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                                )
+                                .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
+
+                            SyncedMarqueePair(
+                                resetKey: "\(player.currentTrack?.id ?? 0)-\(titleText)-\(subtitle)",
+                                spacing: Theme.Spacing.micro,
+                                alignment: .leading,
+                                showsSecondary: true
+                            ) {
+                                Text(titleText)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            } secondary: {
+                                Text(subtitle)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(nowPlayingAccessibilityLabel)
                     .accessibilityHint("打开正在播放")
                     .accessibilityIdentifier("iPadOpenNowPlaying")
 
-                    let titleText = player.currentTrack?.name ?? String(localized: "未在播放")
-                    let subtitle = subtitleText
-                    HStack(spacing: 4) {
-                        SyncedMarqueePair(
-                            resetKey: "\(player.currentTrack?.id ?? 0)-\(titleText)-\(subtitle)",
-                            spacing: Theme.Spacing.micro,
-                            alignment: .leading,
-                            showsSecondary: true
-                        ) {
-                            Button(action: showNowPlaying) {
-                                Text(titleText)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                            }
-                            .buttonStyle(.plain)
-                        } secondary: {
-                            Button(action: showNowPlaying) {
-                                Text(subtitle)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if let track = player.currentTrack {
-                            inlineFavoriteStar(for: track)
-                        }
+                    if let track = player.currentTrack {
+                        inlineFavoriteStar(for: track)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 5)
 
                 #if os(macOS)

@@ -88,10 +88,10 @@ enum Theme {
         static let trackTitle: Font = .body.weight(.medium)
         static let secondary: Font = .subheadline
         static var trackRowTitle: Font {
-            UIDevice.current.userInterfaceIdiom == .phone ? .subheadline.weight(.medium) : trackTitle
+            Layout.usesCompactPhoneTrackRows ? .subheadline.weight(.medium) : trackTitle
         }
         static var trackRowSubtitle: Font {
-            UIDevice.current.userInterfaceIdiom == .phone ? .footnote : secondary
+            Layout.usesCompactPhoneTrackRows ? .footnote : secondary
         }
         static let caption: Font = .footnote
         static let badge: Font = .caption2.weight(.medium)
@@ -126,15 +126,24 @@ enum Theme {
         static let controlHeight: CGFloat = 44
         static let detailActionHeight: CGFloat = 56
         #if os(iOS)
+        /// Compact track rows on standard/small iPhones (< 414pt portrait width);
+        /// Plus / Pro Max (>= 414pt) and iPad use the standard 56pt / 48pt metrics.
+        static var usesCompactPhoneTrackRows: Bool {
+            guard UIDevice.current.userInterfaceIdiom == .phone else { return false }
+            let bounds = UIApplication.shared.connectedScenes
+                .compactMap { ($0 as? UIWindowScene)?.screen.bounds }
+                .first ?? UIScreen.main.bounds
+            return min(bounds.width, bounds.height) < 414
+        }
         static var trackRowHeight: CGFloat {
-            UIDevice.current.userInterfaceIdiom == .phone ? 51 : 56
+            usesCompactPhoneTrackRows ? 51 : 56
         }
         static var trackArtworkSize: CGFloat {
-            UIDevice.current.userInterfaceIdiom == .phone ? 44 : 48
+            usesCompactPhoneTrackRows ? 44 : 48
         }
         /// Home song shelves pack their rows closer than library lists.
         static var denseTrackRowHeight: CGFloat {
-            UIDevice.current.userInterfaceIdiom == .phone ? 51 : 56
+            usesCompactPhoneTrackRows ? 51 : 56
         }
         #else
         static let trackRowHeight: CGFloat = 64
@@ -157,12 +166,15 @@ enum Theme {
         static let cardSize: CGFloat = 178
         /// Horizontal spacing between cards on compact iOS cover shelves.
         static let compactShelfCardSpacing: CGFloat = Spacing.control
-        /// ~2.15 cards across on compact portrait iOS so the third card peeks in as a
-        /// horizontal scroll cue, capped at `cardSize` on wide compact layouts (e.g. iPhone landscape).
+        /// Cap compact iOS shelf covers at standard iPhone width so Plus / Pro Max
+        /// screens reveal more of the next card instead of inflating covers to desktop size.
+        static let compactShelfMaxCardWidth: CGFloat = 162
+        /// ~2.15 cards across on standard compact iPhones; wider compact widths (Plus / Pro Max,
+        /// landscape) stay capped at `compactShelfMaxCardWidth` so extra width shows more cards.
         static func compactShelfCardWidth(in containerWidth: CGFloat, inset: CGFloat = contentInset) -> CGFloat {
             guard containerWidth > 0 else { return 160 }
             let usable = containerWidth - inset - compactShelfCardSpacing * 2
-            return min(cardSize, max(140, floor(usable / 2.15)))
+            return min(compactShelfMaxCardWidth, max(140, floor(usable / 2.15)))
         }
         /// Row height for a shelf of cover cards: artwork, then up to two lines
         /// of title and one of subtitle.

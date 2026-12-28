@@ -19,7 +19,15 @@ public final class PlayMediaIntentHandler: NSObject, INPlayMediaIntentHandling {
 
         Task { @MainActor in
             let player = PlayerService.shared
-            let route = requestedRoute ?? (player.currentTrack != nil ? .resumeLastSession : nil)
+            let route: MediaSuggestionRoute?
+            if let requestedRoute {
+                route = requestedRoute
+            } else if identifier == nil || identifier?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+                route = player.currentTrack != nil ? .resumeLastSession : nil
+            } else {
+                RunLog.warning(.playback, "控制中心媒体建议解析失败，未知路由标识：\(identifier ?? "")")
+                route = nil
+            }
             guard let route else {
                 completion([.unsupported()])
                 return
@@ -38,7 +46,7 @@ public final class PlayMediaIntentHandler: NSObject, INPlayMediaIntentHandling {
                 let hasRecent = RecentCollectionHistory.shared.items.contains { $0.kind == .playlist && $0.itemID == id }
                 let hasLive = AccountStore.shared.userPlaylists.contains { $0.id == id }
                     || AggregateMode.shared.libraries.values.contains { lib in lib.playlists.contains { $0.id == id } }
-                exists = hasRecent || hasLive || id > 0
+                exists = hasRecent || hasLive || id != 0
             }
 
             guard exists else {
@@ -71,18 +79,31 @@ public final class PlayMediaIntentHandler: NSObject, INPlayMediaIntentHandling {
         let titleHint = intent.mediaContainer?.title ?? intent.mediaItems?.first?.title
 
         Task { @MainActor in
-            let response = await self.handleOnMainActor(route: requestedRoute, titleHint: titleHint)
+            let response = await self.handleOnMainActor(
+                identifier: identifier,
+                route: requestedRoute,
+                titleHint: titleHint
+            )
             completion(response)
         }
     }
 
     @MainActor
     private func handleOnMainActor(
+        identifier: String?,
         route requestedRoute: MediaSuggestionRoute?,
         titleHint: String?
     ) async -> INPlayMediaIntentResponse {
         let coordinator = BackgroundPlaybackCoordinator.shared
-        let route = requestedRoute ?? (PlayerService.shared.currentTrack != nil ? .resumeLastSession : nil)
+        let route: MediaSuggestionRoute?
+        if let requestedRoute {
+            route = requestedRoute
+        } else if identifier == nil || identifier?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+            route = PlayerService.shared.currentTrack != nil ? .resumeLastSession : nil
+        } else {
+            RunLog.warning(.playback, "控制中心媒体建议处理失败，无法识别路由：\(identifier ?? "")")
+            route = nil
+        }
         guard let route else {
             return INPlayMediaIntentResponse(code: .failure, userActivity: nil)
         }

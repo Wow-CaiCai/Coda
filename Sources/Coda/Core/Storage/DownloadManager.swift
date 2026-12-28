@@ -1247,6 +1247,18 @@ final class DownloadManager: ObservableObject {
         return result
     }
 
+    #if os(iOS)
+    /// Imports external audio files or folders into `Documents/本地导入` and refreshes the local index.
+    func importExternalLocalMusic(
+        urls: [URL],
+        mode: LocalImportedMusic.ExternalImportMode
+    ) async -> (importSummary: LocalImportedMusic.ExternalImportSummary, scanSummary: LocalImportedMusic.ScanSummary) {
+        let importSummary = await LocalImportedMusic.shared.importExternal(urls: urls, mode: mode)
+        let scanSummary = await scanLocalImportedMusic()
+        return (importSummary, scanSummary)
+    }
+    #endif
+
     func notifyLocalImportedMusicChanged() {
         rebuildDownloadIndex()
         objectWillChange.send()

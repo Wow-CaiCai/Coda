@@ -22,7 +22,12 @@ struct DailySongsView: View {
 
     var body: some View {
         let displayed = isLoading || errorMessage != nil ? [] : sort.tracks(tracks, matching: filter)
-        SongCollectionSplitPage {
+        let alphabetIndex = sort.alphabetIndexData(
+            for: displayed,
+            filter: filter,
+            usesSectionHeaders: usesPhoneHeader
+        )
+        SongCollectionSplitPage(alphabetIndex: alphabetIndex) {
             if isLoading {
                 MusicLibraryHeaderSkeleton(showsSaveButton: false)
             } else {
@@ -54,7 +59,8 @@ struct DailySongsView: View {
                     recommendationContext: account.provider.supports(.recommendationFeedback) ? .daily : nil,
                     onRecommendationReduced: { rejected, replacement in
                         replacements[rejected.id] = replacement
-                    }
+                    },
+                    alphabetSections: alphabetIndex?.usesSectionHeaders == true ? alphabetIndex?.sections : nil
                 )
             }
         }

@@ -100,7 +100,15 @@ private struct RecentsList: View {
             }
         }
         let clearAction: (() -> Void)? = !usesCloudHistory && !records.isEmpty ? { confirmsClear = true } : nil
-        SongCollectionSplitPage {
+        let displayedSongs = displayed.map(\.song)
+        let displayedRowIDs = displayed.map(\.id)
+        let alphabetIndex = sort.alphabetIndexData(
+            for: displayedSongs,
+            filter: filter,
+            rowIDs: displayedRowIDs,
+            usesSectionHeaders: trackLayout.phoneLayout.isEnabled
+        )
+        SongCollectionSplitPage(alphabetIndex: alphabetIndex) {
             // A platform still loading keeps its header, so another can be chosen.
             if provider == nil && isLoading && records.isEmpty {
                 MusicLibraryHeaderSkeleton(showsSaveButton: false)
@@ -142,12 +150,13 @@ private struct RecentsList: View {
                     .frame(minHeight: 180)
             } else {
                 MusicTrackPanel(
-                    tracks: displayed.map(\.song),
-                    rowIDs: displayed.map(\.id),
+                    tracks: displayedSongs,
+                    rowIDs: displayedRowIDs,
                     context: .recents,
                     showsLikeButton: false,
                     showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
-                    showsMoreMenu: true
+                    showsMoreMenu: true,
+                    alphabetSections: alphabetIndex?.usesSectionHeaders == true ? alphabetIndex?.sections : nil
                 )
             }
         }
@@ -339,7 +348,7 @@ private struct CloudList: View {
     }
 
     @ViewBuilder
-    private func cloudContent(tracks: [Track], displayed: [Track]) -> some View {
+    private func cloudContent(tracks: [Track], displayed: [Track], alphabetIndex: AlphabetIndexData?) -> some View {
         if drives.isEmpty {
             EmptyStateView(icon: "icloud", title: "暂无可用的云盘",
                            subtitle: "登录网易云音乐、QQ音乐或酷狗音乐后，可在这里查看云盘")
@@ -368,7 +377,8 @@ private struct CloudList: View {
                     guard deletingIDs.isEmpty, track.provider.supports(.cloudChanges) else { return }
                     pendingDeletion = track
                     showsDeleteConfirmation = true
-                }
+                },
+                alphabetSections: alphabetIndex?.usesSectionHeaders == true ? alphabetIndex?.sections : nil
             )
         }
         ForEach(drives.filter { $0.provider.descriptor.listsUnmatchedCloudFiles }, id: \.userID) { drive in
@@ -388,10 +398,15 @@ private struct CloudList: View {
         let _ = revision
         let tracks = tracks
         let displayed = sort.tracks(tracks, matching: filter)
-        SongCollectionSplitPage {
+        let alphabetIndex = sort.alphabetIndexData(
+            for: displayed,
+            filter: filter,
+            usesSectionHeaders: trackLayout.phoneLayout.isEnabled
+        )
+        SongCollectionSplitPage(alphabetIndex: alphabetIndex) {
             cloudHeader(tracks: tracks, displayed: displayed)
         } content: {
-            cloudContent(tracks: tracks, displayed: displayed)
+            cloudContent(tracks: tracks, displayed: displayed, alphabetIndex: alphabetIndex)
         }
         .environment(\.trackVersions, platforms)
         .onReceive(Publishers.MergeMany(drives.map { $0.resource.objectWillChange })) { _ in revision &+= 1 }

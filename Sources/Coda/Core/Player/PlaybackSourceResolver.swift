@@ -295,27 +295,33 @@ enum PlaybackSourceResolver {
                                     purpose: AudioSourceResolver.Purpose, goal: QualityRace.Goal) async -> Resolution {
         let wanted = goal.wanted
         let query = AudioSourceQuery(track: track)
+        let settings = SettingsManager.shared
+        let preferOwn = settings.preferTrackOwnPlatform
+        let disabledPlatforms = settings.disabledAudioPlatforms
+        let sourceOrder = settings.audioSourceOrder
         let enabled = await AudioSourceResolver.enabledPlatforms()
-        let asksOwn = known != nil || (AudioSourceID(platform: track.provider).map(excluded.contains) != true
-            && enabled.contains(track.provider))
+        let ownAllowed = !disabledPlatforms.contains(track.provider.rawValue)
+            && AudioSourceID(platform: track.provider).map(excluded.contains) != true
+            && enabled.contains(track.provider)
+        let asksOwnFirst = preferOwn && (known != nil || ownAllowed)
         let raceStart = Date()
 
-        // Step 1: Ask the track's own platform first.
+        // Step 1: When "prefer track's own platform" is enabled, ask the own platform first.
         var answered = known
-        if asksOwn && answered == nil {
+        if asksOwnFirst && answered == nil {
             answered = await Self.official(track)
             if Task.isCancelled {
                 return Resolution(failure: PlaybackFailure(platform: platformName(track),
                                                            reason: PlaybackFailure.describe(CancellationError())))
             }
         }
-        let official = answered ?? Official()
-        let officialURL = official.data?.url.flatMap { track.playbackURL($0) }
-        let officialFullStream = officialURL != nil && official.data?.freeTrialInfo == nil
-        let officialQuality = officialFullStream
+        var official = answered ?? Official()
+        var officialURL = official.data?.url.flatMap { track.playbackURL($0) }
+        var officialFullStream = officialURL != nil && official.data?.freeTrialInfo == nil
+        var officialQuality = officialFullStream
             ? (official.data?.resolvedAudioQuality?.rawValue ?? official.data?.level).flatMap(AudioQuality.init(rawValue:))
             : nil
-        if asksOwn {
+        if asksOwnFirst {
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(raceStart))
             if officialFullStream {
                 PlaybackDiagnostics.note("  official found \(officialQuality?.rawValue ?? "?") at \(elapsed)s")
@@ -327,92 +333,195 @@ enum PlaybackSourceResolver {
         var failure = PlaybackFailure(platform: platformName(track),
                                       official: answered.flatMap { reason($0, url: officialURL, track: track) })
 
-        // If the track's own platform already satisfies the expected quality tier
-        // (having already checked its own spatial mix when preferSpatialAudio is on),
-        // play it immediately without querying other platforms or custom sources.
-        if officialFullStream && (goal.meets(officialQuality) || goal.meetsTier(officialQuality)) {
+        // If "prefer track's own platform" is enabled and it already satisfies the expected
+        // quality tier, play it immediately without querying other platforms or custom sources.
+        if asksOwnFirst && officialFullStream && (goal.meets(officialQuality) || goal.meetsTier(officialQuality)) {
             PlaybackDiagnostics.note("  race winner=official (own platform satisfied goal)")
             return Resolution(url: officialURL, data: official.data, attemptedSources: [],
                               failure: failure, official: answered)
         }
 
-        // Step 2: Own platform failed, was trial-only, or fell short of the goal.
-        // Race other enabled platforms and (unless excluded) custom sources.
-        let others = await AudioSourceResolver.platformCandidates(query, excluding: excluded, purpose: purpose)
-        let otherEntries: [@Sendable () async -> QualityRace.Answer<Candidate>] = others.map { source in
-            {
-                switch await AudioSourceResolver.attempt(source, query: query, quality: wanted,
-                                                         timeout: AudioSourceResolver.timeout(for: source.id)) {
-                case .found(let stream): return .found(.other(source.id, stream), stream.quality)
-                case .failed(let reason): return .failed(reason, nil)
-                }
-            }
+        // Step 2: Race all enabled sources in the user's unified priority order.
+        // When `preferOwn` is off, the track's own platform participates in the same race.
+        struct RaceItem: Sendable {
+            let key: String
+            let id: AudioSourceID?
+            let name: String
+            let isOfficialPlatform: Bool
+            let run: @Sendable () async -> QualityRace.Answer<Candidate>
         }
-        let window = officialFullStream
+
+        let window = (asksOwnFirst && officialFullStream)
             ? catchUp
             : (goal.spatial ? QualityRace.spatialWindow : QualityRace.window)
         let deadline = QualityRace.Deadline(after: window)
-        // The custom sources race their scripts and platforms a tier at a
-        // time (`CustomAudioSource`) and answer as one entry here.
-        let custom = CustomAudioSource()
-        let usesCustom = excluded.contains(.custom) ? false : await custom.isAvailable()
-        let customEntries: [@Sendable () async -> QualityRace.Answer<Candidate>] = usesCustom ? [{
-            do {
-                let stream = try await AudioSourceResolver.withTimeout(AudioSourceResolver.importedTimeout) {
-                    try await custom.resolve(query, goal: goal, store: .shared, within: deadline)
-                }
-                guard let stream else { return .failed(AudioSourceMiss.noMatch.localizedDescription, nil) }
-                return .found(.other(.custom, stream), stream.quality)
-            } catch {
-                return .failed(PlaybackFailure.describe(error), nil)
-            }
-        }] : []
 
-        let otherPlatformCount = others.count
-        let entries = otherEntries + customEntries
-        guard !entries.isEmpty else {
+        var raceItems: [RaceItem] = []
+
+        if !asksOwnFirst && (known != nil || ownAllowed) {
+            let ownKey = AudioSourcePreferenceKey.platform(track.provider)
+            let preKnown = known
+            raceItems.append(RaceItem(
+                key: ownKey,
+                id: AudioSourceID(platform: track.provider),
+                name: "official:\(track.provider.rawValue)",
+                isOfficialPlatform: true,
+                run: {
+                    let result: Official
+                    if let preKnown {
+                        result = preKnown
+                    } else {
+                        result = await Self.official(track)
+                    }
+                    let url = result.data?.url.flatMap { track.playbackURL($0) }
+                    let isFull = url != nil && result.data?.freeTrialInfo == nil
+                    if isFull {
+                        let q = (result.data?.resolvedAudioQuality?.rawValue ?? result.data?.level).flatMap(AudioQuality.init(rawValue:))
+                        return .found(.official(result), q)
+                    }
+                    let failReason = await MainActor.run { reason(result, url: url, track: track) ?? String(localized: "没有返回播放地址") }
+                    return .failed(failReason, .official(result))
+                }
+            ))
+        }
+
+        let others = await AudioSourceResolver.platformCandidates(query, excluding: excluded, purpose: purpose)
+        for source in others {
+            let key = source.id.platform.map(AudioSourcePreferenceKey.platform) ?? source.id.rawValue
+            raceItems.append(RaceItem(
+                key: key,
+                id: source.id,
+                name: source.id.rawValue,
+                isOfficialPlatform: true,
+                run: {
+                    switch await AudioSourceResolver.attempt(source, query: query, quality: wanted,
+                                                             timeout: AudioSourceResolver.timeout(for: source.id)) {
+                    case .found(let stream): return .found(.other(source.id, stream), stream.quality)
+                    case .failed(let reason): return .failed(reason, nil)
+                    }
+                }
+            ))
+        }
+
+        let custom = CustomAudioSource()
+        let enabledScripts = excluded.contains(.custom) ? [] : CustomSourceStore.shared.enabledSources
+        for script in enabledScripts {
+            let scriptID = script.id
+            let scriptName = script.name
+            raceItems.append(RaceItem(
+                key: AudioSourcePreferenceKey.custom(scriptID),
+                id: .custom,
+                name: "custom:\(scriptName)",
+                isOfficialPlatform: false,
+                run: {
+                    do {
+                        let stream = try await AudioSourceResolver.withTimeout(AudioSourceResolver.importedTimeout) {
+                            try await custom.resolve(query, goal: goal, store: .shared, scriptID: scriptID, within: deadline)
+                        }
+                        guard let stream else { return .failed(AudioSourceMiss.noMatch.localizedDescription, nil) }
+                        return .found(.other(.custom, stream), stream.quality)
+                    } catch {
+                        return .failed(PlaybackFailure.describe(error), nil)
+                    }
+                }
+            ))
+        }
+
+        // Order all race items strictly according to the user's unified priority list
+        // (preserving relative default order for items not explicitly ordered).
+        let orderedItems = raceItems.enumerated().sorted { lhs, rhs in
+            let lr = AudioSourcePreferenceKey.rank(for: lhs.element.key, order: sourceOrder)
+            let rr = AudioSourcePreferenceKey.rank(for: rhs.element.key, order: sourceOrder)
+            return lr != rr ? lr < rr : lhs.offset < rhs.offset
+        }.map(\.element)
+
+        guard !orderedItems.isEmpty else {
             if officialFullStream || officialURL != nil {
                 return Resolution(url: officialURL, data: official.data, attemptedSources: [],
                                   failure: failure, official: answered)
             }
-            return Resolution(failure: asksOwn ? failure : noSourceFailure, official: answered)
+            return Resolution(failure: asksOwnFirst ? failure : noSourceFailure, official: answered)
         }
 
-        let ids: [AudioSourceID] = others.map(\.id) + (usesCustom ? [.custom] : [])
-        let names = ids.map(\.rawValue)
-        let timed: [@Sendable () async -> QualityRace.Answer<Candidate>] = zip(names, entries).map { name, entry in
+        let names = orderedItems.map(\.name)
+        let timed: [@Sendable () async -> QualityRace.Answer<Candidate>] = orderedItems.map { item in
             {
-                let answer = await entry()
+                let answer = await item.run()
                 let elapsed = String(format: "%.1f", Date().timeIntervalSince(raceStart))
                 switch answer {
-                case .found(_, let quality): PlaybackDiagnostics.note("  \(name) found \(quality?.rawValue ?? "?") at \(elapsed)s")
-                case .failed(let reason, _): PlaybackDiagnostics.note("  \(name) failed at \(elapsed)s: \(reason)")
+                case .found(_, let quality): PlaybackDiagnostics.note("  \(item.name) found \(quality?.rawValue ?? "?") at \(elapsed)s")
+                case .failed(let reason, _): PlaybackDiagnostics.note("  \(item.name) failed at \(elapsed)s: \(reason)")
                 }
                 return answer
             }
         }
+        let officialIndices = Set(orderedItems.indices.filter { orderedItems[$0].isOfficialPlatform })
+        let hasCustom = orderedItems.contains { !$0.isOfficialPlatform }
         let (winner, answers) = await QualityRace.run(
-            timed, goal: goal, deadline: deadline,
-            catchUp: otherPlatformCount > 0 ? (otherPlatformCount, catchUp) : nil, isSlow: { $0.isSlow })
+            timed,
+            goal: goal,
+            deadline: deadline,
+            catchUp: (!officialIndices.isEmpty && hasCustom) ? (officialIndices.count, catchUp) : nil,
+            catchUpIndices: (!officialIndices.isEmpty && hasCustom) ? officialIndices : nil,
+            priorityGrace: orderedItems.count > 1 ? QualityRace.defaultPriorityGrace : 0,
+            isSlow: { $0.isSlow }
+        )
         PlaybackDiagnostics.note("  race winner=\(winner.map { names[$0] } ?? "none") unanswered=\(answers.indices.filter { answers[$0] == nil }.map { names[$0] })")
 
         // Only sources that failed, and the one that plays, count as tried: a
         // source that answered but lost the race is still there if the
         // winner's stream will not play.
         var attempted = Set<AudioSourceID>()
-        for (index, id) in ids.enumerated() {
-            guard case .failed(let reason, _)? = answers[index] else { continue }
-            attempted.insert(id)
-            failure.sources.append(.init(source: id, reason: reason))
-        }
-        if case .found(.other(let id, let stream), let served)? = winner.flatMap({ answers[$0] }) {
-            // Keep the track's own full stream unless the external source delivers strictly higher quality.
-            if !officialFullStream || qualityTierRank(served, goal: goal) > qualityTierRank(officialQuality, goal: goal) {
-                attempted.insert(id)
-                return Resolution(url: stream.url, external: ResolvedAudioSource(id: id, stream: stream),
-                                  attemptedSources: attempted, failure: failure, official: answered)
+        var customFailureReasons: [String] = []
+        var customTotalCount = 0
+        var customFailedCount = 0
+        for (index, item) in orderedItems.enumerated() {
+            if item.id == .custom { customTotalCount += 1 }
+            guard let answer = answers[index] else { continue }
+            switch answer {
+            case .found(.official(let racedOfficial), _):
+                answered = racedOfficial
+            case .found:
+                break
+            case .failed(let reason, let payload):
+                if case .official(let racedOfficial)? = payload {
+                    answered = racedOfficial
+                    official = racedOfficial
+                    officialURL = racedOfficial.data?.url.flatMap { track.playbackURL($0) }
+                    officialFullStream = officialURL != nil && racedOfficial.data?.freeTrialInfo == nil
+                    failure.official = Self.reason(racedOfficial, url: officialURL, track: track)
+                } else if item.id == .custom {
+                    customFailedCount += 1
+                    customFailureReasons.append(reason)
+                } else if let id = item.id {
+                    attempted.insert(id)
+                    failure.sources.append(.init(source: id, reason: reason))
+                }
             }
-            PlaybackDiagnostics.note("  keeping official (\(officialQuality?.rawValue ?? "?")) over \(id.rawValue) (\(served?.rawValue ?? "?"))")
+        }
+        if customTotalCount > 0, customFailedCount == customTotalCount {
+            attempted.insert(.custom)
+            if !customFailureReasons.isEmpty {
+                failure.sources.append(.init(source: .custom, reason: customFailureReasons.prefix(3).joined(separator: "；")))
+            }
+        }
+
+        if let winner, case .found(let candidate, let served)? = answers[winner] {
+            switch candidate {
+            case .official(let racedOfficial):
+                let url = racedOfficial.data?.url.flatMap { track.playbackURL($0) }
+                return Resolution(url: url, data: racedOfficial.data, attemptedSources: attempted,
+                                  failure: failure, official: racedOfficial)
+            case .other(let id, let stream):
+                // Keep the track's own full stream (when preferOwn ran Step 1) unless
+                // the external source delivers strictly higher quality.
+                if !officialFullStream || qualityTierRank(served, goal: goal) > qualityTierRank(officialQuality, goal: goal) {
+                    attempted.insert(id)
+                    return Resolution(url: stream.url, external: ResolvedAudioSource(id: id, stream: stream),
+                                      attemptedSources: attempted, failure: failure, official: answered)
+                }
+                PlaybackDiagnostics.note("  keeping official (\(officialQuality?.rawValue ?? "?")) over \(id.rawValue) (\(served?.rawValue ?? "?"))")
+            }
         }
         if officialFullStream {
             return Resolution(url: officialURL, data: official.data, attemptedSources: attempted,

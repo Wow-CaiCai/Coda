@@ -1159,6 +1159,7 @@ final class PlayerService: ObservableObject {
             pinnedSource = nil
             currentExternalSourceID = nil
             externalSource = nil
+            pinnedSource = nil
             externalQualityTitle = nil
             externalBitrate = nil
             reportingBitrate = nil
@@ -1231,6 +1232,7 @@ final class PlayerService: ObservableObject {
             pinnedSource = nil
             currentExternalSourceID = nil
             externalSource = nil
+            pinnedSource = nil
             externalQualityTitle = nil
             externalBitrate = nil
             reportingBitrate = nil
@@ -1454,6 +1456,7 @@ final class PlayerService: ObservableObject {
             let previousExternalTitle = externalQualityTitle
             let previousExternalBitrate = externalBitrate
             let previousSourceID = currentExternalSourceID
+            let previousOrigin = streamOrigin
             // Hold a file lease until the replacement succeeds, so a cache trim
             // cannot remove the rollback file while the new stream is buffering.
             let previousCacheLease = audioCacheLease
@@ -1592,6 +1595,7 @@ final class PlayerService: ObservableObject {
                 externalQualityTitle = previousExternalTitle
                 externalBitrate = previousExternalBitrate
                 currentExternalSourceID = previousSourceID
+                streamOrigin = previousOrigin
                 transferredPreviousLeases = true
                 let restored = await installResolvedAsset(AVURLAsset(url: previousURL), for: track,
                     generation: generation, durationMS: nil,
@@ -2102,6 +2106,7 @@ final class PlayerService: ObservableObject {
         servedQuality = nil
         externalSource = nil
         currentExternalSourceID = nil
+        pinnedSource = nil
         attempts.reset()
         playbackFailure = nil
         isTrial = false
@@ -2150,6 +2155,7 @@ final class PlayerService: ObservableObject {
         servedQuality = nil
         externalSource = nil
         currentExternalSourceID = nil
+        pinnedSource = nil
         attempts.reset()
         playbackFailure = nil
         isTrial = false
@@ -2266,6 +2272,21 @@ final class PlayerService: ObservableObject {
             handleUnplayable(track)
             return
         }
+        await loadOfficialResolution(resolution, for: track, generation: generation,
+                                     skipsLocalCopies: skipsLocalCopies,
+                                     allowLowerCache: manualOverride != nil,
+                                     resumeAt: resumeAt)
+    }
+
+    private func loadOfficialResolution(
+        _ resolution: PlaybackSourceResolver.Resolution,
+        for track: Track,
+        generation: Int,
+        skipsLocalCopies: Bool,
+        allowLowerCache: Bool,
+        resumeAt: TimeInterval
+    ) async {
+        guard let url = resolution.url else { return }
         let data = resolution.data
         streamOrigin = AudioCacheOrigin(bestFor: streamOrigin.bestFor)
         if !skipsLocalCopies, !resolution.isTrial,
@@ -2280,8 +2301,7 @@ final class PlayerService: ObservableObject {
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
         if url.isFileURL {
-            let allowLower = manualOverride != nil
-            let cached = await cacheDownloadedFileIfPossible(url, for: track, allowLowerQuality: allowLower)
+            let cached = await cacheDownloadedFileIfPossible(url, for: track, allowLowerQuality: allowLowerCache)
             guard generation == resolveGeneration else {
                 if let cached { releaseAudioCacheLease(cached.lease) }
                 return
@@ -2483,6 +2503,7 @@ final class PlayerService: ObservableObject {
             await attempts.streamFailed(external.id, pin: external.pin, track: track, error: loadError)
             currentExternalSourceID = nil
             externalSource = nil
+            pinnedSource = nil
             externalQualityTitle = nil
             externalBitrate = nil
             reportingBitrate = nil
@@ -2907,6 +2928,7 @@ final class PlayerService: ObservableObject {
         let pin = pinnedSource.flatMap { $0.trackID == track.id ? $0.pin : nil }
         currentExternalSourceID = nil
         externalSource = nil
+        pinnedSource = nil
         clearEngine()
         releaseCurrentPlaybackResources()
         AudioSpectrum.shared.beginPreparing()
@@ -2917,13 +2939,15 @@ final class PlayerService: ObservableObject {
         Task {
             await attempts.streamFailed(sourceID, pin: pin, track: track, error: error)
             guard generation == resolveGeneration else { return }
-            openAnotherSource(track, generation: generation, reason: nil, requiresActivePlayback: true, resumeAt: resumeAt)
+            openAnotherSource(track, generation: generation, reason: nil, officialFailed: false,
+                              requiresActivePlayback: true, resumeAt: resumeAt)
         }
     }
 
     /// The stream that was playing is beyond saving: try every source not yet
     /// tried, or say why nothing plays.
     private func openAnotherSource(_ track: Track, generation: Int, reason: Error?,
+                                   officialFailed: Bool = true,
                                    requiresActivePlayback: Bool, resumeAt: TimeInterval) {
         Task {
             if let reason, ConnectivityFailure.matches(reason),
@@ -2932,11 +2956,18 @@ final class PlayerService: ObservableObject {
                 return
             }
             guard generation == resolveGeneration else { return }
-            let official = PlaybackSourceResolver.Official(error: reason)
+            let official = officialFailed ? PlaybackSourceResolver.Official(error: reason) : nil
             guard let rest = await openResolvedSource(track, official: official, generation: generation,
                                                       requiresActivePlayback: requiresActivePlayback,
                                                       resumeAt: resumeAt) else { return }
-            guard generation == resolveGeneration, rest.url == nil else { return }
+            guard generation == resolveGeneration else { return }
+            if rest.url != nil {
+                let allowLower = trackQualityOverride?.trackID == track.id
+                await loadOfficialResolution(rest, for: track, generation: generation,
+                                             skipsLocalCopies: true, allowLowerCache: allowLower,
+                                             resumeAt: resumeAt)
+                return
+            }
             handleUnplayable(track)
         }
     }
@@ -3081,7 +3112,7 @@ final class PlayerService: ObservableObject {
         let scope = DownloadManager.scope
         let offline = usesOfflineQueue
         var showedStored = false
-        if !userInitiated, source == .automatic, let localLRC = await LocalImportedMusic.shared.localLyrics(for: track.id) {
+        if source == .automatic, let localLRC = await LocalImportedMusic.shared.localLyrics(for: track.id) {
             guard !Task.isCancelled, isCurrent() else { return }
             let response = LyricResponse(
                 lrc: .init(lyric: localLRC),
@@ -3413,7 +3444,9 @@ final class PlayerService: ObservableObject {
             externalBitrate: external?.bitrate,
             externalPin: external?.pin)
         if !remote.isFileURL, settings.enableAudioCache {
-            incoming.streamCache = await StreamingAudioCacheWriter.make(
+            final class WriterBox: @unchecked Sendable { weak var writer: StreamingAudioCacheWriter? }
+            let writerBox = WriterBox()
+            let writer = await StreamingAudioCacheWriter.make(
                 url: remote, track: track,
                 requestedQuality: settings.alwaysHighestAudioQuality ? (served ?? wanted) : wanted,
                 servedQuality: served,
@@ -3421,11 +3454,13 @@ final class PlayerService: ObservableObject {
                 servedBitrate: external?.bitrate,
                 origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current),
                 onProgress: { [weak self] progress in
-                    guard let self, self.currentTrack?.id == track.id else { return }
+                    guard let self, let w = writerBox.writer, self.streamCache === w,
+                          self.currentTrack?.id == track.id else { return }
                     self.currentTrackCacheProgress = progress
                 },
                 onCompleted: { [weak self] in
-                    guard let self, self.currentTrack?.id == track.id else { return }
+                    guard let self, let w = writerBox.writer, self.streamCache === w,
+                          self.currentTrack?.id == track.id else { return }
                     self.currentTrackCacheProgress = nil
                     self.engine.httpDataSink = nil
                     if self.localAudioPlaybackKind == nil {
@@ -3436,10 +3471,13 @@ final class PlayerService: ObservableObject {
                     }
                 },
                 onFailed: { [weak self] in
-                    guard let self, self.currentTrack?.id == track.id else { return }
+                    guard let self, let w = writerBox.writer, self.streamCache === w,
+                          self.currentTrack?.id == track.id else { return }
                     self.currentTrackCacheProgress = nil
                     self.engine.httpDataSink = nil
                 })
+            writerBox.writer = writer
+            incoming.streamCache = writer
         }
         return incoming
     }
@@ -3491,10 +3529,13 @@ final class PlayerService: ObservableObject {
         streamCache = incoming.streamCache
         if offlinePlaybackLease != nil {
             localAudioPlaybackKind = .downloaded
-        } else if audioCacheLease != nil {
+        } else if audioCacheLease != nil || streamCache?.completedFileURL != nil {
             localAudioPlaybackKind = .cached
         } else {
             localAudioPlaybackKind = nil
+        }
+        if let completedURL = streamCache?.completedFileURL {
+            SingModeController.shared.handleLocalCacheCompleted(fileURL: completedURL)
         }
         currentTrackCacheProgress = nil
         if let spectrumChannel = incoming.spectrumChannel {
@@ -3792,6 +3833,11 @@ final class PlayerService: ObservableObject {
         }
         servedQishuiQualityOption = nil
         servedQuality = verifiedLevel
+        externalSource = nil
+        externalQualityTitle = nil
+        externalBitrate = nil
+        currentExternalSourceID = nil
+        pinnedSource = nil
         _ = await installResolvedAsset(AVURLAsset(url: lease.url), for: track, generation: generation,
                                        durationMS: Int(lease.descriptor.duration * 1000),
                                        offlineLease: lease, resumeAt: resumeAt)

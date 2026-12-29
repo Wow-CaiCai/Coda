@@ -78,7 +78,7 @@ final class CoverFlowPlayback: ObservableObject {
 
     private func playLikedSongs() async throws {
         if let cached = PhoneFlowCenter.shared.songs[.likedSongs], !cached.tracks.isEmpty {
-            PlayerService.shared.play(tracks: cached.tracks, source: .none)
+            PlayerService.shared.play(tracks: cached.tracks, source: .likedSongs)
             RecentCollectionHistory.shared.recordLikedSongs(trackCount: cached.tracks.count)
             return
         }
@@ -101,7 +101,7 @@ final class CoverFlowPlayback: ObservableObject {
             ToastCenter.shared.show(String(localized: "还没有喜欢的歌曲"))
             return
         }
-        PlayerService.shared.play(tracks: merged, source: .none)
+        PlayerService.shared.play(tracks: merged, source: .likedSongs)
         RecentCollectionHistory.shared.recordLikedSongs(trackCount: merged.count)
     }
 }

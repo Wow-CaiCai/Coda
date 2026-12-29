@@ -8,7 +8,7 @@ enum AudioQualityCheck {
     }
 
     static func lossyTier(bitrate: Double?, fallback: AudioQuality? = nil) -> AudioQuality? {
-        if let bitrate {
+        if let bitrate = bitrate.flatMap(bitrateBPS) {
             if bitrate <= 160_000 { return .standard }
             if bitrate <= 224_000 { return .higher }
             return .exhigh

@@ -269,9 +269,9 @@ enum TTMLLyricParser {
                   end >= start else { continue }
 
             var text = span.text(excludingRoles: ["x-translation", "x-roman", "x-bg"])
-            // Spaces between word spans belong to the preceding word.
+            // Spaces and punctuation between word spans belong to the preceding word.
             if index + 1 < contents.count, case .text(let separator) = contents[index + 1],
-               !separator.contains("\n"), separator.allSatisfy(\.isWhitespace) {
+               !separator.contains("\n"), !separator.isEmpty {
                 text += separator
             }
             guard !text.isEmpty else { continue }

@@ -417,7 +417,7 @@ struct LyricResponse: Codable {
 
     let lrc: LyricBody?
     var tlyric: LyricBody?
-    let romalrc: LyricBody?
+    var romalrc: LyricBody?
     /// Word timing for karaoke: native YRC or normalized third-party QRC/KRC.
     /// Only present when the source provides word-by-word lyrics.
     let yrc: LyricBody?
@@ -460,11 +460,10 @@ struct SongURLData: Decodable, Hashable {
         if let level, let quality = AudioQuality(rawValue: level) { return quality }
         if let level, !level.isEmpty { return nil }
         if ["flac", "alac", "wav", "ape"].contains(type?.lowercased() ?? "") { return .lossless }
-        guard br > 0 else { return nil }
-        if br <= 160_000 { return .standard }
-        if br <= 224_000 { return .higher }
-        if br <= 360_000 { return .exhigh }
-        return nil
+        guard let bps = AudioQualityCheck.bitrateBPS(Double(br)) else { return nil }
+        if bps <= 160_000 { return .standard }
+        if bps <= 224_000 { return .higher }
+        return .exhigh
     }
 
     func withQuality(_ quality: AudioQuality?) -> Self {
@@ -1004,8 +1003,8 @@ struct AudioQualityOption: Identifiable, Equatable {
 
     /// "名称 · 320 kbps"; an estimate reads "名称 · 约937.7 kbps".
     static func titled(_ name: String, bitrate: Double?, estimated: Bool) -> String {
-        guard let bitrate, bitrate.isFinite, bitrate > 0 else { return name }
-        let kbps = bitrate / 1000
+        guard let bps = bitrate.flatMap(AudioQualityCheck.bitrateBPS) else { return name }
+        let kbps = bps / 1000
         let rounded = String(format: "%.1f", kbps)
         let text = rounded.hasSuffix(".0") ? String(rounded.dropLast(2)) : rounded
         return "\(name) · \(estimated ? "约" : "")\(text) kbps"

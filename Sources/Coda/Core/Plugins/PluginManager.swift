@@ -314,11 +314,14 @@ final class PluginManager: ObservableObject {
         }
         guard candidates != lyricProviders else { return }
         lyricProviders = candidates
-        AudioCache.invalidateBestOffers()
         Task {
-            await BestOfferMemory.shared.removeAll()
             await LyricsSelectionCache.shared.clear()
         }
+    }
+
+    private func invalidateAudioSourceCaches() {
+        AudioCache.invalidateBestOffers()
+        Task { await BestOfferMemory.shared.removeAll() }
     }
 
     // MARK: - Running
@@ -348,6 +351,7 @@ final class PluginManager: ObservableObject {
                 // Registrations made during activation arrive before this.
                 for (source, registration) in runtime.sourceRegistrations { registered(source, registration, plugin: id) }
             } catch {
+                guard runtimes[id] === runtime else { return }
                 Self.markStarting(id, false)
                 let message = (error as? PluginError)?.message ?? error.localizedDescription
                 record(id, "error", message)
@@ -373,6 +377,7 @@ final class PluginManager: ObservableObject {
         }
         runtime.stop()
         statuses[id] = .stopped
+        invalidateAudioSourceCaches()
         refreshLyricProviders()
     }
 
@@ -396,6 +401,7 @@ final class PluginManager: ObservableObject {
             foreignSources[source] = nil
         }
         if isSourceOnly {
+            invalidateAudioSourceCaches()
             refreshLyricProviders()
             return
         }
@@ -420,6 +426,7 @@ final class PluginManager: ObservableObject {
         } else if platforms[source] != nil {
             PlatformRegistry.unregister(provider)
         }
+        invalidateAudioSourceCaches()
         refreshLyricProviders()
     }
 
@@ -602,9 +609,9 @@ final class PluginManager: ObservableObject {
         if !synced, !plugin.isDevelopment { SyncService.shared.recordRemoval(id, from: .plugins) }
         setAwaitingApproval(id, nil)
         for source in plugin.manifest.sources { states[source.id] = nil }
+        clearData(id, restarting: false)
         plugins.removeAll { $0.id == id }
         if !plugin.isDevelopment { try? FileManager.default.removeItem(at: PluginDirectories.package(id)) }
-        clearData(id, restarting: false)
         LogStore.shared.entriesByPlugin[id] = nil
         statuses[id] = nil
         save()

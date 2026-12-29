@@ -43,10 +43,13 @@ actor CustomSourceSongSearch {
             entries[key] = (now.addingTimeInterval(Self.lifetime), task)
         }
         do {
-            return try await task.value
+            return try await CustomAudioSource.waitDetached(task)
         } catch {
             // Errors are transient; only a definite answer is remembered.
-            entries[key] = nil
+            // Caller cancellation leaves the shared search running for others.
+            if !(error is CancellationError) {
+                entries[key] = nil
+            }
             throw error
         }
     }

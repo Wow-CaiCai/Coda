@@ -371,7 +371,8 @@ private struct NowPlayingQualityPopoverContent: View {
         if let pinned = player.pinnedSource, pinned.trackID == player.currentTrack?.id {
             return pinned.pin.sourceID
         }
-        if let name = player.externalSource, !name.isEmpty {
+        if (player.currentExternalSourceID == nil || player.currentExternalSourceID == .custom),
+           let name = player.externalSource, !name.isEmpty {
             if let matched = customSources.enabledSources.first(where: { $0.name == name }) {
                 return matched.id
             }
@@ -550,7 +551,8 @@ private struct NowPlayingQualityPopoverContent: View {
         if let source = activeExternalPlatformSourceID {
             return ("checkmark.seal.fill", source.displayName)
         }
-        if let name = player.externalSource, !name.isEmpty {
+        if (player.currentExternalSourceID == nil || player.currentExternalSourceID == .custom),
+           let name = player.externalSource, !name.isEmpty {
             return (nil, String(localized: "\(name) · 音源"))
         }
         if let sourceID = activeCustomSourceID,
@@ -886,7 +888,8 @@ private struct NowPlayingQualityPopoverContent: View {
         if let pinned = player.pinnedSource, pinned.trackID == player.currentTrack?.id {
             return pinned.pin.sourceID == source.id
         }
-        if let name = player.externalSource, !name.isEmpty {
+        if (player.currentExternalSourceID == nil || player.currentExternalSourceID == .custom),
+           let name = player.externalSource, !name.isEmpty {
             return name == source.name
         }
         return false

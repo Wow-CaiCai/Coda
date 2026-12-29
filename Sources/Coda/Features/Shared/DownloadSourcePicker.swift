@@ -164,36 +164,37 @@ struct DownloadSourcePicker: View {
         }
         let answer = await PlaybackSourceResolver.official(track)
         guard !Task.isCancelled else { return }
+        var probeFailure: String?
         if let error = answer.error {
-            officialState = .failed(PlaybackFailure.describe(error))
-            return
-        }
-        if answer.data?.freeTrialInfo != nil {
-            officialState = .failed(String(localized: "仅提供试听片段"))
-            return
-        }
-        guard let rawURL = answer.data?.url, track.playbackURL(rawURL) != nil else {
-            if let reason = track.playability(
-                privilege: nil,
-                isLoggedIn: AccountStore.shared.isLoggedIn,
-                vipType: AccountStore.shared.vipType
-            ).reason {
-                officialState = .failed(reason)
-            } else if track.platformSong == nil {
-                officialState = .failed(NeteaseRefusal.describe(code: answer.data?.code, fee: answer.data?.fee ?? 0))
-            } else {
-                officialState = .failed(String(localized: "没有返回可下载地址"))
-            }
-            return
+            probeFailure = PlaybackFailure.describe(error)
+        } else if answer.data?.freeTrialInfo != nil {
+            probeFailure = String(localized: "仅提供试听片段")
+        } else if let rawURL = answer.data?.url, track.playbackURL(rawURL) != nil {
+            probeFailure = nil
+        } else if let reason = track.playability(
+            privilege: nil,
+            isLoggedIn: AccountStore.shared.isLoggedIn,
+            vipType: AccountStore.shared.vipType
+        ).reason {
+            probeFailure = reason
+        } else if track.platformSong == nil {
+            probeFailure = NeteaseRefusal.describe(code: answer.data?.code, fee: answer.data?.fee ?? 0)
+        } else {
+            probeFailure = String(localized: "没有返回可下载地址")
         }
         do {
             let options = AudioQualityOption.unified(try await MusicLibrary.songAudioQualityOptions(id: track.id))
             guard !Task.isCancelled else { return }
-            official = options
-            officialState = .loaded
+            let hasPlayableOption = options.contains { $0.restriction == nil }
+            if !options.isEmpty && (probeFailure == nil || hasPlayableOption) {
+                official = options
+                officialState = .loaded
+            } else {
+                officialState = .failed(probeFailure ?? String(localized: "没有返回可下载地址"))
+            }
         } catch {
             guard !Task.isCancelled else { return }
-            officialState = .failed(PlaybackFailure.describe(error))
+            officialState = .failed(probeFailure ?? PlaybackFailure.describe(error))
         }
     }
 

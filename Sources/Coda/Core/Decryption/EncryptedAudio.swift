@@ -268,12 +268,15 @@ enum EncryptedAudio {
         defer { try? manager.removeItem(at: download) }
         try Task.checkCancellation()
         let staging = directory.appendingPathComponent(UUID().uuidString)
+        var moved = false
+        defer { if !moved { try? manager.removeItem(at: staging) } }
         let decrypt = Task.detached(priority: .userInitiated) { try lock.decryptFile(download, to: staging) }
         let container = try await withTaskCancellationHandler { try await decrypt.value } onCancel: { decrypt.cancel() }
         prune()
         let destination = directory.appendingPathComponent(identity).appendingPathExtension(container.fileExtension)
         try? manager.removeItem(at: destination)
         try manager.moveItem(at: staging, to: destination)
+        moved = true
         return destination
     }
 
@@ -356,7 +359,7 @@ enum EncryptedAudio {
             var bytes = [UInt8](chunk)
             decryptor.decrypt(&bytes, offset: offset)
             if offset == 0 {
-                container = AudioContainer.sniff(Data(bytes.prefix(64)))
+                container = AudioContainer.sniff(Data(bytes))
                 guard container != nil else { throw AudioSourceMiss.noStream(String(localized: "解密后仍不是音频文件，密钥可能不对")) }
             }
             try output.write(contentsOf: bytes)

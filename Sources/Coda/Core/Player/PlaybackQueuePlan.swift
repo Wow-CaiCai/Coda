@@ -5,6 +5,7 @@ enum PlaySource: Codable, Equatable {
     case playlist(Int)
     case album(Int)
     case artist(Int)
+    case likedSongs
     case daily
     case cloud
     case none

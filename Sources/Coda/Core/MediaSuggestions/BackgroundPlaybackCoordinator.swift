@@ -86,7 +86,7 @@ public final class BackgroundPlaybackCoordinator {
 
         let tracks = await resolveAggregatedFavoritesTracks()
         guard !tracks.isEmpty else { return 0 }
-        player.play(tracks: tracks, source: .none)
+        player.play(tracks: tracks, source: .likedSongs)
         RecentCollectionHistory.shared.recordLikedSongs(trackCount: tracks.count)
         return tracks.count
     }

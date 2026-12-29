@@ -186,6 +186,8 @@ enum PlaybackSourceResolver {
         // A platform's own encrypted file (e.g. QQ Music's mflac, Qishui's
         // encrypted MP4, Bodian's mflac): QMC and fast-start Qishui streams
         // decrypt on the fly; non-fast-start Qishui falls back to a local copy.
+        var nextExcluded = excluded
+        var officialFailed: Official? = known
         if resolution.external == nil, let officialURL = resolution.url, ContentDecryption.isEncrypted(officialURL) {
             do {
                 resolution.url = try await ContentDecryption.prepareForPlayback(officialURL)
@@ -195,31 +197,23 @@ enum PlaybackSourceResolver {
                 resolution.failure.official = reason
                 resolution.url = nil
                 resolution.data = nil
+                officialFailed = Official(error: error)
                 if !Task.isCancelled, mode != .custom {
-                    var nextExcluded = excluded
                     if let ownID = AudioSourceID(platform: track.provider) { nextExcluded.insert(ownID) }
-                    let retry = await resolveRace(track, official: Official(error: error),
+                    let retry = await resolveRace(track, official: officialFailed,
                                                   excluding: mode == .official ? nextExcluded.union([.custom]) : nextExcluded,
                                                   purpose: purpose, goal: goal)
                     resolution.failure.sources += retry.failure.sources
                     resolution.attemptedSources.formUnion(retry.attemptedSources)
-                    if let external = retry.external {
-                        if ContentDecryption.isEncrypted(external.url) {
-                            if let playable = try? await external.playable() {
-                                resolution.external = playable
-                                resolution.url = playable.url
-                            }
-                        } else {
-                            resolution.external = external
-                            resolution.url = external.url
-                        }
-                    }
+                    resolution.external = retry.external
+                    resolution.url = retry.url
+                    resolution.data = retry.data
                 }
             }
         }
-        // A custom source's encrypted file plays from a decrypted copy; one
-        // that cannot be decrypted is set aside and the custom sources are
-        // asked again without it.
+        // An external source's encrypted file plays from a decrypted copy; one
+        // that cannot be decrypted is set aside and remaining sources (including
+        // other platforms or the track's own official stream) are tried instead.
         if let external = resolution.external, ContentDecryption.isEncrypted(external.url) {
             do {
                 let playable = try await external.playable()
@@ -235,13 +229,52 @@ enum PlaybackSourceResolver {
                 resolution.external = nil
                 resolution.url = nil
                 resolution.data = nil
-                if external.id == .custom, !Task.isCancelled {
-                    let retry = await AudioSourceResolver.resolve(track, quality: wanted, goal: goal, excluding: excluded)
-                    resolution.failure.sources += retry.failures
-                    resolution.attemptedSources.formUnion(retry.attemptedSources)
-                    if let source = retry.source {
-                        resolution.external = source
-                        resolution.url = source.url
+                if !Task.isCancelled {
+                    if external.id == .custom {
+                        let retry = await AudioSourceResolver.resolve(track, quality: wanted, goal: goal, excluding: nextExcluded)
+                        resolution.failure.sources += retry.failures
+                        resolution.attemptedSources.formUnion(retry.attemptedSources)
+                        if let source = retry.source {
+                            resolution.external = source
+                            resolution.url = source.url
+                        }
+                    }
+                    if resolution.url == nil, mode != .custom {
+                        nextExcluded.insert(external.id)
+                        let retry = await resolveRace(track, official: officialFailed,
+                                                      excluding: mode == .official ? nextExcluded.union([.custom]) : nextExcluded,
+                                                      purpose: purpose, goal: goal)
+                        resolution.failure.sources += retry.failure.sources
+                        resolution.attemptedSources.formUnion(retry.attemptedSources)
+                        if let fallbackExternal = retry.external {
+                            if ContentDecryption.isEncrypted(fallbackExternal.url) {
+                                do {
+                                    let playable = try await fallbackExternal.playable()
+                                    resolution.external = playable
+                                    resolution.url = playable.url
+                                } catch {
+                                    let fallbackReason = PlaybackFailure.describe(error)
+                                    PlaybackDiagnostics.note("  fallback decrypt failed: \(fallbackReason)")
+                                    if let pin = fallbackExternal.pin {
+                                        await CustomSourceResults.shared.markUnplayable(AudioSourceQuery(track: track), pin)
+                                    }
+                                    resolution.failure.sources.append(.init(source: fallbackExternal.id, reason: fallbackReason))
+                                }
+                            } else {
+                                resolution.external = fallbackExternal
+                                resolution.url = fallbackExternal.url
+                            }
+                        } else if let fallbackURL = retry.url {
+                            if ContentDecryption.isEncrypted(fallbackURL) {
+                                if let playableURL = try? await ContentDecryption.prepareForPlayback(fallbackURL) {
+                                    resolution.url = playableURL
+                                    resolution.data = retry.data
+                                }
+                            } else {
+                                resolution.url = fallbackURL
+                                resolution.data = retry.data
+                            }
+                        }
                     }
                 }
             }

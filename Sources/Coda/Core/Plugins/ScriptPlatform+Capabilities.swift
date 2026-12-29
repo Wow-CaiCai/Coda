@@ -469,11 +469,19 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
     func comments(for song: ProviderSong, sort: SongCommentSort, offset: Int, before: Double, limit: Int) async throws -> SongCommentsPage {
         let value = try await call("coda.comments@1", "getComments", PluginModels.json(song), .string(sort.rawValue),
                                    .number(Double(offset)), .number(Double(limit)), .number(before))
+        if commentIDs.count > 5000 { commentIDs.removeAll(keepingCapacity: true) }
         func mapped(_ list: JSONValue?) -> [[String: Any]] {
             PluginModels.items(list).map { comment in
                 let id = comment["id"]?.string ?? UUID().uuidString
+                let numericID: Int
+                if let parsed = Int(id) {
+                    numericID = parsed
+                } else {
+                    numericID = PlatformCatalogStore.identifier(provider: provider, kind: "comment", value: id)
+                    commentIDs[numericID] = id
+                }
                 var object: [String: Any] = [
-                    "commentId": Int(id) ?? PlatformCatalogStore.identifier(provider: provider, kind: "comment", value: id),
+                    "commentId": numericID,
                     "content": comment["content"]?.string ?? "", "time": comment["time"]?.double ?? 0,
                     "likedCount": comment["likedCount"]?.int ?? 0, "liked": comment["liked"]?.bool ?? false,
                     "user": ["userId": comment["user"]?["id"]?.int ?? 0, "nickname": comment["user"]?["nickname"]?.string ?? "",
@@ -495,18 +503,21 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
 
     func likeComment(trackID: Int, commentID: Int, like: Bool) async throws {
         let song = try store.song(trackID)
-        _ = try await checked("coda.comments@1", "likeComment", PluginModels.json(song), .string(String(commentID)), .bool(like))
+        let rawID = commentIDs[commentID] ?? String(commentID)
+        _ = try await checked("coda.comments@1", "likeComment", PluginModels.json(song), .string(rawID), .bool(like))
     }
 
     func sendComment(trackID: Int, content: String, replyingTo commentID: Int?) async throws {
         let song = try store.song(trackID)
+        let rawID = commentID.map { commentIDs[$0] ?? String($0) }
         _ = try await checked("coda.comments@1", "postComment", PluginModels.json(song), .string(content),
-                              commentID.map { .string(String($0)) } ?? .null)
+                              rawID.map { .string($0) } ?? .null)
     }
 
     func deleteComment(trackID: Int, commentID: Int) async throws {
         let song = try store.song(trackID)
-        _ = try await checked("coda.comments@1", "deleteComment", PluginModels.json(song), .string(String(commentID)))
+        let rawID = commentIDs[commentID] ?? String(commentID)
+        _ = try await checked("coda.comments@1", "deleteComment", PluginModels.json(song), .string(rawID))
     }
 }
 
@@ -523,8 +534,9 @@ extension ScriptPlatform: PlatformPlayback, PlatformAudioQualities, PlatformPlay
             return .init(url: nil)
         }
         return .init(url: ScriptAudioSource.stream(value)?.absoluteString, durationMS: value["durationMs"]?.int,
-                     bitrate: value["bitrate"]?.int, size: value["size"]?.int, format: value["format"]?.string,
-                     level: value["quality"]?.string ?? level)
+                     bitrate: value["bitrate"]?.double.flatMap(AudioQualityCheck.bitrateBPS).map(Int.init),
+                     size: value["size"]?.int, format: value["format"]?.string,
+                     level: value["quality"]?.string)
     }
 
     func qualityOptions(for song: ProviderSong, id: Int) async throws -> [AudioQualityOption] {

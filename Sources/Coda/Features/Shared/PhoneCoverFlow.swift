@@ -546,7 +546,7 @@ struct CoverFlowOverlay: View {
         } label: {
             Group {
                 if let provider = active {
-                    PlatformMark(provider: provider, size: side <= 36 ? 18 : 20)
+                    topTrailingPlatformMark(provider, side: side)
                 } else {
                     Image(systemName: "line.3.horizontal.decrease")
                         .font(.system(size: iconSize, weight: .semibold))
@@ -626,7 +626,7 @@ struct CoverFlowOverlay: View {
             Group {
                 switch active {
                 case .platform(let provider):
-                    PlatformMark(provider: provider, size: side <= 36 ? 18 : 20)
+                    topTrailingPlatformMark(provider, side: side)
                 case .recent:
                     Image(systemName: "clock")
                         .font(.system(size: iconSize, weight: .semibold))
@@ -655,6 +655,27 @@ struct CoverFlowOverlay: View {
         .opacity(hidesRow || isTurning ? 0 : 1)
         .allowsHitTesting(!(hidesRow || isTurning))
         .accessibilityLabel("筛选平台与排序")
+    }
+
+    /// Template image on iOS (explicit fill on macOS) so the `Menu` label renders the
+    /// platform icon crisp white in dark mode instead of inheriting a muted gray style.
+    private func topTrailingPlatformMark(_ provider: MusicProvider, side: CGFloat) -> some View {
+        let size: CGFloat = side <= 36 ? 18 : 20
+        let color: Color = colorScheme == .dark ? .white : .primary
+        #if os(iOS)
+        return Image(uiImage: PlatformMark.menuImage(for: provider, size: size))
+            .renderingMode(.template)
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(provider.name)
+        #else
+        return PlatformGlyph(provider: provider)
+            .fill(color)
+            .frame(width: size, height: size)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(provider.name)
+        #endif
     }
 
     // MARK: - Switching

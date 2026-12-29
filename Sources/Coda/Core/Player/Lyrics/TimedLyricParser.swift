@@ -276,8 +276,9 @@ enum TimedLyricParser {
                 )
                 let shouldAdvance = nextDistance < currentDistance
                     || (nextDistance == currentDistance
-                        && !lines[lineIndex].isSyllableSynced
-                        && lines[lineIndex + 1].isSyllableSynced)
+                        && (secondaryTextByLineIndex[lineIndex] != nil
+                            || (!lines[lineIndex].isSyllableSynced
+                                && lines[lineIndex + 1].isSyllableSynced)))
                 guard shouldAdvance else { break }
                 lineIndex += 1
             }

@@ -333,6 +333,7 @@ final class AccountStore: ObservableObject {
     func isLikedPlaylist(source: PlaySource) -> Bool {
         let playlistID: Int?
         switch source {
+        case .likedSongs: return true
         case .playlist(let id): playlistID = id
         case .qishuiFeed(_, let id): playlistID = id
         default: playlistID = nil

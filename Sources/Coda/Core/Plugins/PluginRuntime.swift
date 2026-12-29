@@ -256,6 +256,10 @@ final class PluginRuntime: @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONValue, Error>) in
                 queue.async { [self] in
+                    if box.isCancelled {
+                        continuation.resume(throwing: PluginError.host("cancelled", "cancelled"))
+                        return
+                    }
                     let id = nextCall
                     nextCall += 1
                     box.id = id
@@ -269,12 +273,16 @@ final class PluginRuntime: @unchecked Sendable {
             }
         } onCancel: {
             queue.async { [weak self] in
+                box.isCancelled = true
                 if let id = box.id { self?.finish(id, .failure(.host("cancelled", "cancelled"))) }
             }
         }
     }
 
-    private final class CallBox: @unchecked Sendable { var id: Int? }
+    private final class CallBox: @unchecked Sendable {
+        var id: Int?
+        var isCancelled = false
+    }
 
     private func finish(_ id: Int, _ result: Result<JSONValue, PluginError>) {
         calls.removeValue(forKey: id)?(result)
@@ -528,8 +536,13 @@ final class PluginRuntime: @unchecked Sendable {
             }
         case "decrypt.lrcxFactors": return value(ContentDecryption.lrcxFactors(in: string(0) ?? ""))
         case "decrypt.lrcxTiming":
-            guard let timing = ContentDecryption.lrcxWordTiming(Int(arg(0)?.toDouble() ?? 0), Int(arg(1)?.toDouble() ?? 0),
-                                                                  factors: Int(arg(2)?.toInt32() ?? 11)) else { return JSValue(nullIn: context) }
+            let rawA = arg(0)?.toDouble() ?? 0
+            let rawB = arg(1)?.toDouble() ?? 0
+            guard rawA.isFinite, rawB.isFinite,
+                  abs(rawA) < Double(Int.max / 2), abs(rawB) < Double(Int.max / 2),
+                  let timing = ContentDecryption.lrcxWordTiming(Int(rawA), Int(rawB),
+                                                                factors: Int(arg(2)?.toInt32() ?? 11))
+            else { return JSValue(nullIn: context) }
             return value(["start": timing.start, "duration": timing.duration])
 
         // url
@@ -646,13 +659,15 @@ final class PluginRuntime: @unchecked Sendable {
                     do {
                         guard let url = try await services.pickFile(types: types, plugin: manifest) else { settle(.success(NSNull())); return }
                         guard let self else { return }
-                        let handle = self.queue.sync { () -> String in
+                        let handle = self.queue.sync { () -> String? in
+                            guard !self.isClosed else { return nil }
                             let handle = UUID().uuidString
                             _ = url.startAccessingSecurityScopedResource()
                             self.files[handle] = url
                             return handle
                         }
-                        settle(.success(handle))
+                        if let handle { settle(.success(handle)) }
+                        else { settle(.failure(.notRunning)) }
                     } catch { settle(.failure(.host("cancelled", error.localizedDescription))) }
                 }
             case "files.describe":
@@ -664,9 +679,16 @@ final class PluginRuntime: @unchecked Sendable {
                 }
             case "files.read":
                 guard let handle = args.first?.toString(), let file = files[handle] else { throw HostFailure("invalid-argument", "Unknown file handle") }
-                let offset = UInt64(max(0, args.count > 1 ? args[1].toDouble() : 0))
+                let rawOffset = args.count > 1 ? args[1].toDouble() : 0
+                guard rawOffset.isFinite, rawOffset >= 0, rawOffset < Double(UInt64.max) else {
+                    throw HostFailure("invalid-argument", "Invalid file offset")
+                }
+                let offset = UInt64(rawOffset)
                 let requested = args.count > 2 ? args[2].toDouble() : -1
-                let length = requested < 0 ? 4 * 1024 * 1024 : min(Int(requested), 16 * 1024 * 1024)
+                guard requested.isFinite else {
+                    throw HostFailure("invalid-argument", "Invalid read length")
+                }
+                let length = requested < 0 ? 4 * 1024 * 1024 : Int(min(requested, Double(16 * 1024 * 1024)))
                 Task.detached { [weak self] in
                     do {
                         let handle = try FileHandle(forReadingFrom: file)
@@ -872,33 +894,53 @@ final class PluginRuntime: @unchecked Sendable {
             request.setValue(header, forHTTPHeaderField: "Cookie")
         }
         do {
-            let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            let progress = UploadProgress { [weak self] sent, total in
-                self?.queue.async { [weak self] in
-                    self?.context?.objectForKeyedSubscript("__coda_progress__")?.call(withArguments: [progressID, sent, total])
+            let size = max(0, try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            let manifest = manifest
+            let progress = UploadProgress(
+                allows: { url in url.host.map(manifest.allows(host:)) ?? false },
+                report: { [weak self] sent, total in
+                    self?.queue.async { [weak self] in
+                        self?.context?.objectForKeyedSubscript("__coda_progress__")?.call(withArguments: [progressID, sent, total])
+                    }
                 }
-            }
+            )
             let data: Data, response: URLResponse
             if offset == 0, length < 0 {
                 (data, response) = try await session.upload(for: request, fromFile: file, delegate: progress)
             } else {
+                guard offset <= UInt64(size) else {
+                    return .failure(.host("invalid-argument", "Upload offset exceeds file size"))
+                }
+                let remaining = size - Int(offset)
+                let maxChunk = 64 * 1024 * 1024
+                let count = length < 0 ? min(remaining, maxChunk) : Int(min(Int64(remaining), min(length, Int64(maxChunk))))
                 let handle = try FileHandle(forReadingFrom: file)
                 defer { try? handle.close() }
                 try handle.seek(toOffset: offset)
-                let count = length < 0 ? size - Int(offset) : Int(length)
                 let chunk = try handle.read(upToCount: max(0, count)) ?? Data()
                 (data, response) = try await session.upload(for: request, from: chunk, delegate: progress)
             }
-            return .success(self.response(from: response, data: data, request: request, useCookies: useCookies, redirected: false))
+            return .success(self.response(from: response, data: data, request: request, useCookies: useCookies, redirected: progress.redirected))
         } catch {
             return .failure(.host("network", error.localizedDescription))
         }
     }
 
     private final class UploadProgress: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        let allows: (URL) -> Bool
         let report: (Int64, Int64) -> Void
+        var redirected = false
         private var last = Date.distantPast
-        init(report: @escaping (Int64, Int64) -> Void) { self.report = report }
+        init(allows: @escaping (URL) -> Bool, report: @escaping (Int64, Int64) -> Void) {
+            self.allows = allows
+            self.report = report
+        }
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            guard let url = request.url, allows(url) else { return nil }
+            redirected = true
+            return request
+        }
         func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                         totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
             guard Date().timeIntervalSince(last) > 0.2 || totalBytesSent == totalBytesExpectedToSend else { return }
@@ -960,7 +1002,7 @@ final class PluginRuntime: @unchecked Sendable {
     static func multipart(_ fields: JSValue?) throws -> (Data, String) {
         let boundary = "----CodaBoundary" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         var body = Data()
-        let count = Int(fields?.objectForKeyedSubscript("length")?.toInt32() ?? 0)
+        let count = max(0, Int(fields?.objectForKeyedSubscript("length")?.toInt32() ?? 0))
         for index in 0..<count {
             guard let field = fields?.atIndex(index), let name = field.objectForKeyedSubscript("name")?.toString(),
                   let value = field.objectForKeyedSubscript("value"), let data = JSBytes.data(value) else {

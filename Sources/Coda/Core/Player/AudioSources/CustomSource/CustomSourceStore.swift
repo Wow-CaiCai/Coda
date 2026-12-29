@@ -342,6 +342,10 @@ final class CustomSourceStore: ObservableObject {
         runtimes.removeValue(forKey: id)?.close()
         statuses[id] = .idle
         updateNotices[id] = nil
+        CustomSourceResults.shared.clear(sourceID: id)
+        CustomSourceStats.shared.clear(id)
+        AudioCache.invalidateBestOffers()
+        Task { await BestOfferMemory.shared.removeAll() }
     }
 
     private func save() {

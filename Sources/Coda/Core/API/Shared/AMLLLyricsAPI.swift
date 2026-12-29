@@ -281,16 +281,78 @@ actor AMLLLyricsIndex {
         if cached == nil, let disk = readDisk() { cached = disk }
         if let cached, Date().timeIntervalSince(cached.date) < Self.maxAge { return cached.entries }
         if let lastFailure, Date().timeIntervalSince(lastFailure) < Self.retryDelay { return cached?.entries }
-        if loading == nil {
-            loading = Task { await Self.download() }
+        let task: Task<[AMLLLyricsIndexEntry]?, Never>
+        if let existing = loading {
+            task = existing
+        } else {
+            let newTask = Task<[AMLLLyricsIndexEntry]?, Never> {
+                let result = await Self.download()
+                await Self.shared.finishLoading(result: result)
+                return result
+            }
+            loading = newTask
+            task = newTask
         }
-        let downloaded = await loading?.value
+        let fallback = cached?.entries
+        let downloaded = await Self.waitCancelable(task, onCancelValue: fallback)
+        return downloaded ?? cached?.entries
+    }
+
+    private func finishLoading(result: [AMLLLyricsIndexEntry]?) {
         loading = nil
-        guard let downloaded else {
+        if result == nil {
             lastFailure = Date()
-            return cached?.entries
         }
-        return downloaded
+    }
+
+    private static func waitCancelable<T: Sendable>(
+        _ task: Task<T, Never>,
+        onCancelValue: T
+    ) async -> T {
+        let gate = CancelableGate<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.start(continuation)
+                Task {
+                    gate.finish(await task.value)
+                }
+            }
+        } onCancel: {
+            gate.finish(onCancelValue)
+        }
+    }
+
+    private final class CancelableGate<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Never>?
+        private var result: T?
+
+        func start(_ continuation: CheckedContinuation<T, Never>) {
+            let immediate: T?
+            lock.lock()
+            if let result {
+                immediate = result
+            } else {
+                self.continuation = continuation
+                immediate = nil
+            }
+            lock.unlock()
+            if let immediate { continuation.resume(returning: immediate) }
+        }
+
+        func finish(_ value: T) {
+            let continuation: CheckedContinuation<T, Never>?
+            lock.lock()
+            if result == nil {
+                result = value
+                continuation = self.continuation
+                self.continuation = nil
+            } else {
+                continuation = nil
+            }
+            lock.unlock()
+            continuation?.resume(returning: value)
+        }
     }
 
     private func store(_ text: String) -> [AMLLLyricsIndexEntry]? {

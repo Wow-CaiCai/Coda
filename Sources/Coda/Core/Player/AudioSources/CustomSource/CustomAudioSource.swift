@@ -389,6 +389,7 @@ struct CustomAudioSource: AudioSource {
                 let reason = PlaybackFailure.describe(error)
                 await MainActor.run {
                     guard !(error is CancellationError) else { return }
+                    if case LXScriptRuntime.RuntimeError.notLoaded = error { return }
                     CustomSourceResults.shared.record(query, pin, .failed(reason))
                     CustomSourceStats.shared.note(pin.sourceID, platform: pin.platform, token: pin.token, found: false)
                 }
@@ -400,7 +401,7 @@ struct CustomAudioSource: AudioSource {
 
     /// The task's value, or `CancellationError` as soon as the caller is
     /// cancelled, leaving the task to finish on its own.
-    private static func waitDetached<T: Sendable>(_ task: Task<T, Error>) async throws -> T {
+    static func waitDetached<T: Sendable>(_ task: Task<T, Error>) async throws -> T {
         let gate = DetachedWait<T>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in

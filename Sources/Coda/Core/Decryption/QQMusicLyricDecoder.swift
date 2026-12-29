@@ -38,6 +38,7 @@ enum QQMusicLyricDecoder {
             )
             stream.avail_in = uInt(data.count)
             var result = Data()
+            let maxDecompressedBytes = 8 * 1_024 * 1_024
             let bufferSize = 64 * 1_024
             var buffer = [UInt8](repeating: 0, count: bufferSize)
             var status: Int32 = Z_OK
@@ -49,6 +50,9 @@ enum QQMusicLyricDecoder {
                     stream.avail_out = uInt(bufferSize)
                     status = zlib.inflate(&stream, Z_NO_FLUSH)
                     return bufferSize - Int(stream.avail_out)
+                }
+                guard result.count + written <= maxDecompressedBytes else {
+                    return nil
                 }
                 result.append(contentsOf: buffer.prefix(written))
             } while status == Z_OK

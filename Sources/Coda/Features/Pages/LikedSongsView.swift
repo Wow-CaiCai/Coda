@@ -157,7 +157,7 @@ struct LikedSongsView: View {
                                            player.playShuffled(tracks: queue, source: .playlist(single.summary.id),
                                                                context: .playlist(id: single.summary.id, name: single.summary.name))
                                        } else {
-                                           player.playShuffled(tracks: queue, source: .none)
+                                           player.playShuffled(tracks: queue, source: .likedSongs)
                                            RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
                                        }
                                    }) {
@@ -165,7 +165,7 @@ struct LikedSongsView: View {
                         player.play(tracks: queue, source: .playlist(single.summary.id),
                                     context: .playlist(id: single.summary.id, name: single.summary.name))
                     } else {
-                        player.play(tracks: queue, source: .none)
+                        player.play(tracks: queue, source: .likedSongs)
                         RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
                     }
                 }
@@ -188,7 +188,7 @@ struct LikedSongsView: View {
             } else {
                 MusicTrackPanel(
                     tracks: displayed,
-                    source: single.map { .playlist($0.summary.id) } ?? .none,
+                    source: single.map { .playlist($0.summary.id) } ?? .likedSongs,
                     context: single.map { .playlist(id: $0.summary.id, name: $0.summary.name) },
                     playbackQueue: queue,
                     showsLikeButton: false,
@@ -211,7 +211,7 @@ struct LikedSongsView: View {
             usesPhoneHeader: trackLayout.phoneLayout.isEnabled,
             isLoading: isLoading,
             coverFlowTracks: queue,
-            playSource: single.map { .playlist($0.summary.id) } ?? .none,
+            playSource: single.map { .playlist($0.summary.id) } ?? .likedSongs,
             playContext: single.map { .playlist(id: $0.summary.id, name: $0.summary.name) },
             navigationTitleEnabled: trackLayout.usesPanel,
             showSearch: $showSearch,

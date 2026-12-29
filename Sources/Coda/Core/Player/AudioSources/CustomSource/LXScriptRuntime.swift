@@ -346,7 +346,17 @@ final class LXScriptRuntime: @unchecked Sendable {
     static func aesEncrypt(data: String, key: String, iv: String, mode: String) -> String? {
         guard let input = Data(base64Encoded: data), let keyData = Data(base64Encoded: key) else { return nil }
         let isCBC = mode.lowercased().contains("cbc")
-        let ivData = isCBC ? (Data(base64Encoded: iv) ?? Data(count: kCCBlockSizeAES128)) : Data()
+        var ivData: Data
+        if isCBC {
+            let decoded = Data(base64Encoded: iv) ?? Data()
+            if decoded.count >= kCCBlockSizeAES128 {
+                ivData = decoded.prefix(kCCBlockSizeAES128)
+            } else {
+                ivData = decoded + Data(count: kCCBlockSizeAES128 - decoded.count)
+            }
+        } else {
+            ivData = Data()
+        }
         var output = Data(count: input.count + kCCBlockSizeAES128)
         let outputCapacity = output.count
         var written = 0

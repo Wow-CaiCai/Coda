@@ -46,6 +46,6 @@ enum QRCLyricNormalizer {
         pattern: #"^\[(\d+),(\d+)\](.*)$"#
     )
     private static let wordExpression = try! NSRegularExpression(
-        pattern: #"([^()]*)\((\d+),(\d+)\)"#
+        pattern: #"([\s\S]*?)\((\d+),(\d+)\)"#
     )
 }

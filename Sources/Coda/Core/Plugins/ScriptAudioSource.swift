@@ -45,7 +45,8 @@ struct ScriptAudioSource: AudioSource, @unchecked Sendable {
         }
         guard let stream = Self.stream(value) else { return nil }
         let served = value["quality"]?.string.flatMap(AudioQuality.init(rawValue:))
-        return AudioSourceStream(url: stream, quality: served, bitrate: value["bitrate"]?.int,
+        let bitrate = value["bitrate"]?.double.flatMap(AudioQualityCheck.bitrateBPS).map(Int.init)
+        return AudioSourceStream(url: stream, quality: served, bitrate: bitrate,
                                  title: value["title"]?.string ?? served.map { AudioQualityOption.unifiedTitle(quality: $0) })
     }
 

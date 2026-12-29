@@ -248,10 +248,12 @@ enum PluginModels {
                 let plain = encrypted ? try ContentDecryption.lyrics(.krc, text) : text
                 var response = try AlternativeLyricsAPI.parseKRC(plain)
                 if let translation, response.tlyric == nil { response.tlyric = .init(lyric: translation) }
+                if let romanization, response.romalrc == nil { response.romalrc = .init(lyric: romanization) }
                 return response
             case "lrcx":
                 var response = LRCXTiming.lyricResponse(text)
                 if let translation, response.tlyric == nil { response.tlyric = .init(lyric: translation) }
+                if let romanization, response.romalrc == nil { response.romalrc = .init(lyric: romanization) }
                 return response
             case "yrc":
                 yrc = text
@@ -259,6 +261,9 @@ enum PluginModels {
             default:
                 lrc = text
             }
+        }
+        if lrc == nil, let yrc {
+            lrc = lrcLines(fromYRC: yrc)
         }
         if let lrc, AlternativeLyricsAPI.isQQInstrumental(lrc) {
             return AlternativeLyricsAPI.instrumentalResponse()

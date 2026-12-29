@@ -198,31 +198,10 @@ private final class PageSectionView: NSHostingView<AnyView> {
 
     // MARK: Page movement
 
-    /// The position in the window changes on every scrolled frame, and SwiftUI
-    /// then updates all content below it. Nothing in a section needs it while
-    /// the page moves, so it keeps the last one until the page rests or is clicked.
-    private var windowOrigins: [NSPoint: NSPoint] = [:]
+    // Keep AppKit's live coordinate conversion. SwiftUI uses it to place
+    // hit regions even while scrolling, including the last scroll frame.
     private var laidOutSize: CGSize?
     private var isStale = false
-
-    private var keepsPosition: Bool { isBuilt && loader?.isMoving == true && laidOutSize == bounds.size }
-
-    override func convert(_ point: NSPoint, to view: NSView?) -> NSPoint {
-        guard view == nil else { return super.convert(point, to: view) }
-        if keepsPosition, let origin = windowOrigins[point] {
-            isStale = true
-            return origin
-        }
-        let origin = super.convert(point, to: nil)
-        if windowOrigins.count > 16 { windowOrigins.removeAll() }
-        windowOrigins[point] = origin
-        return origin
-    }
-
-    override func convert(_ rect: NSRect, to view: NSView?) -> NSRect {
-        guard view == nil, keepsPosition else { return super.convert(rect, to: view) }
-        return NSRect(origin: convert(rect.origin, to: nil), size: rect.size)
-    }
 
     /// AppKit visits every native view in the window on each scrolled frame, for
     /// layout and for its tracking areas. It passes over the hidden ones.

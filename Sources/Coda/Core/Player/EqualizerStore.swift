@@ -267,7 +267,12 @@ final class EqualizerStore: ObservableObject {
         }
         gains = initialGains
 
-        selectedPresetID = defaults.string(forKey: Keys.selectedPresetID) ?? EqualizerPreset.flatID
+        let isInitialFlat = initialGains.allSatisfy { abs($0) < 0.05 }
+        if let storedPresetID = defaults.string(forKey: Keys.selectedPresetID) {
+            selectedPresetID = storedPresetID
+        } else {
+            selectedPresetID = isInitialFlat ? EqualizerPreset.flatID : nil
+        }
 
         if let data = defaults.data(forKey: Keys.customPresets),
            let decoded = try? JSONDecoder().decode([EqualizerPreset].self, from: data) {

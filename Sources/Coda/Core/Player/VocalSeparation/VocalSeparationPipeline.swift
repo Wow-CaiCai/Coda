@@ -525,7 +525,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 cache: handoff.cache,
                 startModelFrame: handoff.startModelFrame,
                 startOutputFrame: handoff.startOutputFrame,
-                generation: generation,
+                generation: handoff.generation,
                 token: token,
                 existingInstResampler: handoff.instResampler,
                 existingVocalResampler: handoff.vocalResampler,
@@ -538,6 +538,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         let cache: VocalStemCache
         let startModelFrame: Int64
         let startOutputFrame: Int64
+        let generation: UInt64
         let instResampler: StereoRateConverter?
         let vocalResampler: StereoRateConverter?
         let alreadyActive: Bool
@@ -547,15 +548,17 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         reader: Stereo44kFileReader,
         startModelFrame: Int64,
         startOutputFrame: Int64,
-        generation: UInt64,
+        generation initialGeneration: UInt64,
         token: UInt64
     ) -> CompletedCacheHandoff? {
+        var generation = initialGeneration
         guard currentInferenceWorkspace() != nil else {
             if let cache = stemCache, cache.isCompleted {
                 return CompletedCacheHandoff(
                     cache: cache,
                     startModelFrame: startModelFrame,
                     startOutputFrame: startOutputFrame,
+                    generation: generation,
                     instResampler: nil,
                     vocalResampler: nil,
                     alreadyActive: false
@@ -602,6 +605,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 if consumed > outputFrameCursor + Int64(outputSampleRate * 0.25) {
                     let jumpOut = consumed + Int64(outputSampleRate * 0.5)
                     let jumpModel = max(0, Int64((Double(jumpOut) * rateRatio).rounded()) + currentDelayOffsetFrames())
+                    generation = vocal_ring_buffer_reset(ringBuffer, true)
                     modelCursor = jumpModel
                     outputFrameCursor = jumpOut
                     originalStartFrame = jumpModel
@@ -628,6 +632,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     cache: cache,
                     startModelFrame: originalStartFrame,
                     startOutputFrame: outputFrameCursor,
+                    generation: generation,
                     instResampler: instResampler,
                     vocalResampler: vocalResampler,
                     alreadyActive: reportedActive
@@ -943,6 +948,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             let orig = reader.readSequential(count: blockSize)
             guard orig.validCount > 0,
                   let inst = cache.read(fromFrame: modelCursor, frameCount: orig.validCount) else {
+                vocal_ring_buffer_set_seek_mute(ringBuffer, false)
                 break
             }
 
@@ -1334,40 +1340,83 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             }
 
             let expectedCount = 4 * spec.dimF * spec.dimT
-            switch outArray.dataType {
-            case .float32:
-                let outPtr = outArray.dataPointer.assumingMemoryBound(to: Float.self)
-                return proc.istftStereo(from: outPtr, nyquist: nil, compensate: spec.compensate)
-            case .float16:
-                if workspace.outputScratch.count != expectedCount {
-                    workspace.outputScratch = [Float](repeating: 0, count: expectedCount)
+            guard outArray.count >= expectedCount else { return nil }
+            let strides = outArray.strides.map(\.intValue)
+            let shape = outArray.shape.map(\.intValue)
+            let isContiguous4D: Bool = {
+                guard shape.count == 4, strides.count == 4,
+                      shape[0] == 1, shape[1] == 4, shape[2] == spec.dimF, shape[3] == spec.dimT else {
+                    return shape.reduce(1, *) == expectedCount && strides.last == 1
                 }
-                // Hardware-accelerated SIMD Float16 -> Float32 conversion via Accelerate vImage
-                workspace.outputScratch.withUnsafeMutableBufferPointer { dstBuf in
-                    var srcBuf = vImage_Buffer(
-                        data: outArray.dataPointer,
-                        height: 1,
-                        width: vImagePixelCount(expectedCount),
-                        rowBytes: expectedCount * MemoryLayout<UInt16>.size
-                    )
-                    var dstVImg = vImage_Buffer(
-                        data: dstBuf.baseAddress!,
-                        height: 1,
-                        width: vImagePixelCount(expectedCount),
-                        rowBytes: expectedCount * MemoryLayout<Float>.size
-                    )
-                    vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstVImg, 0)
+                return strides[3] == 1
+                    && strides[2] == spec.dimT
+                    && strides[1] == spec.dimF * spec.dimT
+            }()
+
+            if isContiguous4D {
+                switch outArray.dataType {
+                case .float32:
+                    return outArray.withUnsafeBytes { rawBuf in
+                        guard rawBuf.count >= expectedCount * MemoryLayout<Float>.stride,
+                              let base = rawBuf.baseAddress?.assumingMemoryBound(to: Float.self) else {
+                            return nil
+                        }
+                        return proc.istftStereo(from: base, nyquist: nil, compensate: spec.compensate)
+                    }
+                case .float16:
+                    if workspace.outputScratch.count != expectedCount {
+                        workspace.outputScratch = [Float](repeating: 0, count: expectedCount)
+                    }
+                    let ok: Bool = outArray.withUnsafeBytes { rawBuf in
+                        guard rawBuf.count >= expectedCount * MemoryLayout<UInt16>.size,
+                              let srcBase = rawBuf.baseAddress else { return false }
+                        workspace.outputScratch.withUnsafeMutableBufferPointer { dstBuf in
+                            guard let dstBase = dstBuf.baseAddress else { return }
+                            var srcBuf = vImage_Buffer(
+                                data: UnsafeMutableRawPointer(mutating: srcBase),
+                                height: 1,
+                                width: vImagePixelCount(expectedCount),
+                                rowBytes: expectedCount * MemoryLayout<UInt16>.size
+                            )
+                            var dstVImg = vImage_Buffer(
+                                data: dstBase,
+                                height: 1,
+                                width: vImagePixelCount(expectedCount),
+                                rowBytes: expectedCount * MemoryLayout<Float>.size
+                            )
+                            vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstVImg, 0)
+                        }
+                        return true
+                    }
+                    guard ok else { return nil }
+                    return proc.istftStereo(from: workspace.outputScratch, compensate: spec.compensate)
+                default:
+                    break
                 }
-                return proc.istftStereo(from: workspace.outputScratch, compensate: spec.compensate)
-            default:
-                if workspace.outputScratch.count != expectedCount {
-                    workspace.outputScratch = [Float](repeating: 0, count: expectedCount)
+            }
+
+            if workspace.outputScratch.count != expectedCount {
+                workspace.outputScratch = [Float](repeating: 0, count: expectedCount)
+            }
+            if shape.count == 4, strides.count == 4,
+               shape[1] == 4, shape[2] == spec.dimF, shape[3] == spec.dimT {
+                var dstIdx = 0
+                for c in 0..<4 {
+                    let cOff = c * strides[1]
+                    for f in 0..<spec.dimF {
+                        let cfOff = cOff + f * strides[2]
+                        for t in 0..<spec.dimT {
+                            workspace.outputScratch[dstIdx] = outArray[cfOff + t * strides[3]].floatValue
+                            dstIdx += 1
+                        }
+                    }
                 }
+            } else {
                 for i in 0..<expectedCount {
                     workspace.outputScratch[i] = outArray[i].floatValue
                 }
-                return proc.istftStereo(from: workspace.outputScratch, compensate: spec.compensate)
             }
+            return proc.istftStereo(from: workspace.outputScratch, compensate: spec.compensate)
         }
     }
 

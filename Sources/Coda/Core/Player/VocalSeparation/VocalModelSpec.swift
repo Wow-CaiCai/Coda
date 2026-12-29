@@ -114,11 +114,15 @@ struct VocalModelSpec: Codable, Equatable, Sendable {
         }
 
         let selectedOutputName: String
+        let outputConstraint: MLMultiArrayConstraint
         if let requested = manifest?.outputName,
-           outputs[requested]?.multiArrayConstraint != nil {
+           let constraint = outputs[requested]?.multiArrayConstraint {
             selectedOutputName = requested
-        } else if let found = outputs.first(where: { $0.value.multiArrayConstraint != nil }) {
+            outputConstraint = constraint
+        } else if let found = outputs.first(where: { $0.value.multiArrayConstraint != nil }),
+                  let constraint = found.value.multiArrayConstraint {
             selectedOutputName = found.key
+            outputConstraint = constraint
         } else {
             throw InspectionError.missingMultiArrayOutput
         }
@@ -126,6 +130,14 @@ struct VocalModelSpec: Codable, Equatable, Sendable {
         let rawShape = inputConstraint.shape.map(\.intValue)
         guard rawShape.count == 4, rawShape[0] == 1, rawShape[1] == 4, rawShape[2] > 0, rawShape[3] > 1 else {
             throw InspectionError.unsupportedInputShape(rawShape)
+        }
+        let outShape = outputConstraint.shape.map(\.intValue)
+        if !outShape.isEmpty {
+            let expectedTotal = rawShape.reduce(1, *)
+            let actualTotal = outShape.reduce(1, *)
+            guard outShape == rawShape || actualTotal == expectedTotal else {
+                throw InspectionError.invalidDSPParameters("模型输出形状 \(outShape) 与输入形状 \(rawShape) 不匹配")
+            }
         }
 
         let dimF = manifest?.dimF ?? rawShape[2]

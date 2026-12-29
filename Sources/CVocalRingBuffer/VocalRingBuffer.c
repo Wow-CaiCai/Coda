@@ -589,6 +589,16 @@ bool vocal_ring_buffer_process_interleaved(
             if (atomic_load_explicit(&rb->resetVersion, memory_order_acquire) == reqReset) {
                 atomic_store_explicit(&rb->readPos, r, memory_order_release);
             }
+        } else {
+            // Buffer is more than a full capacity behind (e.g. vocal slider stayed at 100% > 8s):
+            // drop stale buffered frames to unblock producer and signal it to jump ahead.
+            r += available;
+            bufferHeadFrame += (int64_t)available;
+            available = 0;
+            if (atomic_load_explicit(&rb->resetVersion, memory_order_acquire) == reqReset) {
+                atomic_store_explicit(&rb->readPos, r, memory_order_release);
+            }
+            atomic_store_explicit(&rb->underrunFlag, true, memory_order_release);
         }
     }
 

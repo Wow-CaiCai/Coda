@@ -177,6 +177,9 @@ final class VocalStemCache {
                 self.writtenRanges = [0..<hdr.writtenFrames]
             }
         } else {
+            // Unlink any previous incomplete inode before creating a fresh file so an
+            // outgoing pipeline finishing its last block cannot corrupt the new cache.
+            try? fm.removeItem(at: url)
             fm.createFile(atPath: url.path, contents: nil)
             var values = URLResourceValues()
             values.isExcludedFromBackup = true

@@ -118,8 +118,16 @@ final class VocalModelManager: ObservableObject {
         state = .ready(spec: spec, compiledURL: compiledURL)
     }
 
+    private var operationToken: UInt64 = 0
+
+    private func nextOperationToken() -> UInt64 {
+        operationToken &+= 1
+        return operationToken
+    }
+
     /// Cancels an in-flight download or import.
     func cancelOngoingOperation() {
+        operationToken &+= 1
         activeDownloadDelegate?.cancel()
         activeDownloadDelegate = nil
         activeTask?.cancel()
@@ -150,7 +158,8 @@ final class VocalModelManager: ObservableObject {
                 }
 
                 state = .extracting
-                let result = try await Task.detached(priority: .userInitiated) {
+                let opToken = nextOperationToken()
+                let detached = Task.detached(priority: .userInitiated) {
                     try Self.installModelSource(
                         at: pickedURL,
                         expectedSHA256: nil,
@@ -158,14 +167,19 @@ final class VocalModelManager: ObservableObject {
                         specURL: specURL,
                         onStage: { stage in
                             Task { @MainActor [weak self] in
-                                guard let self, !Task.isCancelled else { return }
+                                guard let self, self.operationToken == opToken else { return }
                                 self.state = stage
                             }
                         }
                     )
-                }.value
+                }
+                let result = try await withTaskCancellationHandler {
+                    try await detached.value
+                } onCancel: {
+                    detached.cancel()
+                }
 
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, operationToken == opToken else { return }
                 state = .ready(spec: result.spec, compiledURL: result.compiledURL)
                 SingModeController.shared.handleModelAvailabilityChanged()
             } catch is CancellationError {
@@ -220,7 +234,8 @@ final class VocalModelManager: ObservableObject {
                     state = .extracting
                 }
 
-                let result = try await Task.detached(priority: .userInitiated) {
+                let opToken = nextOperationToken()
+                let detached = Task.detached(priority: .userInitiated) {
                     try Self.installModelSource(
                         at: downloadedURL,
                         expectedSHA256: shaToCheck,
@@ -229,14 +244,19 @@ final class VocalModelManager: ObservableObject {
                         specURL: specURL,
                         onStage: { stage in
                             Task { @MainActor [weak self] in
-                                guard let self, !Task.isCancelled else { return }
+                                guard let self, self.operationToken == opToken else { return }
                                 self.state = stage
                             }
                         }
                     )
-                }.value
+                }
+                let result = try await withTaskCancellationHandler {
+                    try await detached.value
+                } onCancel: {
+                    detached.cancel()
+                }
 
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, operationToken == opToken else { return }
                 state = .ready(spec: result.spec, compiledURL: result.compiledURL)
                 SingModeController.shared.handleModelAvailabilityChanged()
             } catch is CancellationError {
@@ -366,6 +386,12 @@ final class VocalModelManager: ObservableObject {
             throw ModelError.modelNotFoundInPackage
         }
 
+        defer {
+            if !tempCompiledURL.path.hasPrefix(stagingDir.path) {
+                try? fm.removeItem(at: tempCompiledURL)
+            }
+        }
+
         try Task.checkCancellation()
 
         // Validate that the compiled model actually loads with .cpuAndNeuralEngine on this OS
@@ -379,11 +405,25 @@ final class VocalModelManager: ObservableObject {
             throw ModelError.incompatibleModel(error.localizedDescription)
         }
 
-        let versionFolder = sanitizePathComponent(manifest?.version ?? "v1")
+        let baseVersion = sanitizePathComponent(manifest?.version ?? "v1")
+        let versionFolder = "\(baseVersion)-\(UUID().uuidString.prefix(8))"
         let modelFileName = "UVRMDXNet.mlmodelc"
         let relativePath = "\(versionFolder)/\(modelFileName)"
 
-        // Prepare destination atomically: write into sibling version folder, then clean old versions.
+        // Inspect model spec BEFORE modifying rootDir so an invalid model never deletes the existing working model.
+        let compiledBytes = directorySize(at: tempCompiledURL)
+        let spec = try VocalModelSpec.inspect(
+            modelDescription: loadedModel.modelDescription,
+            manifest: manifest,
+            fallbackName: fallbackName,
+            modelRelativePath: relativePath,
+            installedSizeBytes: compiledBytes,
+            sha256: computedSHA
+        )
+
+        try Task.checkCancellation()
+
+        // Prepare destination atomically: write into unique version folder, commit spec.json, then clean old versions.
         try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
         var rootValues = URLResourceValues()
         rootValues.isExcludedFromBackup = true
@@ -392,9 +432,6 @@ final class VocalModelManager: ObservableObject {
 
         let versionDir = rootDir.appendingPathComponent(versionFolder, isDirectory: true)
         let finalModelURL = versionDir.appendingPathComponent(modelFileName, isDirectory: true)
-        if fm.fileExists(atPath: finalModelURL.path) {
-            try fm.removeItem(at: finalModelURL)
-        }
         try fm.createDirectory(at: versionDir, withIntermediateDirectories: true)
         try fm.copyItem(at: tempCompiledURL, to: finalModelURL)
 
@@ -403,21 +440,6 @@ final class VocalModelManager: ObservableObject {
         modelValues.isExcludedFromBackup = true
         var mutableFinal = finalModelURL
         try? mutableFinal.setResourceValues(modelValues)
-
-        // Remove temp compiled bundle if CoreML put it outside stagingDir
-        if !tempCompiledURL.path.hasPrefix(stagingDir.path) {
-            try? fm.removeItem(at: tempCompiledURL)
-        }
-
-        let installedBytes = directorySize(at: finalModelURL)
-        let spec = try VocalModelSpec.inspect(
-            modelDescription: loadedModel.modelDescription,
-            manifest: manifest,
-            fallbackName: fallbackName,
-            modelRelativePath: relativePath,
-            installedSizeBytes: installedBytes,
-            sha256: computedSHA
-        )
 
         let specData = try JSONEncoder().encode(spec)
         try specData.write(to: specURL, options: .atomic)

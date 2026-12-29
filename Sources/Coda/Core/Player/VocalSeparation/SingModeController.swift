@@ -26,6 +26,8 @@ private actor VocalModelStore {
         loadedModel = nil
         loadedURL = nil
         let previousTask = inflightTask
+        loadGeneration &+= 1
+        let gen = loadGeneration
         inflightURL = compiledURL
         let task = Task.detached(priority: .userInitiated) { () throws -> MLModel in
             _ = try? await previousTask?.value
@@ -38,7 +40,7 @@ private actor VocalModelStore {
         inflightTask = task
         do {
             let model = try await task.value
-            if inflightURL == compiledURL {
+            if loadGeneration == gen && inflightURL == compiledURL {
                 loadedURL = compiledURL
                 loadedModel = model
                 inflightTask = nil
@@ -46,7 +48,7 @@ private actor VocalModelStore {
             }
             return model
         } catch {
-            if inflightURL == compiledURL {
+            if loadGeneration == gen && inflightURL == compiledURL {
                 inflightTask = nil
                 inflightURL = nil
             }
@@ -54,10 +56,15 @@ private actor VocalModelStore {
         }
     }
 
+    private var loadGeneration: UInt64 = 0
+
     func evict(unlessMatching url: URL? = nil) {
         if let url, loadedURL == url { return }
+        loadGeneration &+= 1
         loadedModel = nil
         loadedURL = nil
+        inflightTask = nil
+        inflightURL = nil
     }
 }
 

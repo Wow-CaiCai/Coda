@@ -1112,7 +1112,7 @@ final class PlayerService: ObservableObject {
     /// ordinary failure path, which loads the song again without local copies.
     private func switchToLocalCopy(_ choice: PlaybackSourceChoice) async {
         guard !isSwitchingAudioQuality, let track = currentTrack else { return }
-        var generation = resolveGeneration
+        let generation = resolveGeneration
         isSwitchingAudioQuality = true
         defer { isSwitchingAudioQuality = false }
         var offlineLease: OfflinePlaybackLease?

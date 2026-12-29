@@ -609,7 +609,7 @@ final class LocalImportedMusic: ObservableObject {
     func remove(trackIDs: Set<Int>) {
         let targets = trackIDs.compactMap { entriesByID[$0] }
         guard !targets.isEmpty else { return }
-        scanToken &+= 1
+        scanToken = UUID()
         let fileURLsToDelete = targets.map(\.fileURL)
         let coverFilesToDelete = targets.compactMap { entry -> String? in
             cacheByPath[entry.relativePath]?.coverFileName
@@ -1130,7 +1130,7 @@ final class LocalImportedMusic: ObservableObject {
             entries.removeAll { $0.id == previousID }
         }
         cacheByPath[cached.relativePath] = cached
-        scanToken &+= 1
+        scanToken = UUID()
         entriesByID[updated.id] = updated
         if let idx = entries.firstIndex(where: { $0.id == updated.id }) {
             entries[idx] = updated

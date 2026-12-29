@@ -368,6 +368,8 @@ final class DownloadManager: ObservableObject {
                 }
             }
             for receipt in receipts { await handle(.finished(receipt)) }
+            let importing = Array(workers.values)
+            for worker in importing { await worker.task.value }
             try await persist()
             isReady = true
             errorMessage = nil

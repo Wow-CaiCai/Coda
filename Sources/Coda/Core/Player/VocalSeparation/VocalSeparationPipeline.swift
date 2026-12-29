@@ -753,6 +753,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     cache: cache,
                     startModelFrame: originalStartFrame,
                     startOutputFrame: outputFrameCursor,
+                    generation: generation,
                     instResampler: instResampler,
                     vocalResampler: vocalResampler,
                     alreadyActive: reportedActive
@@ -775,6 +776,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                         cache: cache,
                         startModelFrame: originalStartFrame,
                         startOutputFrame: outputFrameCursor,
+                        generation: generation,
                         instResampler: instResampler,
                         vocalResampler: vocalResampler,
                         alreadyActive: reportedActive

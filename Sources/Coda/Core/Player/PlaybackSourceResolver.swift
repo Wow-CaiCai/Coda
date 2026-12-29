@@ -360,7 +360,7 @@ enum PlaybackSourceResolver {
         var official = answered ?? Official()
         var officialURL = official.data?.url.flatMap { track.playbackURL($0) }
         var officialFullStream = officialURL != nil && official.data?.freeTrialInfo == nil
-        var officialQuality = officialFullStream
+        let officialQuality = officialFullStream
             ? (official.data?.resolvedAudioQuality?.rawValue ?? official.data?.level).flatMap(AudioQuality.init(rawValue:))
             : nil
         if asksOwnFirst {

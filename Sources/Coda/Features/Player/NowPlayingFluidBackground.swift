@@ -518,7 +518,7 @@ actor ArtworkFlowTextureCache {
     #if os(macOS)
     private nonisolated(unsafe) var memoryPressureSource: DispatchSourceMemoryPressure?
 
-    private init() {
+    init() {
         let source = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical],
             queue: .global(qos: .utility)

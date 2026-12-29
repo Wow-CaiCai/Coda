@@ -221,7 +221,7 @@ final class SingModeController: ObservableObject {
     /// Logarithmic perceptual dB mapping from slider `[0.0, 1.0]` to linear gain.
     /// - `0.0` -> `-26.0 dB` (~0.0501, retains faint vocal bed so mix never feels hollow)
     /// - `1.0` -> `0.0 dB` (`1.0`, triggers 100% lossless original bypass in C mixer)
-    static func linearGain(forSliderValue value: Double) -> Float {
+    nonisolated static func linearGain(forSliderValue value: Double) -> Float {
         let clamped = min(max(value, 0), 1)
         if clamped >= 0.999 { return 1.0 }
         let dB = -26.0 + 26.0 * clamped

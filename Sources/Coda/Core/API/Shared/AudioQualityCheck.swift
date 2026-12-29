@@ -84,12 +84,6 @@ enum AudioQualityCheck {
         return mp3 || adts ? (lossyTier(bitrate: bitrate) ?? .standard) : nil
     }
 
-    static func localLevel(url: URL, reported: String?) -> String? {
-        guard let reported, let tier = AudioQuality(rawValue: reported),
-              [.lossless, .hires].contains(tier) else { return reported }
-        return localTier(url: url, bitrate: nil, fallback: tier)?.rawValue ?? reported
-    }
-
     static func localLevelAsync(url: URL, reported: String?) async -> String? {
         guard let reported, let tier = AudioQuality(rawValue: reported),
               [.lossless, .hires].contains(tier) else { return reported }

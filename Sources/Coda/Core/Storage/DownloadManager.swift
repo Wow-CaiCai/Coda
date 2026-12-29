@@ -1476,10 +1476,6 @@ final class DownloadManager: ObservableObject {
         completion()
     }
 
-    func cachedAudioInfo(for track: Track) async -> CachedAudioInfo? {
-        await cachedAudioInfos(for: track).first
-    }
-
     func cachedAudioInfos(for track: Track) async -> [CachedAudioInfo] {
         guard SettingsManager.shared.enableAudioCache,
               let entries = try? await AudioCache.shared.cachedEntries(for: track),

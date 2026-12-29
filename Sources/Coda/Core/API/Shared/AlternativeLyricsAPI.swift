@@ -75,13 +75,6 @@ struct LyricsSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable
             .filter { settings.isLyricsSourceEnabled($0) }
     }
 
-    /// Menu items for the lyrics source picker: automatic, active providers, and any extra source currently selected.
-    @MainActor
-    static func menuSources(including extra: [Self] = []) -> [Self] {
-        let grouped = orderedMenuSources(including: extra)
-        return [.automatic] + grouped.enabled + grouped.disabled
-    }
-
     /// Active providers ordered by user preference, partitioned into sources enabled
     /// for automatic selection and sources disabled for automatic selection (still
     /// available for manual picking).

@@ -1137,49 +1137,15 @@ final class PlayerService: ObservableObject {
             return
         }
         let reported = offlineLease?.descriptor.identity.quality ?? cached?.entry.metadata.servedQuality
-        let verifiedLevel = await AudioQualityCheck.localLevelAsync(url: url, reported: reported)
-        guard generation == resolveGeneration, currentTrack?.id == track.id else {
-            if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
-            if let cached { releaseAudioCacheLease(cached.lease) }
-            return
-        }
-        // The load still in flight is superseded by the chosen file.
-        if !engine.hasCurrentItem || isBuffering {
-            resolveGeneration &+= 1
-            generation = resolveGeneration
-        }
-        let position = livePlaybackTime
-        progress = position
-        servedQishuiQualityOption = nil
-        isTrial = false
-        servedQuality = verifiedLevel
-        if let cached {
-            applyCachedSourceMetadata(cached.entry, for: track)
-        } else {
-            pinnedSource = nil
-            currentExternalSourceID = nil
-            externalSource = nil
-            pinnedSource = nil
-            externalQualityTitle = nil
-            externalBitrate = nil
-            reportingBitrate = nil
-        }
-        AudioSpectrum.shared.beginPreparing()
-        let loaded = await installResolvedAsset(AVURLAsset(url: url), for: track, generation: generation,
-                                                durationMS: offlineLease.map { Int($0.descriptor.duration * 1000) },
-                                                cacheLease: cached?.lease, offlineLease: offlineLease,
-                                                resumeAt: position)
-        guard generation == resolveGeneration, currentTrack?.id == track.id, case .loaded = loaded else { return }
-        if let resolved = servedQuality.flatMap(AudioQuality.init(rawValue:)) {
-            trackQualityOverride = (track.id, resolved)
-        }
-        scheduleLyricsResync()
-        persistState()
-        let quality = servedQuality.flatMap(AudioQuality.init(rawValue:))
-            .map { AudioQualityOption.unifiedTitle(quality: $0) } ?? String(localized: "未知音质")
-        ToastCenter.shared.show(offlineLease != nil
-            ? String(localized: "已切换到已下载的文件（\(quality)）")
-            : String(localized: "已切换到已缓存的文件（\(quality)）"))
+        await installLocalPlaybackCopy(
+            url: url,
+            reported: reported,
+            fallbackQuality: nil,
+            offlineLease: offlineLease,
+            cached: cached,
+            for: track,
+            generation: generation
+        )
     }
 
     /// Moves the current song onto a specific locally downloaded or cached quality
@@ -1204,19 +1170,42 @@ final class PlayerService: ObservableObject {
             cached = (entry, await AudioCache.shared.retain(entry))
         }
         guard let url = offlineLease?.url ?? cached?.entry.fileURL else { return false }
-        var generation = resolveGeneration
+        let generation = resolveGeneration
         guard currentTrack?.id == track.id else {
             if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
             if let cached { releaseAudioCacheLease(cached.lease) }
             return true
         }
         let reported = offlineLease?.descriptor.identity.quality ?? cached?.entry.metadata.servedQuality
+        await installLocalPlaybackCopy(
+            url: url,
+            reported: reported,
+            fallbackQuality: quality,
+            offlineLease: offlineLease,
+            cached: cached,
+            for: track,
+            generation: generation
+        )
+        return true
+    }
+
+    private func installLocalPlaybackCopy(
+        url: URL,
+        reported: String?,
+        fallbackQuality: AudioQuality?,
+        offlineLease: OfflinePlaybackLease?,
+        cached: (entry: AudioCacheEntry, lease: UUID)?,
+        for track: Track,
+        generation initialGeneration: Int
+    ) async {
+        var generation = initialGeneration
         let verifiedLevel = await AudioQualityCheck.localLevelAsync(url: url, reported: reported)
         guard generation == resolveGeneration, currentTrack?.id == track.id else {
             if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
             if let cached { releaseAudioCacheLease(cached.lease) }
-            return true
+            return
         }
+        // The load still in flight is superseded by the chosen file.
         if !engine.hasCurrentItem || isBuffering {
             resolveGeneration &+= 1
             generation = resolveGeneration
@@ -1232,7 +1221,6 @@ final class PlayerService: ObservableObject {
             pinnedSource = nil
             currentExternalSourceID = nil
             externalSource = nil
-            pinnedSource = nil
             externalQualityTitle = nil
             externalBitrate = nil
             reportingBitrate = nil
@@ -1242,17 +1230,19 @@ final class PlayerService: ObservableObject {
                                                 durationMS: offlineLease.map { Int($0.descriptor.duration * 1000) },
                                                 cacheLease: cached?.lease, offlineLease: offlineLease,
                                                 resumeAt: position)
-        guard generation == resolveGeneration, currentTrack?.id == track.id, case .loaded = loaded else { return true }
-        let resolvedOverride = servedQuality.flatMap(AudioQuality.init(rawValue:)) ?? quality
-        trackQualityOverride = (track.id, resolvedOverride)
+        guard generation == resolveGeneration, currentTrack?.id == track.id, case .loaded = loaded else { return }
+        if let resolved = servedQuality.flatMap(AudioQuality.init(rawValue:)) ?? fallbackQuality {
+            trackQualityOverride = (track.id, resolved)
+        }
         scheduleLyricsResync()
         persistState()
         let qualityName = servedQuality.flatMap(AudioQuality.init(rawValue:))
-            .map { AudioQualityOption.unifiedTitle(quality: $0) } ?? quality.displayName
+            .map { AudioQualityOption.unifiedTitle(quality: $0) }
+            ?? fallbackQuality?.displayName
+            ?? String(localized: "未知音质")
         ToastCenter.shared.show(offlineLease != nil
             ? String(localized: "已切换到已下载的文件（\(qualityName)）")
             : String(localized: "已切换到已缓存的文件（\(qualityName)）"))
-        return true
     }
 
     /// The source and tier a switch asks, when it is not the platform's own

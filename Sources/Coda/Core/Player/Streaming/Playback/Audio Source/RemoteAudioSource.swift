@@ -69,7 +69,6 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private let mp4Restructure: RemoteMp4Restructure
-    private var mp4RequiredRestructure = false
 
     public let underlyingQueue: DispatchQueue
     let streamOperationQueue: OperationQueue

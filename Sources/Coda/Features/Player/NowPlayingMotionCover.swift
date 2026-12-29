@@ -19,16 +19,6 @@ struct MotionCover: Equatable {
             base: Color(.sRGB, red: dark.red, green: dark.green, blue: dark.blue, opacity: 1)
         )
     }
-
-    /// Scales the colour down to a relative luminance of 0.16, where white
-    /// text keeps a contrast of 5:1. Darker colours stay as they are.
-    static func readable(_ rgb: [Double]) -> Color {
-        guard rgb.count >= 3 else { return .black }
-        let dark = ArtworkBottomEdgeSampler.readableDarkRGB(
-            .init(red: rgb[0], green: rgb[1], blue: rgb[2])
-        )
-        return Color(.sRGB, red: dark.red, green: dark.green, blue: dark.blue, opacity: 1)
-    }
 }
 
 /// The motion cover of the song that is playing: nil until it is matched and

@@ -31,8 +31,6 @@ struct AlbumDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.replaceDestination) private var replaceDestination
 
-    private var isCompact: Bool { phoneLayout.isEnabled }
-
     var phoneLayout = PhonePageLayout()
     private var usesPlaylistStyle: Bool { phoneLayout.isEnabled }
     #if os(iOS)

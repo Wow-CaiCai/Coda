@@ -104,6 +104,12 @@ struct AudioCacheRecording: Codable, Hashable, Sendable {
             return score
         }
         // Symmetric alias check when the cached entry's alias matches the target's title.
+        // Require the primary title's version tags (e.g. Live / Instrumental / Remix) to match
+        // so an untagged translated alias never bypasses version filtering.
+        let candidateVersions = RecordingTitle(title).versions
+        guard candidateVersions == target.title.versions else {
+            return nil
+        }
         for alias in aliases where !alias.isEmpty {
             if let score = RecordingMatcher.score(
                 title: alias,

@@ -609,6 +609,7 @@ final class LocalImportedMusic: ObservableObject {
     func remove(trackIDs: Set<Int>) {
         let targets = trackIDs.compactMap { entriesByID[$0] }
         guard !targets.isEmpty else { return }
+        scanToken &+= 1
         let fileURLsToDelete = targets.map(\.fileURL)
         let coverFilesToDelete = targets.compactMap { entry -> String? in
             cacheByPath[entry.relativePath]?.coverFileName
@@ -939,11 +940,18 @@ final class LocalImportedMusic: ObservableObject {
 
             let result = await Task.detached(priority: .userInitiated) { () -> RenameResult in
                 let fm = FileManager.default
-                guard !fm.fileExists(atPath: newURL.path) else {
+                let isCaseOnlyRename = oldURL.standardizedFileURL.path.caseInsensitiveCompare(newURL.standardizedFileURL.path) == .orderedSame
+                guard isCaseOnlyRename || !fm.fileExists(atPath: newURL.path) else {
                     return .alreadyExists
                 }
                 do {
-                    try fm.moveItem(at: oldURL, to: newURL)
+                    if isCaseOnlyRename {
+                        let tempURL = oldURL.deletingLastPathComponent().appendingPathComponent(".rename-\(UUID().uuidString).\(ext)")
+                        try fm.moveItem(at: oldURL, to: tempURL)
+                        try fm.moveItem(at: tempURL, to: newURL)
+                    } else {
+                        try fm.moveItem(at: oldURL, to: newURL)
+                    }
                 } catch {
                     return .failed(error.localizedDescription)
                 }
@@ -954,13 +962,13 @@ final class LocalImportedMusic: ObservableObject {
                 for sideExt in ["lrc"] + Self.imageExtensions {
                     let oldSide = oldBase.appendingPathExtension(sideExt)
                     let newSide = newBase.appendingPathExtension(sideExt)
-                    if fm.fileExists(atPath: oldSide.path), !fm.fileExists(atPath: newSide.path) {
+                    if fm.fileExists(atPath: oldSide.path), isCaseOnlyRename || !fm.fileExists(atPath: newSide.path) {
                         try? fm.moveItem(at: oldSide, to: newSide)
                     }
                 }
 
                 let root = Self.scanRootDirectory ?? newURL.deletingLastPathComponent()
-                let newRelativePath = Self.relativePath(of: newURL, under: root.standardizedFileURL.path)
+                let newRelativePath = Self.relativePath(of: newURL, under: root.standardizedFileURL.resolvingSymlinksInPath().path)
                 let newID = Self.stableLocalID(for: newRelativePath)
 
                 var newCoverFileName = oldCached?.coverFileName
@@ -1122,6 +1130,7 @@ final class LocalImportedMusic: ObservableObject {
             entries.removeAll { $0.id == previousID }
         }
         cacheByPath[cached.relativePath] = cached
+        scanToken &+= 1
         entriesByID[updated.id] = updated
         if let idx = entries.firstIndex(where: { $0.id == updated.id }) {
             entries[idx] = updated
@@ -1135,7 +1144,7 @@ final class LocalImportedMusic: ObservableObject {
     }
 
     private nonisolated static func relativePath(of url: URL, under rootPath: String) -> String {
-        let standardized = url.standardizedFileURL.path
+        let standardized = url.standardizedFileURL.resolvingSymlinksInPath().path
         return standardized.hasPrefix(rootPath + "/")
             ? String(standardized.dropFirst(rootPath.count + 1))
             : url.lastPathComponent
@@ -1156,9 +1165,10 @@ final class LocalImportedMusic: ObservableObject {
     }
 
     private nonisolated static func saveCover(_ artworkData: Data?, for id: Int, replacing oldFileName: String? = nil) -> String? {
-        guard let artworkData, !artworkData.isEmpty else { return nil }
-        let stamp = Int(Date().timeIntervalSince1970)
-        let fileName = "local-\(abs(id))-\(stamp).jpg"
+        guard let artworkData, !artworkData.isEmpty, artworkData.count <= 10 * 1024 * 1024 else { return nil }
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        let suffix = UUID().uuidString.prefix(6)
+        let fileName = "local-\(abs(id))-\(stamp)-\(suffix).jpg"
         let dest = coversDirectory.appendingPathComponent(fileName)
         do {
             try FileManager.default.createDirectory(at: coversDirectory, withIntermediateDirectories: true)
@@ -1543,7 +1553,7 @@ final class LocalImportedMusic: ObservableObject {
         cache: [String: CachedIndexEntry]
     ) async -> ScanResult {
         let fm = FileManager.default
-        let root = documents.standardizedFileURL
+        let root = documents.standardizedFileURL.resolvingSymlinksInPath()
         let rootPath = root.path
         let keys: [URLResourceKey] = [.isRegularFileKey, .isHiddenKey, .fileSizeKey, .contentModificationDateKey]
         guard let enumerator = fm.enumerator(
@@ -1556,12 +1566,13 @@ final class LocalImportedMusic: ObservableObject {
 
         var discovered: [(url: URL, relativePath: String, size: Int64, modifiedAt: Date)] = []
         while let item = enumerator.nextObject() as? URL {
+            if Task.isCancelled { return ScanResult(entries: [], cache: cache, cacheChanged: false) }
             let ext = item.pathExtension.lowercased()
             guard audioExtensions.contains(ext) else { continue }
             guard let values = try? item.resourceValues(forKeys: Set(keys)),
                   values.isRegularFile == true,
                   values.isHidden != true else { continue }
-            let standardized = item.standardizedFileURL.path
+            let standardized = item.standardizedFileURL.resolvingSymlinksInPath().path
             guard !managedPaths.contains(standardized) else { continue }
             let rel = relativePath(of: item, under: rootPath)
             let size = Int64(values.fileSize ?? 0)
@@ -1574,6 +1585,7 @@ final class LocalImportedMusic: ObservableObject {
         var entries: [Entry] = []
 
         for file in discovered {
+            if Task.isCancelled { return ScanResult(entries: [], cache: cache, cacheChanged: false) }
             let modStamp = floor(file.modifiedAt.timeIntervalSince1970)
             if let cached = cache[file.relativePath],
                cached.byteCount == file.size,

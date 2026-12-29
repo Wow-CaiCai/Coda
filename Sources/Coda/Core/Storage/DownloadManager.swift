@@ -956,19 +956,34 @@ final class DownloadManager: ObservableObject {
             publish()
             try? await persist()
             guard current(job) else { transport.acknowledge(receipt); return }
-            do {
-                let tagMetadata = checksCustomSource ? await prepareTagMetadata(for: job.track, jobID: job.id) : nil
-                try await store.importDownload(
-                    at: transport.inbox.appendingPathComponent(receipt.fileName),
-                    descriptor: descriptor,
-                    name: Self.fileName(for: job.track),
-                    tagMetadata: tagMetadata
-                )
-                if current(job) { await complete(job: job, descriptor: descriptor) }
-                else { try? await store.remove(id: descriptor.identity.id) }
-            } catch { await fail(job: job, error: error) }
-            transport.acknowledge(receipt)
-            await store.releaseDownloadReservation(token: receipt.token)
+            let inboxURL = transport.inbox.appendingPathComponent(receipt.fileName)
+            let shouldTag = checksCustomSource
+            let importAttempt = job.attempt
+            let importTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.workers[job.id]?.attempt == importAttempt {
+                        self.workers[job.id] = nil
+                    }
+                    self.transport.acknowledge(receipt)
+                    Task { await self.store.releaseDownloadReservation(token: receipt.token) }
+                }
+                do {
+                    let tagMetadata = shouldTag ? await self.prepareTagMetadata(for: job.track, jobID: job.id) : nil
+                    guard self.current(job) else { return }
+                    try await self.store.importDownload(
+                        at: inboxURL,
+                        descriptor: descriptor,
+                        name: Self.fileName(for: job.track),
+                        tagMetadata: tagMetadata
+                    )
+                    if self.current(job) { await self.complete(job: job, descriptor: descriptor) }
+                    else { try? await self.store.remove(id: descriptor.identity.id) }
+                } catch { await self.fail(job: job, error: error) }
+            }
+            if let attempt = importAttempt {
+                workers[job.id] = (attempt: attempt, task: importTask)
+            }
         case let .failed(token, domain, code, resumeData):
             guard let i = index(token: token), ![.complete, .paused, .cancelled].contains(catalog.jobs[i].status) else { return }
             let job = catalog.jobs[i]
@@ -1301,7 +1316,7 @@ final class DownloadManager: ObservableObject {
                     let url = name.hasPrefix("/")
                         ? URL(fileURLWithPath: name)
                         : publicDir.appendingPathComponent(name)
-                    managedPaths.insert(url.standardizedFileURL.path)
+                    managedPaths.insert(url.standardizedFileURL.resolvingSymlinksInPath().path)
                 }
             }
         }
@@ -1560,37 +1575,54 @@ final class DownloadManager: ObservableObject {
         struct PreparedCachedItem {
             let track: Track
             let cached: CachedAudioInfo
+            let payload: PreparedCachedPayload
             let job: DownloadJob
             let createdFreshJob: Bool
             let cacheEntry: AudioCacheEntry
             let leaseID: UUID
         }
 
-        // 1. Inspect cached entries for all eligible tracks.
-        var inspected: [(track: Track, cached: CachedAudioInfo, cacheEntry: AudioCacheEntry, leaseID: UUID)] = []
+        // 1. Inspect and validate cached entries before touching any existing download job.
+        var validated: [(track: Track, cached: CachedAudioInfo, payload: PreparedCachedPayload, cacheEntry: AudioCacheEntry, leaseID: UUID)] = []
         var failed = 0
         for track in eligible {
             guard let retained = await retainCachedEntry(for: track, quality: nil) else {
                 failed += 1
                 continue
             }
-            inspected.append((track, retained.info, retained.entry, retained.leaseID))
+            if catalog.jobs.contains(where: { $0.track.id == track.id && $0.quality == retained.info.quality.rawValue && $0.status == .complete }) {
+                try? await AudioCache.shared.release(retained.leaseID)
+                skipped += 1
+                continue
+            }
+            switch await prepareCachedImportPayload(track: track, cached: retained.info) {
+            case .prepared(let payload):
+                validated.append((track, retained.info, payload, retained.entry, retained.leaseID))
+            case .validationFailed, .failed:
+                try? await AudioCache.shared.release(retained.leaseID)
+                failed += 1
+            }
         }
 
-        guard !inspected.isEmpty else {
-            ToastCenter.shared.show(String(localized: "缓存转本地失败，请重试"))
+        guard !validated.isEmpty else {
+            if skipped > 0 && failed == 0 {
+                ToastCenter.shared.show(String(localized: "缓存歌曲均已转存到本地"))
+            } else {
+                ToastCenter.shared.show(String(localized: "缓存转本地失败，请重试"))
+            }
             return (0, skipped, failed)
         }
 
         // 2. Submit all download jobs together in one batch before starting imports.
         var prepared: [PreparedCachedItem] = []
         var tokensToRelease: [String] = []
-        for item in inspected {
+        for item in validated {
             let (job, createdFreshJob, oldToken) = upsertVerifyingCachedJob(for: item.track, cached: item.cached)
             if let oldToken { tokensToRelease.append(oldToken) }
             prepared.append(PreparedCachedItem(
                 track: item.track,
                 cached: item.cached,
+                payload: item.payload,
                 job: job,
                 createdFreshJob: createdFreshJob,
                 cacheEntry: item.cacheEntry,
@@ -1617,9 +1649,9 @@ final class DownloadManager: ObservableObject {
                 let item = prepared[nextIndex]
                 nextIndex += 1
                 group.addTask { @MainActor in
-                    let result = await self.importPreparedCachedJob(
+                    let result = await self.commitPreparedCachedJob(
                         track: item.track,
-                        cached: item.cached,
+                        payload: item.payload,
                         job: item.job,
                         createdFreshJob: item.createdFreshJob
                     )
@@ -1889,6 +1921,18 @@ final class DownloadManager: ObservableObject {
                 let leaseID = retained.leaseID
                 Task { try? await AudioCache.shared.release(leaseID) }
             }
+        }
+
+        // Never overwrite an already-completed download of the same track & quality.
+        if catalog.jobs.contains(where: {
+            $0.track.id == track.id && $0.quality == retained.info.quality.rawValue && $0.status == .complete
+        }) {
+            try? await AudioCache.shared.remove(retained.entry)
+            try? await AudioCache.shared.release(retained.leaseID)
+            leaseReleased = true
+            await refreshCachedTracks()
+            if notifyToast { ToastCenter.shared.show(String(localized: "该音质已下载到本地")) }
+            return true
         }
 
         // Validate and stage the cached copy before touching any existing download job,

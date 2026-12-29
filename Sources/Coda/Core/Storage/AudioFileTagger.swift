@@ -334,6 +334,8 @@ enum AudioFileTagger {
         }
         if let artwork {
             appendID3APICFrame(artwork: artwork, to: &frames)
+        } else if audioOffset > 10, let existingAPIC = extractLeadingID3APICFrame(in: reader, audioOffset: audioOffset) {
+            frames.append(existingAPIC)
         }
         guard !frames.isEmpty else { throw OfflineAudioError.invalidResource }
 
@@ -355,6 +357,53 @@ enum AudioFileTagger {
         try writer.write(contentsOf: frames)
         try writer.write(contentsOf: Data(count: paddingCount))
         try copyStream(from: reader, startOffset: audioOffset, endOffset: fileEnd, to: writer)
+        try writer.synchronize()
+    }
+
+    /// Preserves an existing ID3v2.3/v2.4 `APIC` frame when rewriting MP3 tags without new artwork.
+    private static func extractLeadingID3APICFrame(in reader: FileHandle, audioOffset: UInt64) -> Data? {
+        guard audioOffset > 10, audioOffset <= 24 * 1024 * 1024 else { return nil }
+        try? reader.seek(toOffset: 0)
+        guard let tagData = try? reader.read(upToCount: Int(audioOffset)), tagData.count >= 10 else { return nil }
+        let bytes = [UInt8](tagData)
+        guard bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 else { return nil }
+        let version = bytes[3]
+        guard version == 3 || version == 4 else { return nil }
+        let flags = bytes[5]
+        var cursor = 10
+        if (flags & 0x40) != 0, cursor + 4 <= bytes.count {
+            let extSize = version == 4
+                ? Int(bytes[cursor] & 0x7F) << 21 | Int(bytes[cursor + 1] & 0x7F) << 14 | Int(bytes[cursor + 2] & 0x7F) << 7 | Int(bytes[cursor + 3] & 0x7F)
+                : Int(bytes[cursor]) << 24 | Int(bytes[cursor + 1]) << 16 | Int(bytes[cursor + 2]) << 8 | Int(bytes[cursor + 3])
+            cursor += (version == 4 ? extSize : extSize + 4)
+        }
+        while cursor + 10 <= bytes.count {
+            if bytes[cursor] == 0 { break }
+            let frameSize: Int
+            if version == 4 {
+                frameSize = Int(bytes[cursor + 4] & 0x7F) << 21
+                    | Int(bytes[cursor + 5] & 0x7F) << 14
+                    | Int(bytes[cursor + 6] & 0x7F) << 7
+                    | Int(bytes[cursor + 7] & 0x7F)
+            } else {
+                frameSize = Int(bytes[cursor + 4]) << 24
+                    | Int(bytes[cursor + 5]) << 16
+                    | Int(bytes[cursor + 6]) << 8
+                    | Int(bytes[cursor + 7])
+            }
+            guard frameSize > 0, cursor + 10 + frameSize <= bytes.count else { break }
+            if bytes[cursor] == 0x41, bytes[cursor + 1] == 0x50, bytes[cursor + 2] == 0x49, bytes[cursor + 3] == 0x43 {
+                // Re-encode frame header as ID3v2.3 non-synchsafe size
+                var out = Data([0x41, 0x50, 0x49, 0x43])
+                var sizeBE = UInt32(frameSize).bigEndian
+                withUnsafeBytes(of: &sizeBE) { out.append(contentsOf: $0) }
+                out.append(contentsOf: [0x00, 0x00])
+                out.append(contentsOf: bytes[(cursor + 10)..<(cursor + 10 + frameSize)])
+                return out
+            }
+            cursor += 10 + frameSize
+        }
+        return nil
     }
 
     private static func appendID3TextFrame(id: String, value: String, to buffer: inout Data) {
@@ -618,6 +667,10 @@ enum AudioFileTagger {
                 cover.value = artwork.data as NSData
                 cover.dataType = (artwork.isPNG ? kCMMetadataBaseDataType_PNG : kCMMetadataBaseDataType_JPEG) as String
                 items.append(cover)
+            } else if let existingItems = try? await asset.load(.metadata) {
+                for existing in existingItems where existing.identifier == .iTunesMetadataCoverArt || existing.commonKey == .commonKeyArtwork {
+                    items.append(existing)
+                }
             }
         }
 

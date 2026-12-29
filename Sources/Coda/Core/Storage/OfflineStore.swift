@@ -137,7 +137,7 @@ actor OfflineStore {
             // and this copy has to wait for that.
             guard existing.state != .deleting else { throw OfflineAudioError.busy }
             if existing.state == .complete {
-                if !existing.isTagged, let tagMetadata, tagMetadata.hasAnyMetadata {
+                if !existing.isTagged, !leases.values.contains(id), let tagMetadata, tagMetadata.hasAnyMetadata {
                     let target = audioURL(existing)
                     let taggedByteCount = await AudioFileTagger.embedIfSupported(
                         at: target,
@@ -315,6 +315,7 @@ actor OfflineStore {
     /// Completed assets are checked lazily here, so a file edited or truncated
     /// behind the app's back never plays; a full library rehash is unnecessary.
     private func availableRecord(_ candidate: OfflineAudioRecord, database db: OfflineAudioDatabase) throws -> OfflineAudioRecord? {
+        if importing.contains(candidate.id) { return candidate }
         var record = candidate
         let url = audioURL(record)
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])

@@ -280,6 +280,7 @@ public class RemoteAudioSource: AudioStreamSource {
             // serve already-cached bytes directly from local disk instead of re-fetching
             // the whole file over HTTP.
             if qmcDecryptor == nil, qishuiSourceURL == nil, parsedHeaderOutput != nil,
+               !(parsedHeaderOutput?.isMp4 == true && !mp4Restructure.dataOptimized),
                let reader = networkingClient.cachedChunkReader,
                let slice = reader(0, 262_144) {
                 streamOperationQueue.isSuspended = false
@@ -323,6 +324,7 @@ public class RemoteAudioSource: AudioStreamSource {
                let nextSlice = reader(nextOffset, 262_144) {
                 self.pumpCachedChunk(at: nextOffset, slice: nextSlice, generation: generation)
             } else {
+                if nextOffset > 0 { self.supportsSeek = true }
                 self.doPerfomOpen(seek: Int(nextOffset), generation: generation)
             }
         }

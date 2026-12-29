@@ -167,16 +167,16 @@ final class StreamingAudioCacheWriter {
     }
 
     private static func fileExtension(url: URL, contentType: String?, partialFileURL: URL) -> String {
+        if let header = try? WholeFileDownload.audioHeader(of: partialFileURL),
+           let sniffed = WholeFileDownload.fileExtension(header: header) {
+            return sniffed
+        }
         if CachingAudioResourceLoader.resourceContentType(for: url.pathExtension) != nil {
             return url.pathExtension.lowercased()
         }
         if let fromContentType = CachingAudioResourceLoader.fileExtension(
             for: URL(fileURLWithPath: "/audio"), contentType: contentType) {
             return fromContentType
-        }
-        if let header = try? WholeFileDownload.audioHeader(of: partialFileURL),
-           let sniffed = WholeFileDownload.fileExtension(header: header) {
-            return sniffed
         }
         return "audio"
     }
@@ -211,8 +211,6 @@ final class StreamingAudioCacheWriter {
             }
             return
         }
-        let initialSnapshot = leadingOnly ? file.leadingMissingRangesSnapshot() : file.missingRangesSnapshot()
-        guard initialSnapshot != nil else { return }
         fillLeadingOnly = leadingOnly
         fillGeneration &+= 1
         let generation = fillGeneration
@@ -237,9 +235,10 @@ final class StreamingAudioCacheWriter {
                 }
             }
             let chunkSize: Int64 = 2 * 1024 * 1024
+            let maxFullFallbackBytes: Int64 = 8 * 1024 * 1024
             do {
                 while let isLeadingOnly = self?.fillLeadingOnly,
-                      let snapshot = (isLeadingOnly ? file.leadingMissingRangesSnapshot() : file.missingRangesSnapshot()),
+                      let snapshot = await (isLeadingOnly ? file.leadingMissingRangesSnapshotAsync() : file.missingRangesSnapshotAsync()),
                       let missing = snapshot.ranges.first {
                     try Task.checkCancellation()
                     let cursor = missing.lowerBound
@@ -247,13 +246,16 @@ final class StreamingAudioCacheWriter {
                     var request = URLRequest(url: targetURL, timeoutInterval: 30)
                     request.cachePolicy = .reloadIgnoringLocalCacheData
                     request.setValue("bytes=\(cursor)-\(end - 1)", forHTTPHeaderField: "Range")
+                    if let validator = snapshot.validator, !validator.isEmpty {
+                        request.setValue(validator, forHTTPHeaderField: "If-Range")
+                    }
                     request.setValue("*/*", forHTTPHeaderField: "Accept")
                     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
                     request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
                     for (field, value) in downloadHeaders {
                         request.setValue(value, forHTTPHeaderField: field)
                     }
-                    let (data, response) = try await Self.backfillSession.data(for: request)
+                    let (bytes, response) = try await Self.backfillSession.bytes(for: request)
                     try Task.checkCancellation()
                     guard let http = response as? HTTPURLResponse else {
                         throw URLError(.badServerResponse)
@@ -262,14 +264,38 @@ final class StreamingAudioCacheWriter {
                         self?.rangeRequestsUnsupported = true
                         return
                     }
+                    if let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !encoding.isEmpty, encoding != "identity" {
+                        throw URLError(.cannotDecodeContentData)
+                    }
+                    let responseValidator = http.value(forHTTPHeaderField: "ETag")
+                        ?? http.value(forHTTPHeaderField: "Last-Modified")
+                        ?? snapshot.validator
+                    if let expectedValidator = snapshot.validator,
+                       let actualValidator = http.value(forHTTPHeaderField: "ETag") ?? http.value(forHTTPHeaderField: "Last-Modified"),
+                       actualValidator != expectedValidator {
+                        throw URLError(.resourceUnavailable)
+                    }
                     if http.statusCode == 206 {
-                        guard !data.isEmpty,
-                              let range = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
+                        guard let range = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
                               range.total == snapshot.totalLength,
                               range.start == cursor,
                               range.last >= range.start,
-                              range.last < snapshot.totalLength,
-                              Int64(data.count) == range.last - range.start + 1 else {
+                              range.last < snapshot.totalLength else {
+                            throw URLError(.badServerResponse)
+                        }
+                        let expectedBytes = Int(range.last - range.start + 1)
+                        guard expectedBytes > 0, Int64(expectedBytes) <= chunkSize else {
+                            throw URLError(.badServerResponse)
+                        }
+                        var data = Data()
+                        data.reserveCapacity(expectedBytes)
+                        for try await byte in bytes {
+                            try Task.checkCancellation()
+                            if data.count >= expectedBytes { throw URLError(.badServerResponse) }
+                            data.append(byte)
+                        }
+                        guard data.count == expectedBytes else {
                             throw URLError(.badServerResponse)
                         }
                         file.receive(HTTPAudioDataChunk(
@@ -277,23 +303,38 @@ final class StreamingAudioCacheWriter {
                             offset: cursor,
                             totalLength: snapshot.totalLength,
                             contentType: snapshot.contentType,
-                            validator: snapshot.validator
+                            validator: responseValidator
                         ))
                         self?.fillRetryCount = 0
-                    } else if http.statusCode == 200, Int64(data.count) == snapshot.totalLength {
-                        // Server ignored Range and returned the full representation: commit all bytes at once.
+                    } else if http.statusCode == 200 {
+                        // Server ignored Range. Only accept inline if total size is small enough to avoid OOM.
+                        guard snapshot.totalLength <= maxFullFallbackBytes else {
+                            self?.rangeRequestsUnsupported = true
+                            return
+                        }
+                        let expectedBytes = Int(snapshot.totalLength)
+                        var data = Data()
+                        data.reserveCapacity(expectedBytes)
+                        for try await byte in bytes {
+                            try Task.checkCancellation()
+                            if data.count >= expectedBytes {
+                                self?.rangeRequestsUnsupported = true
+                                return
+                            }
+                            data.append(byte)
+                        }
+                        guard Int64(data.count) == snapshot.totalLength else {
+                            self?.rangeRequestsUnsupported = true
+                            return
+                        }
                         file.receive(HTTPAudioDataChunk(
                             data: data,
                             offset: 0,
                             totalLength: snapshot.totalLength,
                             contentType: snapshot.contentType,
-                            validator: snapshot.validator
+                            validator: responseValidator
                         ))
                         self?.fillRetryCount = 0
-                        return
-                    } else if http.statusCode == 200 {
-                        // Server ignored the Range header and returned a mismatched body.
-                        self?.rangeRequestsUnsupported = true
                         return
                     } else {
                         throw URLError(.badServerResponse)

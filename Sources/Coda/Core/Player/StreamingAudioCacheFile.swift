@@ -85,7 +85,10 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
             guard count > 0 else { return nil }
             do {
                 try handle.seek(toOffset: UInt64(offset))
-                guard let data = try handle.read(upToCount: count), !data.isEmpty else { return nil }
+                guard let data = try handle.read(upToCount: count), !data.isEmpty else {
+                    currentWriteOffset = -1
+                    return nil
+                }
                 currentWriteOffset = offset + Int64(data.count)
                 return CachedAudioSlice(data: data, totalLength: totalLength)
             } catch {
@@ -132,6 +135,50 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
                 contentType: contentType,
                 validator: validator
             )
+        }
+    }
+
+    func missingRangesSnapshotAsync() async -> MissingRangesSnapshot? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard !self.closed, !self.finished, let totalLength = self.totalLength, totalLength > 0 else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let missing = self.ranges.missingRanges(in: 0..<totalLength)
+                guard !missing.isEmpty else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: MissingRangesSnapshot(
+                    ranges: missing,
+                    totalLength: totalLength,
+                    contentType: self.contentType,
+                    validator: self.validator
+                ))
+            }
+        }
+    }
+
+    func leadingMissingRangesSnapshotAsync() async -> MissingRangesSnapshot? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard !self.closed, !self.finished, let totalLength = self.totalLength, totalLength > 0 else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let missing = self.ranges.leadingMissingRanges()
+                guard !missing.isEmpty else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: MissingRangesSnapshot(
+                    ranges: missing,
+                    totalLength: totalLength,
+                    contentType: self.contentType,
+                    validator: self.validator
+                ))
+            }
         }
     }
 

@@ -209,6 +209,7 @@ private struct IPadEqualizerFormSheetPresenter: UIViewControllerRepresentable {
                 let host = UIHostingController(rootView: makeRootView(environment: environment))
                 host.modalPresentationStyle = .formSheet
                 host.view.backgroundColor = .clear
+                host.view.tintColor = UIColor(Theme.accent)
                 host.preferredContentSize = CGSize(width: Self.sheetWidth, height: Self.estimatedHeight())
                 host.presentationController?.delegate = self
                 presentedHost = host
@@ -226,6 +227,8 @@ private struct IPadEqualizerFormSheetPresenter: UIViewControllerRepresentable {
                 })
                 .modifier(IPadEqualizerSheetBackgroundModifier())
                 .environment(\.self, environment)
+                .tint(Theme.accent)
+                .accentColor(Theme.accent)
             )
         }
 

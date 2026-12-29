@@ -12,6 +12,7 @@ struct DownloadSourcePicker: View {
     let track: Track
     @StateObject private var search: DownloadSourceSearch
     @ObservedObject private var customSources = CustomSourceStore.shared
+    @ObservedObject private var settings = SettingsManager.shared
     @ObservedObject private var downloadState: TrackDownloadState
     @State private var cachedAudios: [CachedAudioInfo] = []
     @State private var official: [AudioQualityOption] = []
@@ -24,7 +25,7 @@ struct DownloadSourcePicker: View {
     init(track: Track) {
         self.track = track
         _search = StateObject(wrappedValue: DownloadSourceSearch(track: track, firstFoundOnly: false))
-        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
+        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track))
     }
 
     private var downloadedQualities: Set<AudioQuality> {
@@ -65,7 +66,9 @@ struct DownloadSourcePicker: View {
                         Text("直接保存已缓存的音频文件到本地，无需重新下载或消耗流量。")
                     }
                 }
-                officialSection
+                if settings.playbackSourceMode.usesOfficial {
+                    officialSection
+                }
                 if hasSources {
                     CustomSourceSections(
                         search: search,
@@ -105,7 +108,9 @@ struct DownloadSourcePicker: View {
             if hasSources {
                 search.prepare()
             }
-            await loadOfficial()
+            if settings.playbackSourceMode.usesOfficial {
+                await loadOfficial()
+            }
         }
         .onDisappear { search.cancel() }
     }
@@ -127,19 +132,22 @@ struct DownloadSourcePicker: View {
                 }
                 ForEach(official) { option in
                     let alreadyDownloaded = downloadedQualities.contains(option.quality)
+                    let isRestricted = option.restriction != nil
                     Button {
                         download(quality: option.quality, preferOfficial: true)
                     } label: {
                         QualityOptionRow(
                             quality: option.quality,
                             sizeText: option.fileSizeText(duration: track.duration),
+                            subtitle: option.restriction,
                             filledBadge: alreadyDownloaded,
-                            isAvailable: true,
+                            isAvailable: !isRestricted,
                             isCurrent: alreadyDownloaded,
                             badgeText: alreadyDownloaded ? String(localized: "已下载") : nil
                         )
                     }
                     .buttonStyle(.plain)
+                    .disabled(isRestricted)
                 }
             }
         } header: {

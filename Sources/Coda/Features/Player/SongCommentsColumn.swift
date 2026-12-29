@@ -205,6 +205,14 @@ struct SongCommentsColumn: View {
         #if os(iOS)
         .scrollDismissesKeyboard(.interactively)
         #endif
+        .mask {
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: 0.025),
+                .init(color: .black, location: 0.91),
+                .init(color: .clear, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+        }
         .refreshable { await model.reload() }
     }
 

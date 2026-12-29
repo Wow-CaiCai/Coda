@@ -243,7 +243,6 @@ private final class SpectrumStore: @unchecked Sendable {
     private let realp: UnsafeMutablePointer<Float>
     private let imagp: UnsafeMutablePointer<Float>
     private let magnitudes: UnsafeMutablePointer<Float>
-    private let compressedMagnitudes: UnsafeMutablePointer<Float>
     private let fftSetup: FFTSetup?
     private let previousMagnitudes: UnsafeMutablePointer<Float>
     /// This frame's log-compressed magnitudes, and their rise over the last.
@@ -288,8 +287,6 @@ private final class SpectrumStore: @unchecked Sendable {
         realp = .allocate(capacity: Self.binCount)
         imagp = .allocate(capacity: Self.binCount)
         magnitudes = .allocate(capacity: Self.binCount)
-        compressedMagnitudes = .allocate(capacity: Self.binCount)
-        compressedMagnitudes.initialize(repeating: 0, count: Self.binCount)
         previousMagnitudes = .allocate(capacity: Self.binCount)
         previousMagnitudes.initialize(repeating: 0, count: Self.binCount)
         compressed = .allocate(capacity: Self.binCount)
@@ -330,7 +327,6 @@ private final class SpectrumStore: @unchecked Sendable {
         realp.deallocate()
         imagp.deallocate()
         magnitudes.deallocate()
-        compressedMagnitudes.deallocate()
         binLo.deallocate()
         binHi.deallocate()
         windowHiDB.deallocate()
@@ -580,12 +576,6 @@ private final class SpectrumStore: @unchecked Sendable {
         // vDSP's real FFT returns doubled magnitudes; scale back before dB.
         var scale: Float = 1.0 / Float(2 * n)
         vDSP_vsmul(magnitudes, 1, &scale, magnitudes, 1, vDSP_Length(Self.binCount))
-
-        // Vectorized log1p(magnitudes * 1000) once across all bins via Accelerate.
-        var logScale: Float = 1000
-        vDSP_vsmul(magnitudes, 1, &logScale, compressedMagnitudes, 1, vDSP_Length(Self.binCount))
-        var count = Int32(Self.binCount)
-        vvlog1pf(compressedMagnitudes, compressedMagnitudes, &count)
 
         var sawSignal = false
 

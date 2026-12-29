@@ -330,6 +330,19 @@ final class AccountStore: ObservableObject {
         likedTrackIDs.contains(trackID) || AggregateMode.shared.isLiked(trackID)
     }
 
+    func isLikedPlaylist(source: PlaySource) -> Bool {
+        let playlistID: Int?
+        switch source {
+        case .playlist(let id): playlistID = id
+        case .qishuiFeed(_, let id): playlistID = id
+        default: playlistID = nil
+        }
+        guard let playlistID else { return false }
+        if likedSongsPlaylist?.id == playlistID { return true }
+        let aggregate = AggregateMode.shared
+        return aggregate.providers.contains { aggregate.likedPlaylist(of: $0)?.id == playlistID }
+    }
+
     func toggleLike(trackID: Int) async {
         let owner = provider(for: trackID)
         guard owner == provider else { await AggregateMode.shared.toggleLike(trackID: trackID, on: owner); return }

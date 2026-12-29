@@ -683,7 +683,7 @@ struct TrackDownloadActions: View {
         self.track = track
         self.showsIcons = showsIcons
         self.onOpenDestination = onOpenDestination
-        _state = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
+        _state = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track))
     }
 
     var body: some View {
@@ -723,14 +723,17 @@ struct TrackDownloadActions: View {
                     ForEach(state.downloadedAssets) { asset in
                         let title = String(localized: "移除\(asset.displayQuality)（\(asset.formattedSize)）")
                         Button(role: .destructive) {
-                            Task { await downloads.deleteLocalAudio(assetID: asset.id, trackID: track.id) }
+                            Task { await downloads.deleteLocalAudio(assetID: asset.id, trackID: asset.trackID) }
                         } label: {
                             actionTextLabel(title, systemImage: "trash")
                         }
                     }
                 } else {
                     Button(role: .destructive) {
-                        Task { await downloads.deleteLocalAudio(trackID: track.id) }
+                        Task {
+                            let ids = Set(downloads.matchingOfflineTrackIDs(for: track, downloadedOnly: true))
+                            _ = await downloads.deleteLocalAudio(trackIDs: ids)
+                        }
                     } label: {
                         actionLabel("移除下载", systemImage: "trash")
                     }

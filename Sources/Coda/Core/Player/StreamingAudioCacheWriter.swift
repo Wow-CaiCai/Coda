@@ -6,38 +6,65 @@ final class StreamingAudioCacheWriter {
         weak var writer: StreamingAudioCacheWriter?
     }
 
+    private static let backfillSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 30
+        return URLSession(configuration: configuration)
+    }()
+
     private nonisolated let file: StreamingAudioCacheFile
-    private let url: URL
+    private let remoteURL: URL
+    private nonisolated let isEncrypted: Bool
     private let onFailed: (@MainActor @Sendable () -> Void)?
     private var retainedLeaseID: UUID?
     private var fillTask: Task<Void, Never>?
+    private var fillLeadingOnly = false
+    private var fillGeneration = 0
     private var fillRetryCount = 0
     private var rangeRequestsUnsupported = false
     private var cancelled = false
     /// Populated once the streaming cache finishes committing to its final local file URL.
     private(set) var completedFileURL: URL?
 
-    private init(file: StreamingAudioCacheFile, url: URL, onFailed: (@MainActor @Sendable () -> Void)?) {
+    private init(file: StreamingAudioCacheFile, remoteURL: URL, isEncrypted: Bool,
+                 onFailed: (@MainActor @Sendable () -> Void)?) {
         self.file = file
-        self.url = url
+        self.remoteURL = remoteURL
+        self.isEncrypted = isEncrypted
         self.onFailed = onFailed
     }
 
     static func make(url: URL, track: Track, requestedQuality: String, servedQuality: String?,
                      source: AudioCacheSource, servedBitrate: Int? = nil,
                      origin: AudioCacheOrigin = AudioCacheOrigin(),
+                     allowLowerQuality: Bool = false,
                      onProgress: (@MainActor @Sendable (Double) -> Void)? = nil,
                      onCompleted: (@MainActor @Sendable () -> Void)? = nil,
                      onFailed: (@MainActor @Sendable () -> Void)? = nil) async -> StreamingAudioCacheWriter? {
         let cache = AudioCache.shared
         let limit = await SettingsManager.shared.effectiveAudioCacheSizeMB()
         guard SettingsManager.shared.enableAudioCache, limit > 0 else { return nil }
+        let decryptionLock: ContentDecryption.FileLock?
+        if ContentDecryption.isEncrypted(url) {
+            guard let lock = try? ContentDecryption.fileLock(for: url) else { return nil }
+            decryptionLock = lock
+        } else {
+            decryptionLock = nil
+        }
+        let remoteURL = ContentDecryption.remote(url)
+        let isEncrypted = decryptionLock != nil
         do {
             // The response MIME type supplies an extension for opaque CDN URLs.
-            let ext = CachingAudioResourceLoader.fileExtension(for: url, contentType: nil) ?? "audio"
+            let ext = isEncrypted
+                ? "audio"
+                : (CachingAudioResourceLoader.fileExtension(for: remoteURL, contentType: nil) ?? "audio")
             let session = try await cache.beginWrite(trackID: track.id, requestedQuality: requestedQuality,
                 servedQuality: servedQuality, source: source, servedBitrate: servedBitrate,
-                origin: origin, fileExtension: ext, maximumSizeMB: limit)
+                origin: origin, recording: AudioCacheRecording(track: track), fileExtension: ext,
+                maximumSizeMB: limit, allowLowerQuality: allowLowerQuality)
             let box = WeakWriterBox()
             do {
                 let file = try StreamingAudioCacheFile(
@@ -48,7 +75,7 @@ final class StreamingAudioCacheWriter {
                             Task { @MainActor in callback(fraction) }
                         }
                     },
-                    inactivityTimeout: 6,
+                    inactivityTimeout: 2,
                     onStalled: {
                         Task { @MainActor in
                             box.writer?.fillMissingRangesIfNeeded()
@@ -62,17 +89,51 @@ final class StreamingAudioCacheWriter {
                                 try? await cache.discard(session)
                                 return
                             }
-                            let ext = fileExtension(url: url, contentType: completed.contentType,
+                            let commitByteCount: Int64
+                            let commitContentType: String?
+                            let ext: String
+                            if let decryptionLock {
+                                let partialURL = session.partialFileURL
+                                let decryptedURL = FileManager.default.temporaryDirectory
+                                    .appendingPathComponent("coda-decrypt-\(session.id.uuidString).part")
+                                let decrypted = try await Task.detached(priority: .userInitiated) {
+                                    () throws -> (container: AudioContainer, byteCount: Int64) in
+                                    do {
+                                        let container = try decryptionLock.decryptFile(partialURL, to: decryptedURL)
+                                        let size = Int64((try decryptedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                                        guard size > 0 else { throw AudioCacheError.emptyFile }
+                                        try? FileManager.default.removeItem(at: partialURL)
+                                        try FileManager.default.moveItem(at: decryptedURL, to: partialURL)
+                                        return (container, size)
+                                    } catch {
+                                        try? FileManager.default.removeItem(at: decryptedURL)
+                                        throw error
+                                    }
+                                }.value
+                                guard SettingsManager.shared.enableAudioCache else {
+                                    try? await cache.discard(session)
+                                    return
+                                }
+                                commitByteCount = decrypted.byteCount
+                                commitContentType = nil
+                                ext = decrypted.container.fileExtension
+                            } else {
+                                commitByteCount = completed.byteCount
+                                commitContentType = completed.contentType
+                                ext = fileExtension(url: remoteURL, contentType: completed.contentType,
                                                     partialFileURL: session.partialFileURL)
-                            switch try await cache.commitAndRetain(session, byteCount: completed.byteCount,
-                                contentType: completed.contentType, fileExtension: ext) {
+                            }
+                            switch try await cache.commitAndRetain(session, byteCount: commitByteCount,
+                                contentType: commitContentType, fileExtension: ext) {
                             case .retained(let entry, let lease):
                                 if let writer = box.writer, !writer.cancelled {
                                     writer.fillTask?.cancel()
                                     writer.fillTask = nil
                                     writer.retainedLeaseID = lease
                                     writer.completedFileURL = entry.fileURL
-                                    writer.file.attachCommittedFile(url: entry.fileURL, totalLength: completed.byteCount)
+                                    if !writer.isEncrypted {
+                                        writer.file.attachCommittedFile(url: entry.fileURL, totalLength: commitByteCount)
+                                    }
                                 } else {
                                     try? await cache.release(lease)
                                 }
@@ -93,7 +154,7 @@ final class StreamingAudioCacheWriter {
                         }
                     }
                 }
-                let writer = StreamingAudioCacheWriter(file: file, url: url, onFailed: onFailed)
+                let writer = StreamingAudioCacheWriter(file: file, remoteURL: remoteURL, isEncrypted: isEncrypted, onFailed: onFailed)
                 box.writer = writer
                 return writer
             } catch {
@@ -122,36 +183,64 @@ final class StreamingAudioCacheWriter {
 
     nonisolated func receive(_ chunk: HTTPAudioDataChunk) { file.receive(chunk) }
     nonisolated func readCached(from offset: Int64, maxLength: Int) -> CachedAudioSlice? {
-        file.readCached(from: offset, maxLength: maxLength)
+        guard !isEncrypted else { return nil }
+        return file.readCached(from: offset, maxLength: maxLength)
+    }
+
+    /// Immediately backfills byte ranges strictly before the current stream
+    /// offset (e.g. the prefix skipped by an initial seek when switching quality
+    /// mid-song) without competing with the active playback download.
+    func fillLeadingMissingRangesIfNeeded() {
+        startFill(leadingOnly: true)
     }
 
     /// Backfills any missing byte ranges (e.g. when a large lossless/master
-    /// stream stalls near the end, retries into local cache playback, or has
-    /// gaps from seeks / MP4 atom skips) so the cache finalizes cleanly.
+    /// stream stalls near the end, pauses, retries into local cache playback, or
+    /// has gaps from seeks / MP4 atom skips) so the cache finalizes cleanly.
     func fillMissingRangesIfNeeded() {
-        guard !cancelled, completedFileURL == nil, fillTask == nil, !rangeRequestsUnsupported else { return }
-        guard file.missingRangesSnapshot() != nil else { return }
-        let targetURL = url
+        startFill(leadingOnly: false)
+    }
+
+    private func startFill(leadingOnly: Bool) {
+        guard !cancelled, completedFileURL == nil, !rangeRequestsUnsupported else { return }
+        if fillTask != nil {
+            if !leadingOnly && fillLeadingOnly {
+                // Upgrade the running leading-hole backfill to a full backfill in place
+                // without cancelling or re-downloading the in-flight chunk.
+                fillLeadingOnly = false
+            }
+            return
+        }
+        let initialSnapshot = leadingOnly ? file.leadingMissingRangesSnapshot() : file.missingRangesSnapshot()
+        guard initialSnapshot != nil else { return }
+        fillLeadingOnly = leadingOnly
+        fillGeneration &+= 1
+        let generation = fillGeneration
+        let targetURL = remoteURL
         let file = self.file
+        let downloadHeaders = EncryptedAudio.downloadHeaders(for: targetURL)
         fillTask = Task { [weak self] in
             var shouldRetry = false
             defer {
-                if let self {
+                if let self, self.fillGeneration == generation {
                     self.fillTask = nil
+                    let retryLeadingOnly = self.fillLeadingOnly
                     if shouldRetry, !self.cancelled, !self.rangeRequestsUnsupported,
                        self.completedFileURL == nil, self.fillRetryCount < 3 {
                         self.fillRetryCount += 1
                         let attempt = self.fillRetryCount
                         Task { @MainActor [weak self] in
                             try? await Task.sleep(nanoseconds: UInt64(attempt * 2) * 1_000_000_000)
-                            self?.fillMissingRangesIfNeeded()
+                            self?.startFill(leadingOnly: retryLeadingOnly)
                         }
                     }
                 }
             }
             let chunkSize: Int64 = 2 * 1024 * 1024
             do {
-                while let snapshot = file.missingRangesSnapshot(), let missing = snapshot.ranges.first {
+                while let isLeadingOnly = self?.fillLeadingOnly,
+                      let snapshot = (isLeadingOnly ? file.leadingMissingRangesSnapshot() : file.missingRangesSnapshot()),
+                      let missing = snapshot.ranges.first {
                     try Task.checkCancellation()
                     let cursor = missing.lowerBound
                     let end = min(cursor + chunkSize, missing.upperBound)
@@ -160,7 +249,11 @@ final class StreamingAudioCacheWriter {
                     request.setValue("bytes=\(cursor)-\(end - 1)", forHTTPHeaderField: "Range")
                     request.setValue("*/*", forHTTPHeaderField: "Accept")
                     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                    let (data, response) = try await URLSession.shared.data(for: request)
+                    request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
+                    for (field, value) in downloadHeaders {
+                        request.setValue(value, forHTTPHeaderField: field)
+                    }
+                    let (data, response) = try await Self.backfillSession.data(for: request)
                     try Task.checkCancellation()
                     guard let http = response as? HTTPURLResponse else {
                         throw URLError(.badServerResponse)
@@ -169,9 +262,6 @@ final class StreamingAudioCacheWriter {
                         self?.rangeRequestsUnsupported = true
                         return
                     }
-                    let validator = http.value(forHTTPHeaderField: "ETag")
-                        ?? http.value(forHTTPHeaderField: "Last-Modified")
-                        ?? snapshot.validator
                     if http.statusCode == 206 {
                         guard !data.isEmpty,
                               let range = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
@@ -187,21 +277,22 @@ final class StreamingAudioCacheWriter {
                             offset: cursor,
                             totalLength: snapshot.totalLength,
                             contentType: snapshot.contentType,
-                            validator: validator
+                            validator: snapshot.validator
                         ))
                         self?.fillRetryCount = 0
-                    } else if http.statusCode == 200, cursor == 0, Int64(data.count) == snapshot.totalLength {
+                    } else if http.statusCode == 200, Int64(data.count) == snapshot.totalLength {
+                        // Server ignored Range and returned the full representation: commit all bytes at once.
                         file.receive(HTTPAudioDataChunk(
                             data: data,
                             offset: 0,
                             totalLength: snapshot.totalLength,
                             contentType: snapshot.contentType,
-                            validator: validator
+                            validator: snapshot.validator
                         ))
                         self?.fillRetryCount = 0
                         return
                     } else if http.statusCode == 200 {
-                        // Server ignored the Range header for a non-zero offset.
+                        // Server ignored the Range header and returned a mismatched body.
                         self?.rangeRequestsUnsupported = true
                         return
                     } else {

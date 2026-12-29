@@ -105,9 +105,14 @@ actor OfflineStore {
         let db = try preparedDatabase()
         let rank = AudioQuality.allCases.map(\.rawValue)
         guard let requested = rank.firstIndex(of: quality) else { return nil }
+        let requestedIsExtended = ["jyeffect", "sky", "jymaster"].contains(quality)
         for record in try db.records(scope: accountScope, trackID: trackID) where record.state == .complete {
+            let candidate = record.descriptor.identity.quality
+            let acceptable = requestedIsExtended
+                ? candidate == quality
+                : (rank.firstIndex(of: candidate) ?? -1) >= requested
             guard OfflineAudioIdentity.downloadSources.contains(record.descriptor.identity.source),
-                  (rank.firstIndex(of: record.descriptor.identity.quality) ?? -1) >= requested else { continue }
+                  acceptable else { continue }
             if var available = try availableRecord(record, database: db) {
                 if let owner { available.retainedBy.insert(owner); try db.save(available) }
                 return available.descriptor

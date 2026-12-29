@@ -150,6 +150,7 @@ final class SingModeController: ObservableObject {
     #if os(iOS)
     private var memoryWarningObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
     #else
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     #endif
@@ -175,9 +176,19 @@ final class SingModeController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.pipeline?.setBackgrounded(true)
                 if !self.isSingModeEnabled || self.pipeline?.isUsingCompletedCache == true {
                     self.evictCachedModel()
                 }
+            }
+        }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pipeline?.setBackgrounded(false)
             }
         }
         #else
@@ -442,6 +453,9 @@ final class SingModeController: ObservableObject {
                     }
                     self.pipeline = newPipeline
                     self.activeSourceURL = fileURL
+                    #if os(iOS)
+                    newPipeline.setBackgrounded(UIApplication.shared.applicationState == .background)
+                    #endif
                     self.playerService?.attachVocalRingBuffer(newPipeline.rawRingBufferPointer)
                     let liveFrame = self.playerService?.activePlayedFrames ?? currentFrame
                     // Always calibrate encoder delay on mid-song start so AudioPlayer & AVAudioFile align 0-sample.

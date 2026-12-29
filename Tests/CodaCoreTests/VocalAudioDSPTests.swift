@@ -153,4 +153,57 @@ import Testing
         let midGain = SingModeController.linearGain(forSliderValue: 0.5)
         #expect(midGain > minGain && midGain < maxGain)
     }
+
+    @Test func stemCacheWriteStatusAndShortEOFCompletion() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("coda-stem-cache-test-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let fakeSource = tempDir.appendingPathComponent("track.mp3")
+        try Data(repeating: 0x55, count: 1024).write(to: fakeSource)
+
+        let nominalTotal: Int64 = 10_000
+        let actualEOF: Int64 = 9_500
+        let cache = try #require(VocalStemCache(
+            sourceURL: fakeSource,
+            modelVersion: "test-v1",
+            sampleRate: 44_100,
+            totalFrames: nominalTotal,
+            directory: tempDir
+        ))
+
+        // Write [0 ..< actualEOF] (shorter than nominalTotal, as happens on MP3/AAC/resampled files).
+        let zeros = [Float](repeating: 0.1, count: Int(actualEOF))
+        #expect(cache.write(left: zeros, right: zeros, atFrame: 0) == true)
+        #expect(cache.isCompleted == false)
+        #expect(cache.firstMissingRange(upTo: nominalTotal) == actualEOF..<nominalTotal)
+        #expect(cache.firstMissingRange(upTo: actualEOF) == nil)
+
+        // Marking completed at actualEOF persists and reopens as completed.
+        cache.markCompleted(totalWrittenFrames: actualEOF)
+        #expect(cache.isCompleted == true)
+        cache.close()
+
+        // Writing to a closed handle returns false so precompute loops never spin on I/O failure.
+        #expect(cache.write(left: [0.0], right: [0.0], atFrame: 0) == false)
+
+        #expect(VocalStemCache.hasCompletedCache(
+            for: fakeSource,
+            modelVersion: "test-v1",
+            sampleRate: 44_100,
+            directory: tempDir
+        ) == true)
+
+        let reopened = try #require(VocalStemCache(
+            sourceURL: fakeSource,
+            modelVersion: "test-v1",
+            sampleRate: 44_100,
+            totalFrames: nominalTotal,
+            directory: tempDir
+        ))
+        #expect(reopened.isCompleted == true)
+        #expect(reopened.writtenFrames == actualEOF)
+        reopened.close()
+    }
 }

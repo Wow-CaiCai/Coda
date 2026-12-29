@@ -53,6 +53,7 @@ final class QueuePrefetcher {
     private let download: Downloader
     private let cacheLimitMB: () async -> Int
     private let isDownloaded: @MainActor (Int) -> Bool
+    private let isTrackDownloaded: (@MainActor (Track) -> Bool)?
     private let completion: (Track) async -> Void
     private let limits: PrefetchLimits
     private var request: QueuePrefetchRequest?
@@ -90,6 +91,7 @@ final class QueuePrefetcher {
     init(cache: AudioCache = .shared, limits: PrefetchLimits = .init(),
          cacheLimitMB: @escaping () async -> Int = { await SettingsManager.shared.effectiveAudioCacheSizeMB() },
          isDownloaded: @escaping @MainActor (Int) -> Bool = { DownloadManager.shared.isDownloaded(trackID: $0) },
+         isTrackDownloaded: (@MainActor (Track) -> Bool)? = nil,
          resolver: @escaping Resolver = QueuePrefetcher.resolveSongURL,
          download: @escaping Downloader = { try await URLSession.shared.download(for: $0) },
          completion: @escaping (Track) async -> Void = QueuePrefetcher.keepPlaybackData) {
@@ -97,6 +99,7 @@ final class QueuePrefetcher {
         self.limits = limits
         self.cacheLimitMB = cacheLimitMB
         self.isDownloaded = isDownloaded
+        self.isTrackDownloaded = isTrackDownloaded
         self.resolver = resolver
         self.download = download
         self.completion = completion
@@ -207,9 +210,13 @@ final class QueuePrefetcher {
             // Held: the next song waits for the release (`update`).
             guard !held else { return }
             visitedTrackIDs.insert(track.id)
-            if isDownloaded(track.id) { continue }
+            if let isTrackDownloaded {
+                if isTrackDownloaded(track) { continue }
+            } else if isDownloaded(track.id) {
+                continue
+            }
             do {
-                if let cached = try await cache.entry(for: track.id, goal: Self.goal(request.quality)) {
+                if let cached = try await cache.entry(for: track, goal: Self.goal(request.quality)) {
                     guard isCurrent(ticket) else { return }
                     guard cached.metadata.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
                     windowBytes += cached.metadata.byteCount
@@ -219,7 +226,7 @@ final class QueuePrefetcher {
                 guard let source = try await resolve(track, quality: request.quality) else { continue }
                 guard isCurrent(ticket) else { return }
                 // A better copy is already cached: nothing to fetch.
-                guard try await cache.keeps(trackID: track.id, served: source.servedQuality) else { continue }
+                guard try await cache.keeps(track: track, served: source.servedQuality) else { continue }
                 guard isCurrent(ticket) else { return }
                 guard !pendingDownloadTrackIDs.contains(track.id) else { visitedTrackIDs.remove(track.id); continue }
                 let limitMB = await cacheLimitMB()
@@ -311,7 +318,8 @@ final class QueuePrefetcher {
             ?? "audio"
         let session = try await cache.beginWrite(trackID: track.id, requestedQuality: quality, servedQuality: source.servedQuality,
                                                  source: source.cacheSource, servedBitrate: source.servedBitrate,
-                                                 origin: source.origin, fileExtension: fileExtension, maximumSizeMB: limitMB)
+                                                 origin: source.origin, recording: AudioCacheRecording(track: track),
+                                                 fileExtension: fileExtension, maximumSizeMB: limitMB)
         do {
             try fileManager.removeItem(at: session.partialFileURL)
             try fileManager.moveItem(at: temporary, to: session.partialFileURL)
@@ -377,7 +385,7 @@ final class QueuePrefetcher {
             ? Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             : Int64(max(data.size, 0))
         let ext = url.isFileURL && !url.pathExtension.isEmpty ? url.pathExtension : data.type
-        return .init(url: url, servedQuality: data.level, byteCount: byteCount, fileExtension: ext,
+        return .init(url: url, servedQuality: data.resolvedAudioQuality?.rawValue ?? data.level, byteCount: byteCount, fileExtension: ext,
                      cacheSource: .netease, servedBitrate: data.br > 0 ? data.br : nil,
                      origin: AudioCacheOrigin(bestFor: Self.goal(quality)))
     }

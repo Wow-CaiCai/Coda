@@ -145,26 +145,31 @@ enum LyricsMatching {
     }
 }
 
-/// Only successful automatic matches are cached, by full track metadata. Manual
-/// selection always makes a fresh request; errors never poison later retries.
+/// Only successful automatic matches are cached, by full track metadata and
+/// ordered provider list. Manual selection always makes a fresh request; errors
+/// never poison later retries.
 actor LyricsSelectionCache {
     static let shared = LyricsSelectionCache()
     typealias Entry = (selection: LyricsSelection, checks: [LyricsSource: Bool])
-    private var entries: [Track: (date: Date, entry: Entry)] = [:]
+    private var entries: [Track: (date: Date, providers: [LyricsSource]?, entry: Entry)] = [:]
 
-    func value(for track: Track) -> Entry? {
+    func value(for track: Track, providers: [LyricsSource]? = nil) -> Entry? {
         guard let cached = entries[track], Date().timeIntervalSince(cached.date) < 900 else {
             entries[track] = nil
+            return nil
+        }
+        if let providers, cached.providers != providers {
             return nil
         }
         return cached.entry
     }
 
-    func store(_ selection: LyricsSelection, checks: [LyricsSource: Bool] = [:], for track: Track) {
+    func store(_ selection: LyricsSelection, checks: [LyricsSource: Bool] = [:],
+               providers: [LyricsSource]? = nil, for track: Track) {
         if entries.count >= 40, let oldest = entries.min(by: { $0.value.date < $1.value.date })?.key {
             entries[oldest] = nil
         }
-        entries[track] = (Date(), (selection, checks))
+        entries[track] = (Date(), providers, (selection, checks))
     }
 
     func clear() {

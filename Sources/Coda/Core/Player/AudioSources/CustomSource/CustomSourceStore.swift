@@ -176,6 +176,8 @@ final class CustomSourceStore: ObservableObject {
         sources = Self.enabledFirst(sources)
         if !enabled { unload(id) }
         save()
+        AudioCache.invalidateBestOffers()
+        Task { await BestOfferMemory.shared.removeAll() }
     }
 
     func rename(_ id: String, to newName: String) {
@@ -197,6 +199,8 @@ final class CustomSourceStore: ObservableObject {
         statuses[id] = nil
         updateNotices[id] = nil
         save()
+        AudioCache.invalidateBestOffers()
+        Task { await BestOfferMemory.shared.removeAll() }
     }
 
     func reload(_ id: String) async {

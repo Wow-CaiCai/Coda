@@ -8,6 +8,7 @@ import UIKit
 /// There is no navigation container, sheet chrome, or separate background.
 struct IOSInlinePlaybackQueueView: View {
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var account: AccountStore
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
     @Environment(\.nowPlayingHeaderSpacing) private var headerSpacing
     @State private var rows: [InlineQueueItem] = []
@@ -21,16 +22,17 @@ struct IOSInlinePlaybackQueueView: View {
                 Text("\(player.upcomingTracks.count) 首歌曲")
                     .font(Theme.Typography.secondary.weight(.medium))
                     .foregroundStyle(.white.opacity(0.55))
-                    .blendMode(.plusLighter)
             }
             .frame(minHeight: 32, alignment: .center)
             .padding(.horizontal, flushPanelEdges ? 0 : Theme.Spacing.small)
 
+            let showsLikedIcon = !account.isLikedPlaylist(source: player.source)
             List {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
                     InlineQueueTrackRow(
                         track: item.track,
                         upcomingIndex: index,
+                        showsLikedIcon: showsLikedIcon,
                         canMoveUp: index > 0,
                         canMoveDown: index + 1 < rows.count,
                         onJump: { player.jumpToUpcoming(at: index, matching: item.track.id) },
@@ -42,7 +44,6 @@ struct IOSInlinePlaybackQueueView: View {
                             if index + 1 < rows.count {
                                 Rectangle()
                                     .fill(Color.white.opacity(0.14))
-                                    .blendMode(.plusLighter)
                                     .frame(height: 0.5)
                                     .padding(.leading, 48 + Theme.Spacing.control)
                                     .allowsHitTesting(false)
@@ -68,7 +69,6 @@ struct IOSInlinePlaybackQueueView: View {
                     Text(player.currentTrack == nil ? "播放队列是空的" : "没有待播歌曲")
                         .font(Theme.Typography.body)
                         .foregroundStyle(.white.opacity(0.55))
-                        .blendMode(.plusLighter)
                         .frame(maxWidth: .infinity, minHeight: 140)
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
@@ -134,6 +134,7 @@ struct IOSInlinePlaybackQueueView: View {
 private struct InlineQueueTrackRow: View {
     let track: Track
     let upcomingIndex: Int
+    let showsLikedIcon: Bool
     let canMoveUp: Bool
     let canMoveDown: Bool
     let onJump: () -> Void
@@ -143,18 +144,19 @@ private struct InlineQueueTrackRow: View {
 
     @ObservedObject private var downloadState: TrackDownloadState
 
-    init(track: Track, upcomingIndex: Int, canMoveUp: Bool, canMoveDown: Bool,
+    init(track: Track, upcomingIndex: Int, showsLikedIcon: Bool, canMoveUp: Bool, canMoveDown: Bool,
          onJump: @escaping () -> Void, onRemove: @escaping () -> Void,
          onMoveUp: @escaping () -> Void, onMoveDown: @escaping () -> Void) {
         self.track = track
         self.upcomingIndex = upcomingIndex
+        self.showsLikedIcon = showsLikedIcon
         self.canMoveUp = canMoveUp
         self.canMoveDown = canMoveDown
         self.onJump = onJump
         self.onRemove = onRemove
         self.onMoveUp = onMoveUp
         self.onMoveDown = onMoveDown
-        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
+        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track))
     }
 
     private var needsNetwork: Bool { downloadState.needsNetwork }
@@ -175,10 +177,11 @@ private struct InlineQueueTrackRow: View {
                     Text(track.artistNames)
                         .font(Theme.Typography.secondary)
                         .foregroundStyle(.white.opacity(0.55))
-                        .blendMode(.plusLighter)
                 }
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                InlineQueueStatusIcons(track: track, downloadState: downloadState, showsLikedIcon: showsLikedIcon)
             }
             .padding(.vertical, 7)
             .contentShape(Rectangle())
@@ -197,6 +200,45 @@ private struct InlineQueueTrackRow: View {
         }
         .accessibilityAction(named: Text("下移")) {
             if canMoveDown { onMoveDown() }
+        }
+    }
+}
+
+private struct InlineQueueStatusIcons: View {
+    let track: Track
+    @ObservedObject var downloadState: TrackDownloadState
+    let showsLikedIcon: Bool
+    @EnvironmentObject private var account: AccountStore
+
+    private var isLiked: Bool {
+        account.provider(for: track).supportsFavoriteChanges && account.isLiked(track.id)
+    }
+
+    var body: some View {
+        let showsLiked = showsLikedIcon && isLiked
+        let showsDownloaded = downloadState.isDownloaded
+        let showsCached = !showsDownloaded && downloadState.isCached
+        if showsLiked || showsDownloaded || showsCached {
+            HStack(spacing: 10) {
+                if showsLiked {
+                    PlayerFavoriteIcon(liked: true, size: 13, tint: .white.opacity(0.65))
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("已收藏")
+                }
+                if showsDownloaded {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .accessibilityLabel("已下载")
+                } else if showsCached {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .accessibilityLabel("已缓存")
+                }
+            }
+            .padding(.trailing, 10)
+            .allowsHitTesting(false)
         }
     }
 }

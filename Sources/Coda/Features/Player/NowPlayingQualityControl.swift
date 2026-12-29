@@ -19,12 +19,13 @@ private final class QualityBadgeState: ObservableObject {
 
     @Published private(set) var snapshot: Snapshot
     private var cachedQualities: Set<AudioQuality> = []
+    private var downloadedQualities: Set<AudioQuality> = []
     private var cachedCheckTask: Task<Void, Never>?
     private var lastCheckedKey: String = ""
     private var cancellables: Set<AnyCancellable> = []
 
     init() {
-        self.snapshot = Self.makeSnapshot(cachedQualities: [])
+        self.snapshot = Self.makeSnapshot(cachedQualities: [], downloadedQualities: [])
         let player = PlayerService.shared
         let downloads = DownloadManager.shared
         let settings = SettingsManager.shared
@@ -53,7 +54,7 @@ private final class QualityBadgeState: ObservableObject {
     }
 
     private func refresh() {
-        let next = Self.makeSnapshot(cachedQualities: cachedQualities)
+        let next = Self.makeSnapshot(cachedQualities: cachedQualities, downloadedQualities: downloadedQualities)
         if next != snapshot {
             snapshot = next
         }
@@ -62,42 +63,66 @@ private final class QualityBadgeState: ObservableObject {
 
     private func refreshCachedQualitiesIfNeeded() {
         let player = PlayerService.shared
-        guard let trackID = player.currentTrack?.id else {
+        guard let track = player.currentTrack else {
             lastCheckedKey = ""
             cachedCheckTask?.cancel()
-            if !cachedQualities.isEmpty {
+            if !cachedQualities.isEmpty || !downloadedQualities.isEmpty {
                 cachedQualities = []
-                let next = Self.makeSnapshot(cachedQualities: [])
+                downloadedQualities = []
+                let next = Self.makeSnapshot(cachedQualities: [], downloadedQualities: [])
                 if next != snapshot { snapshot = next }
             }
             return
         }
+        let trackID = track.id
         let served = player.servedQuality ?? ""
         let localKind = String(describing: player.localAudioPlaybackKind)
+        let hasAnyCache = !DownloadManager.shared.cachedTrackIDs.isEmpty
         let isCachedID = DownloadManager.shared.cachedTrackIDs.contains(trackID)
+        let matchingOfflineIDs = DownloadManager.shared.matchingOfflineTrackIDs(for: track, downloadedOnly: true)
+        let isDownloadedID = DownloadManager.shared.isDownloaded(track: track)
         let cacheEnabled = SettingsManager.shared.enableAudioCache
-        let key = "\(trackID):\(served):\(localKind):\(isCachedID):\(cacheEnabled)"
+        let key = "\(trackID):\(served):\(localKind):\(isCachedID):\(hasAnyCache):\(isDownloadedID):\(matchingOfflineIDs):\(cacheEnabled)"
         guard key != lastCheckedKey else { return }
         lastCheckedKey = key
         cachedCheckTask?.cancel()
-        if player.localAudioPlaybackKind == .cached || !isCachedID || !cacheEnabled {
-            if !cachedQualities.isEmpty {
+        let needsCacheCheck = player.localAudioPlaybackKind != .cached && hasAnyCache && cacheEnabled
+        let needsDownloadCheck = player.localAudioPlaybackKind != .downloaded && isDownloadedID
+        if !needsCacheCheck && !needsDownloadCheck {
+            if !cachedQualities.isEmpty || !downloadedQualities.isEmpty {
                 cachedQualities = []
-                let next = Self.makeSnapshot(cachedQualities: [])
+                downloadedQualities = []
+                let next = Self.makeSnapshot(cachedQualities: [], downloadedQualities: [])
                 if next != snapshot { snapshot = next }
             }
             return
         }
         cachedCheckTask = Task { @MainActor [weak self] in
-            let cached = (try? await AudioCache.shared.cachedQualities(for: trackID)) ?? []
+            let cached: Set<AudioQuality> = needsCacheCheck
+                ? ((try? await AudioCache.shared.cachedQualities(for: track)) ?? [])
+                : []
+            var downloaded: Set<AudioQuality> = []
+            if needsDownloadCheck {
+                for candidateID in matchingOfflineIDs {
+                    if let records = try? await OfflineStore.shared.availableRecords(accountScope: DownloadManager.scope, trackID: candidateID) {
+                        for record in records where !record.retainedBy.isEmpty {
+                            if let q = AudioQuality(rawValue: record.descriptor.identity.quality) {
+                                downloaded.insert(q)
+                            }
+                        }
+                    }
+                }
+            }
             guard !Task.isCancelled, let self, PlayerService.shared.currentTrack?.id == trackID else { return }
-            self.cachedQualities = Set(cached)
-            let next = Self.makeSnapshot(cachedQualities: self.cachedQualities)
+            self.cachedQualities = cached
+            self.downloadedQualities = downloaded
+            let next = Self.makeSnapshot(cachedQualities: cached, downloadedQualities: downloaded)
             if next != self.snapshot { self.snapshot = next }
         }
     }
 
-    private static func makeSnapshot(cachedQualities: Set<AudioQuality>) -> Snapshot {
+    private static func makeSnapshot(cachedQualities: Set<AudioQuality>,
+                                     downloadedQualities: Set<AudioQuality>) -> Snapshot {
         let player = PlayerService.shared
         let trackID = player.currentTrack?.id
         let currentQuality = player.servedQuality.flatMap(AudioQuality.init(rawValue:))
@@ -120,10 +145,11 @@ private final class QualityBadgeState: ObservableObject {
                 badgeQuality = nil
             }
         }
+        let displayQuality = currentQuality ?? badgeQuality
         let isDownloaded = player.localAudioPlaybackKind == .downloaded
-            || trackID.map { DownloadManager.shared.isDownloaded(trackID: $0) } == true
+            || displayQuality.map { downloadedQualities.contains($0) } == true
         let isCached = player.localAudioPlaybackKind == .cached
-            || currentQuality.map { cachedQualities.contains($0) } == true
+            || displayQuality.map { cachedQualities.contains($0) } == true
         return Snapshot(
             hasTrack: trackID != nil,
             trackID: trackID,
@@ -309,8 +335,7 @@ private struct NowPlayingQualityPopoverContent: View {
     @State private var cachedQualities: Set<AudioQuality> = []
     @State private var downloadedQualities: Set<AudioQuality> = []
     @State private var cachedQualityOptions: [AudioQualityOption] = []
-    @State private var capProbeTask: Task<Void, Never>?
-    @State private var probedCapKey: String?
+    @State private var localByteCounts: [AudioQuality: Int64] = [:]
 
     private var currentQuality: AudioQuality? {
         player.servedQuality.flatMap(AudioQuality.init(rawValue:))
@@ -320,10 +345,29 @@ private struct NowPlayingQualityPopoverContent: View {
         AudioQualityOption(quality: quality, title: "").badgeText
     }
 
-    /// The track plays from another source, so the platform's tiers do not apply.
-    private var playsExternalSource: Bool { player.externalSource != nil }
+    private var isLocalImportedTrack: Bool {
+        guard let track = player.currentTrack else { return false }
+        return LocalImportedMusic.shared.fileURL(for: track.id) != nil
+    }
+
+    private var displayDuration: TimeInterval {
+        let trackDuration = player.currentTrack?.duration ?? 0
+        if player.isTrial, trackDuration > 0 {
+            return trackDuration
+        }
+        return player.duration > 0 ? player.duration : trackDuration
+    }
+
+    /// The track plays from another source (or custom-only mode is active),
+    /// so the official platform's tiers do not apply.
+    private var playsExternalSource: Bool {
+        player.externalSource != nil
+            || player.currentExternalSourceID != nil
+            || (settings.playbackSourceMode == .custom && !player.playsDownloadedCopy && !isLocalImportedTrack)
+    }
 
     private var activeCustomSourceID: String? {
+        if player.playsDownloadedCopy || isLocalImportedTrack { return nil }
         if let pinned = player.pinnedSource, pinned.trackID == player.currentTrack?.id {
             return pinned.pin.sourceID
         }
@@ -334,6 +378,19 @@ private struct NowPlayingQualityPopoverContent: View {
             if let matched = customSources.sources.first(where: { $0.name == name }) {
                 return matched.id
             }
+        }
+        if settings.playbackSourceMode == .custom {
+            if let track = player.currentTrack,
+               let last = CustomSourceResults.shared.lastChosen(AudioSourceQuery(track: track)),
+               customSources.enabledSources.contains(where: { $0.id == last.sourceID }) {
+                return last.sourceID
+            }
+            let order = settings.audioSourceOrder
+            return customSources.enabledSources.enumerated().min { lhs, rhs in
+                let lr = AudioSourcePreferenceKey.rank(for: AudioSourcePreferenceKey.custom(lhs.element.id), order: order)
+                let rr = AudioSourcePreferenceKey.rank(for: AudioSourcePreferenceKey.custom(rhs.element.id), order: order)
+                return lr != rr ? lr < rr : lhs.offset < rhs.offset
+            }?.element.id
         }
         return nil
     }
@@ -367,10 +424,19 @@ private struct NowPlayingQualityPopoverContent: View {
             }
         }
         if let currentQuality {
-            let served = AudioQualityOption(quality: currentQuality, title: player.externalQualityTitle
-                ?? AudioQualityOption.unifiedTitle(quality: currentQuality))
+            let currentCustomFound: CustomSourceResults.Found? = {
+                guard let track = player.currentTrack,
+                      let pinned = player.pinnedSource, pinned.trackID == track.id else { return nil }
+                return CustomSourceResults.shared.found(AudioSourceQuery(track: track), pinned.pin)
+            }()
+            let served = AudioQualityOption(
+                quality: currentQuality,
+                title: player.externalQualityTitle ?? AudioQualityOption.unifiedTitle(quality: currentQuality),
+                byteCount: currentCustomFound?.byteCount ?? localByteCounts[currentQuality],
+                bitrate: currentCustomFound?.stream.bitrate.map(Double.init) ?? player.externalBitrate.map(Double.init)
+            )
             if let index = options.firstIndex(where: { $0.quality == currentQuality }) {
-                if player.externalQualityTitle != nil && options[index].byteCount == nil {
+                if options[index].byteCount == nil && (served.byteCount != nil || player.externalQualityTitle != nil) {
                     options[index] = served
                 }
             } else {
@@ -405,6 +471,16 @@ private struct NowPlayingQualityPopoverContent: View {
         if !missingCached.isEmpty {
             base = AudioQualityOption.unified(base + missingCached)
         }
+        if !localByteCounts.isEmpty {
+            base = base.map { option in
+                guard option.byteCount == nil, let localBytes = localByteCounts[option.quality], localBytes > 0 else {
+                    return option
+                }
+                var updated = option
+                updated.byteCount = localBytes
+                return updated
+            }
+        }
         return base
     }
 
@@ -428,15 +504,13 @@ private struct NowPlayingQualityPopoverContent: View {
             }
             #endif
         }
-        .task(id: "\(player.currentTrack?.id ?? 0):\(account.offlineScope ?? ""):\(player.currentExternalSourceID?.rawValue ?? ""):\(player.pinnedSource?.pin.sourceID ?? "")") {
+        .task(id: "\(player.currentTrack?.id ?? 0):\(account.offlineScope ?? ""):\(settings.playbackSourceMode.rawValue):\(player.currentExternalSourceID?.rawValue ?? ""):\(player.pinnedSource?.pin.sourceID ?? ""):\(activeCustomSourceID ?? "")") {
             await loadQualities()
         }
-        .task(id: "\(player.currentTrack?.id ?? 0):\(player.servedQuality ?? ""):\(String(describing: player.localAudioPlaybackKind)):\(player.currentExternalSourceID?.rawValue ?? ""):\(downloads.isDownloaded(trackID: player.currentTrack?.id ?? 0)):\(downloads.offlineTracks.count)") {
+        .task(id: "\(player.currentTrack?.id ?? 0):\(player.servedQuality ?? ""):\(String(describing: player.localAudioPlaybackKind)):\(player.currentExternalSourceID?.rawValue ?? ""):\(player.currentTrack.map { downloads.isDownloaded(track: $0) } ?? false):\(downloads.offlineTracks.count)") {
             await loadCachedQualities()
         }
         .onChange(of: player.currentTrack?.id) { _ in
-            capProbeTask?.cancel()
-            probedCapKey = nil
             popoverPage = .quality
             sourceProbe.reset()
         }
@@ -453,7 +527,6 @@ private struct NowPlayingQualityPopoverContent: View {
             sourceProbe.reset()
         }
         .onDisappear {
-            capProbeTask?.cancel()
             sourceProbe.reset()
         }
     }
@@ -479,6 +552,13 @@ private struct NowPlayingQualityPopoverContent: View {
         }
         if let name = player.externalSource, !name.isEmpty {
             return (nil, String(localized: "\(name) · 音源"))
+        }
+        if let sourceID = activeCustomSourceID,
+           let customSource = customSources.sources.first(where: { $0.id == sourceID }) {
+            return (nil, String(localized: "\(customSource.name) · 音源"))
+        }
+        if settings.playbackSourceMode == .custom && !isLocalImportedTrack {
+            return (nil, String(localized: "自定义音源"))
         }
         if let source = player.currentExternalSourceID {
             return (nil, String(localized: "\(source.displayName) · 音源"))
@@ -512,22 +592,25 @@ private struct NowPlayingQualityPopoverContent: View {
                 let selected = isOptionSelected(option)
                 let isDownloaded = downloadedQualities.contains(option.quality)
                 let isLocallyAvailable = cachedQualities.contains(option.quality) || isDownloaded
-                let qualityCap: AudioQuality? = {
+                let isOfficialUnpermitted: Bool = {
                     guard let trackID = player.currentTrack?.id,
                           activeCustomSourceID == nil,
-                          player.currentExternalSourceID != .custom else { return nil }
-                    return player.officialQualityCap(for: trackID, sourceID: activeExternalPlatformSourceID)
+                          player.currentExternalSourceID != .custom,
+                          settings.playbackSourceMode != .custom else { return false }
+                    return player.isOfficialQualityUnpermitted(
+                        option.quality,
+                        for: trackID,
+                        sourceID: activeExternalPlatformSourceID
+                    )
                 }()
-                let isUnpermitted = !isLocallyAvailable && qualityCap.map {
-                    DownloadSourceSearch.rank(option.quality) > DownloadSourceSearch.rank($0)
-                } == true
+                let isUnpermitted = !isLocallyAvailable && (option.restriction != nil || isOfficialUnpermitted)
                 Button {
+                    let customPin = activeCustomSourceID.flatMap { sourceProbe.optionsAndPins(for: $0).pins[option.quality] }
                     isPresented = false
                     if isLocallyAvailable {
                         Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false, persistPreference: false) }
-                    } else if let sourceID = activeCustomSourceID,
-                              let pin = sourceProbe.optionsAndPins(for: sourceID).pins[option.quality] {
-                        Task { await player.switchSource(to: .custom(pin)) }
+                    } else if let customPin {
+                        Task { await player.switchSource(to: .custom(customPin)) }
                     } else {
                         Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false, persistPreference: false) }
                     }
@@ -552,7 +635,7 @@ private struct NowPlayingQualityPopoverContent: View {
                                 }
                             }
                         Spacer(minLength: 10)
-                        if let sizeText = option.fileSizeText(duration: player.duration) {
+                        if let sizeText = option.fileSizeText(duration: displayDuration) {
                             Text(sizeText)
                                 .font(.system(size: 15, weight: selected ? .medium : .regular))
                                 .monospacedDigit()
@@ -773,9 +856,11 @@ private struct NowPlayingQualityPopoverContent: View {
     }
 
     private var isPlayingOfficial: Bool {
-        player.currentExternalSourceID == nil
+        settings.playbackSourceMode != .custom
+            && player.currentExternalSourceID == nil
             && (player.externalSource?.isEmpty ?? true)
             && !player.playsDownloadedCopy
+            && !isLocalImportedTrack
     }
 
     private func canSwitchSource(for track: Track) -> Bool {
@@ -982,6 +1067,7 @@ private struct NowPlayingQualityPopoverContent: View {
         guard let track = player.currentTrack else { qualities = []; externalQualities = []; return }
         let id = track.id
         if let sourceID = activeCustomSourceID {
+            qualities = []
             externalQualities = []
             loading = false
             failed = false
@@ -1000,12 +1086,13 @@ private struct NowPlayingQualityPopoverContent: View {
                   activeExternalPlatformSourceID == source else { return }
             externalQualities = result
             loading = false
-            if isPresented {
-                probeOfficialQualityCapIfNeeded(for: track, sourceID: source, options: result)
-            }
             return
         }
-        if player.currentExternalSourceID == .custom {
+        if player.currentExternalSourceID == .custom
+            || settings.playbackSourceMode == .custom
+            || isLocalImportedTrack
+            || (player.servedQuality == nil && !settings.isAudioPlatformEnabled(track.provider)) {
+            qualities = []
             externalQualities = []
             loading = false
             failed = false
@@ -1030,67 +1117,10 @@ private struct NowPlayingQualityPopoverContent: View {
                 qualities = result
             }
             loading = false
-            if isPresented, !playsExternalSource {
-                probeOfficialQualityCapIfNeeded(for: track, sourceID: nil, options: result)
-            }
         } catch {
             guard !Task.isCancelled, player.currentTrack?.id == id, account.offlineScope == scope else { return }
             loading = false
             failed = true
-        }
-    }
-
-    /// Probes the highest listed tier once in the background when opening the
-    /// quality popover on an official source so unpermitted tiers lock immediately
-    /// without requiring the user to tap them first.
-    @MainActor
-    private func probeOfficialQualityCapIfNeeded(
-        for track: Track,
-        sourceID: AudioSourceID?,
-        options: [AudioQualityOption]
-    ) {
-        guard DownloadManager.shared.network.connected else { return }
-        let targetProvider = sourceID?.platform ?? track.provider
-        guard settings.isAudioPlatformEnabled(targetProvider) else { return }
-        let key = "\(account.offlineScope ?? "anon"):\(track.id):\(sourceID?.rawValue ?? "own")"
-        guard probedCapKey != key, player.officialQualityCap(for: track.id, sourceID: sourceID) == nil else { return }
-        guard let highest = options.max(by: {
-            DownloadSourceSearch.rank($0.quality) < DownloadSourceSearch.rank($1.quality)
-        }) else { return }
-        let current = currentQuality
-        if let current, DownloadSourceSearch.rank(current) >= DownloadSourceSearch.rank(highest.quality) {
-            probedCapKey = key
-            return
-        }
-        probedCapKey = key
-        let trackID = track.id
-        let isTrial = player.isTrial
-        capProbeTask?.cancel()
-        capProbeTask = Task { @MainActor in
-            if let sourceID {
-                let resolution = await AudioSourceResolver.resolve(track, source: sourceID, quality: highest.quality)
-                guard !Task.isCancelled, player.currentTrack?.id == trackID else { return }
-                if let actual = resolution.source?.quality {
-                    if DownloadSourceSearch.rank(actual) < DownloadSourceSearch.rank(highest.quality) {
-                        player.recordOfficialQualityCap(actual, for: trackID, sourceID: sourceID)
-                    }
-                } else if !isTrial, let current {
-                    player.recordOfficialQualityCap(current, for: trackID, sourceID: sourceID)
-                }
-            } else {
-                let data = try? await MusicLibrary.preferredSongURL(
-                    id: trackID, quality: highest.quality, alwaysHighest: true)
-                guard !Task.isCancelled, player.currentTrack?.id == trackID else { return }
-                if let data, data.freeTrialInfo == nil,
-                   let raw = data.url, track.playbackURL(raw) != nil,
-                   let actual = data.resolvedAudioQuality ?? data.level.flatMap(AudioQuality.init(rawValue:)) {
-                    if DownloadSourceSearch.rank(actual) < DownloadSourceSearch.rank(highest.quality) {
-                        player.recordOfficialQualityCap(actual, for: trackID, sourceID: nil)
-                    }
-                } else if !isTrial, let current {
-                    player.recordOfficialQualityCap(current, for: trackID, sourceID: nil)
-                }
-            }
         }
     }
 
@@ -1100,28 +1130,46 @@ private struct NowPlayingQualityPopoverContent: View {
             cachedQualities = []
             downloadedQualities = []
             cachedQualityOptions = []
+            localByteCounts = [:]
             return
         }
         let id = track.id
         var cachedSet: Set<AudioQuality> = []
         var downloadedSet: Set<AudioQuality> = []
+        var byteCounts: [AudioQuality: Int64] = [:]
         if SettingsManager.shared.enableAudioCache,
-           let cached = try? await AudioCache.shared.cachedQualities(for: id) {
-            cachedSet.formUnion(cached)
+           let entries = try? await AudioCache.shared.cachedEntries(for: track) {
+            for entry in entries {
+                if let q = AudioQuality(rawValue: entry.metadata.servedQuality ?? entry.metadata.requestedQuality) {
+                    cachedSet.insert(q)
+                    let diskBytes = (try? entry.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+                    let size = diskBytes ?? entry.metadata.byteCount
+                    if size > 0 {
+                        byteCounts[q] = max(byteCounts[q] ?? 0, size)
+                    }
+                }
+            }
         }
-        if let records = try? await OfflineStore.shared.availableRecords(accountScope: DownloadManager.scope, trackID: id) {
-            for record in records where !record.retainedBy.isEmpty {
-                if let q = AudioQuality(rawValue: record.descriptor.identity.quality) {
-                    downloadedSet.insert(q)
+        for candidateID in DownloadManager.shared.matchingOfflineTrackIDs(for: track, downloadedOnly: true) {
+            if let records = try? await OfflineStore.shared.availableRecords(accountScope: DownloadManager.scope, trackID: candidateID) {
+                for record in records where !record.retainedBy.isEmpty {
+                    if let q = AudioQuality(rawValue: record.descriptor.identity.quality) {
+                        downloadedSet.insert(q)
+                        let size = record.storedByteCount ?? record.descriptor.byteCount
+                        if size > 0 {
+                            byteCounts[q] = max(byteCounts[q] ?? 0, size)
+                        }
+                    }
                 }
             }
         }
         guard !Task.isCancelled, player.currentTrack?.id == id else { return }
         cachedQualities = cachedSet
         downloadedQualities = downloadedSet
+        localByteCounts = byteCounts
         cachedQualityOptions = cachedSet.union(downloadedSet)
             .sorted { (AudioQuality.allCases.firstIndex(of: $0) ?? 0) < (AudioQuality.allCases.firstIndex(of: $1) ?? 0) }
-            .map { AudioQualityOption(quality: $0, title: qualityTitle($0)) }
+            .map { AudioQualityOption(quality: $0, title: qualityTitle($0), byteCount: byteCounts[$0]) }
     }
 }
 /// Three flowing strokes identify lossless/high-resolution audio without a
@@ -1349,7 +1397,13 @@ private final class InlineSourceProbeModel: ObservableObject {
         for entry in source.sortedEntries {
             guard case .found(let found)? = entry.row.result else { continue }
             if let existing = bestByQuality[found.quality] {
-                if (found.byteCount ?? 0) > (existing.found.byteCount ?? 0) {
+                let newMatchesToken = CustomSourcePin.quality(token: entry.row.pin.token) == found.quality
+                let oldMatchesToken = CustomSourcePin.quality(token: existing.pin.token) == found.quality
+                if newMatchesToken != oldMatchesToken {
+                    if newMatchesToken {
+                        bestByQuality[found.quality] = (entry.row.pin, found)
+                    }
+                } else if (found.byteCount ?? 0) > (existing.found.byteCount ?? 0) {
                     bestByQuality[found.quality] = (entry.row.pin, found)
                 }
             } else {
@@ -1505,6 +1559,9 @@ private final class InlineSourceProbeModel: ObservableObject {
             return nil
         }
         guard !foundEntries.isEmpty else { return nil }
+        if let exactTier = foundEntries.first(where: { $0.value.quality == preferredQuality }) {
+            return exactTier.pin
+        }
         let targetRank = DownloadSourceSearch.rank(preferredQuality)
         if let exact = foundEntries.first(where: { DownloadSourceSearch.rank($0.value.quality) == targetRank }) {
             return exact.pin
@@ -1522,7 +1579,9 @@ private final class InlineSourceProbeModel: ObservableObject {
         let answer = await PlaybackSourceResolver.official(track)
         if answer.error == nil, answer.data?.freeTrialInfo == nil,
            let data = answer.data, let rawURL = data.url, track.playbackURL(rawURL) != nil {
-            let quality = data.level.flatMap(AudioQuality.init(rawValue:)) ?? SettingsManager.shared.preferredPlaybackQuality
+            let quality = data.resolvedAudioQuality
+                ?? data.level.flatMap(AudioQuality.init(rawValue:))
+                ?? SettingsManager.shared.preferredPlaybackQuality
             return (.available(quality), data)
         }
         // If the preferred tier (e.g. lossless/Hi-Res) was refused or returned a trial,
@@ -1531,7 +1590,9 @@ private final class InlineSourceProbeModel: ObservableObject {
            let fallback = try? await MusicLibrary.preferredSongURL(id: track.id, quality: .exhigh, alwaysHighest: false),
            fallback.freeTrialInfo == nil,
            let rawURL = fallback.url, track.playbackURL(rawURL) != nil {
-            let quality = fallback.level.flatMap(AudioQuality.init(rawValue:)) ?? .exhigh
+            let quality = fallback.resolvedAudioQuality
+                ?? fallback.level.flatMap(AudioQuality.init(rawValue:))
+                ?? .exhigh
             return (.available(quality), fallback)
         }
         if let error = answer.error {

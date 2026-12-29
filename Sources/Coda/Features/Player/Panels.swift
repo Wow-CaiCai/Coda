@@ -206,9 +206,11 @@ private struct LyricsPanelRow: View, Equatable {
 
 struct QueuePanel: View {
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var account: AccountStore
 
     var body: some View {
         let upcoming = player.upcomingTracks
+        let showsLikedIcon = !account.isLikedPlaylist(source: player.source)
         VStack(spacing: 0) {
             header(upcomingCount: upcoming.count)
             Divider().opacity(0.3)
@@ -218,14 +220,14 @@ struct QueuePanel: View {
                         PlaybackHandoffList()
                             .padding(.bottom, Theme.Spacing.small)
                         sectionLabel("正在播放")
-                        QueueRow(track: current, isCurrent: true)
+                        QueueRow(track: current, isCurrent: true, showsLikedIcon: showsLikedIcon)
 
                         if !upcoming.isEmpty {
                             sectionLabel("即将播放")
                                 .padding(.top, Theme.Spacing.control)
                             ForEach(Array(upcoming.prefix(100).enumerated()),
                                     id: \.offset) { index, track in
-                                QueueRow(track: track, isCurrent: false, upcomingIndex: index)
+                                QueueRow(track: track, isCurrent: false, upcomingIndex: index, showsLikedIcon: showsLikedIcon)
                             }
                         }
                     }
@@ -301,16 +303,18 @@ private struct QueueRow: View {
     let track: Track
     let isCurrent: Bool
     var upcomingIndex: Int? = nil
+    var showsLikedIcon: Bool = true
 
     private var player: PlayerService { .shared }
     @State private var isHovering = false
     @ObservedObject private var downloadState: TrackDownloadState
 
-    init(track: Track, isCurrent: Bool, upcomingIndex: Int? = nil) {
+    init(track: Track, isCurrent: Bool, upcomingIndex: Int? = nil, showsLikedIcon: Bool = true) {
         self.track = track
         self.isCurrent = isCurrent
         self.upcomingIndex = upcomingIndex
-        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
+        self.showsLikedIcon = showsLikedIcon
+        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track))
     }
 
     private var needsNetwork: Bool { !isCurrent && downloadState.needsNetwork }
@@ -357,7 +361,10 @@ private struct QueueRow: View {
             .allowsHitTesting(!needsNetwork)
 
             #if os(macOS)
-            TrackDownloadButton(track: track, isVisible: isHovering)
+            QueueRowStatusIcons(track: track, downloadState: downloadState, showsLikedIcon: showsLikedIcon, showsDownloadedIcon: false)
+            TrackDownloadButton(track: track, state: downloadState, isVisible: isHovering)
+            #else
+            QueueRowStatusIcons(track: track, downloadState: downloadState, showsLikedIcon: showsLikedIcon, showsDownloadedIcon: true)
             #endif
 
             ZStack {
@@ -386,5 +393,44 @@ private struct QueueRow: View {
         .background(.primary.opacity(isHovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: Theme.Radius.standard))
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
+    }
+}
+
+private struct QueueRowStatusIcons: View {
+    let track: Track
+    @ObservedObject var downloadState: TrackDownloadState
+    let showsLikedIcon: Bool
+    let showsDownloadedIcon: Bool
+    @EnvironmentObject private var account: AccountStore
+
+    private var isLiked: Bool {
+        account.provider(for: track).supportsFavoriteChanges && account.isLiked(track.id)
+    }
+
+    var body: some View {
+        let showsLiked = showsLikedIcon && isLiked
+        let showsDownloaded = showsDownloadedIcon && downloadState.isDownloaded
+        let showsCached = !downloadState.isDownloaded && downloadState.isCached
+        if showsLiked || showsDownloaded || showsCached {
+            HStack(spacing: 5) {
+                if showsLiked {
+                    PlayerFavoriteIcon(liked: true, size: 12, tint: Theme.accent)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("已收藏")
+                }
+                if showsDownloaded {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("已下载")
+                } else if showsCached {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("已缓存")
+                }
+            }
+            .allowsHitTesting(false)
+        }
     }
 }

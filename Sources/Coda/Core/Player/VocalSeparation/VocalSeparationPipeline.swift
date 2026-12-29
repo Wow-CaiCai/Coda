@@ -106,10 +106,13 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
     private let stateLock = NSCondition()
     private var isStopped = false
+    private var isBackgrounded = false
     private var currentTaskToken: UInt64 = 0
     private var calibration = CalibrationState()
     private var precomputeScheduled = false
     private var realtimeReachedEOF = false
+    private var realtimeStartModelFrame: Int64 = 0
+    private var actualEOFFrame: Int64?
 
     /// Called on an arbitrary queue when the pipeline transitions into active playback or fails.
     var onStatusChange: ((Bool, String?) -> Void)?
@@ -193,6 +196,26 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
     func setTargetVocalGain(_ gain: Float) {
         vocal_ring_buffer_set_target_vocal_gain(ringBuffer, gain)
+    }
+
+    /// Pauses eager whole-track precomputation while the app is backgrounded on iOS
+    /// so background Sing playback stays strictly at 1x real-time pace (~5% CPU) and
+    /// never triggers iOS's 80%/60s background CPU fatal watchdog.
+    func setBackgrounded(_ backgrounded: Bool) {
+        var shouldSchedulePrecompute = false
+        stateLock.lock()
+        let changed = isBackgrounded != backgrounded
+        isBackgrounded = backgrounded
+        if changed {
+            stateLock.broadcast()
+            if !backgrounded && !isStopped && !precomputeScheduled {
+                shouldSchedulePrecompute = true
+            }
+        }
+        stateLock.unlock()
+        if shouldSchedulePrecompute {
+            scheduleWholeTrackPrecomputeIfNeeded()
+        }
     }
 
     /// Temporarily pauses separation while `AudioPlayer` is mid-seek so stale pre-seek
@@ -328,18 +351,70 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         return valid && vocal_ring_buffer_generation(ringBuffer) == generation
     }
 
-    private func isPipelineRunning() -> Bool {
-        stateLock.lock()
-        let running = !isStopped
-        stateLock.unlock()
-        return running
-    }
-
     private func isRealtimeEOF() -> Bool {
         stateLock.lock()
         let eof = realtimeReachedEOF
         stateLock.unlock()
         return eof
+    }
+
+    private func isPrecomputePermittedLocked() -> Bool {
+        guard !isStopped, !isBackgrounded else { return false }
+        if ProcessInfo.processInfo.isLowPowerModeEnabled { return false }
+        let thermal = ProcessInfo.processInfo.thermalState
+        if thermal == .serious || thermal == .critical { return false }
+        return true
+    }
+
+    private func isPrecomputePermitted() -> Bool {
+        stateLock.lock()
+        let permitted = isPrecomputePermittedLocked()
+        stateLock.unlock()
+        return permitted
+    }
+
+    private func precomputeYieldInterval() -> TimeInterval {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return 0.15
+        case .fair: return 0.35
+        default: return 0.60
+        }
+    }
+
+    private func recordRealtimeStartModelFrame(_ frame: Int64) {
+        stateLock.lock()
+        realtimeStartModelFrame = max(0, frame)
+        stateLock.broadcast()
+        stateLock.unlock()
+    }
+
+    private func recordActualEOFFrame(_ frame: Int64) {
+        let clamped = max(0, frame)
+        stateLock.lock()
+        if let existing = actualEOFFrame {
+            actualEOFFrame = min(existing, clamped)
+        } else {
+            actualEOFFrame = clamped
+        }
+        stateLock.broadcast()
+        stateLock.unlock()
+    }
+
+    private func precomputeUpperBound(total: Int64) -> Int64 {
+        stateLock.lock()
+        let eof = realtimeReachedEOF
+        let knownEOF = actualEOFFrame
+        let startFrame = realtimeStartModelFrame
+        stateLock.unlock()
+        let clampedTotal = knownEOF.map { min(total, $0) } ?? total
+        return eof ? clampedTotal : min(clampedTotal, startFrame)
+    }
+
+    private func effectiveEOFFrame(total: Int64) -> Int64 {
+        stateLock.lock()
+        let knownEOF = actualEOFFrame
+        stateLock.unlock()
+        return knownEOF.map { min(total, $0) } ?? total
     }
 
     /// Calls `onStatusChange` with a lock-protected snapshot so concurrent `stop()`
@@ -388,7 +463,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             let interval: TimeInterval
             if consumed == lastConsumed {
                 idlePolls += 1
-                interval = idlePolls >= 3 ? 0.25 : 0.10
+                interval = idlePolls >= 6 ? 0.50 : (idlePolls >= 3 ? 0.25 : 0.10)
             } else {
                 lastConsumed = consumed
                 idlePolls = 0
@@ -419,6 +494,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
 
         let rateRatio = spec.sampleRate / outputSampleRate
         let startModelFrame = max(0, Int64((Double(startOutputFrame) * rateRatio).rounded()) + currentDelayOffsetFrames())
+        recordRealtimeStartModelFrame(startModelFrame)
 
         // Fast path: if whole-track instrumental cache is already completed, stream from disk with zero ANE load!
         if let cache = stemCache, cache.isCompleted {
@@ -516,7 +592,6 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         var originalWindowR: [Float] = []
         var originalReadIndex = 0
         var originalStartFrame: Int64 = startModelFrame
-        var hadUnderrunJump = false
 
         reader.seek(toModelFrame: modelCursor)
 
@@ -525,12 +600,12 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             if vocal_ring_buffer_take_underrun_flag(ringBuffer) {
                 let consumed = vocal_ring_buffer_consumed_frame_index(ringBuffer)
                 if consumed > outputFrameCursor + Int64(outputSampleRate * 0.25) {
-                    hadUnderrunJump = true
                     let jumpOut = consumed + Int64(outputSampleRate * 0.5)
                     let jumpModel = max(0, Int64((Double(jumpOut) * rateRatio).rounded()) + currentDelayOffsetFrames())
                     modelCursor = jumpModel
                     outputFrameCursor = jumpOut
                     originalStartFrame = jumpModel
+                    recordRealtimeStartModelFrame(jumpModel)
                     originalWindowL.removeAll(keepingCapacity: true)
                     originalWindowR.removeAll(keepingCapacity: true)
                     originalReadIndex = 0
@@ -562,11 +637,10 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             // Fast partial-cache hit: if we jumped into a region already cached on disk, stream cached blocks without ANE!
             if isFirstChunk,
                let cache = stemCache,
-               cache.containsRange(modelCursor, count: 16_384) {
-                let blockSize = 16_384
-                let orig = reader.readSequential(count: blockSize)
-                if orig.validCount > 0,
-                   let inst = cache.read(fromFrame: modelCursor, frameCount: orig.validCount) {
+               cache.containsRange(modelCursor, count: 16_384),
+               let inst = cache.read(fromFrame: modelCursor, frameCount: 16_384) {
+                let orig = reader.readSequential(count: inst.left.count)
+                if orig.validCount > 0 {
                     let count = min(orig.validCount, inst.left.count)
                     var vocL = [Float](repeating: 0, count: count)
                     var vocR = [Float](repeating: 0, count: count)
@@ -600,10 +674,13 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     modelCursor += Int64(count)
                     originalStartFrame = modelCursor
                     if modelCursor >= totalModelFrames {
-                        markRealtimeEOFAndSchedulePrecompute()
+                        markRealtimeEOFAndSchedulePrecompute(reachedEOFFrame: originalStartFrame)
                         break
                     }
                     continue
+                } else {
+                    markRealtimeEOFAndSchedulePrecompute(reachedEOFFrame: originalStartFrame)
+                    break
                 }
             }
 
@@ -612,7 +689,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 let firstRead = reader.readSequential(count: chunkSamples)
                 guard firstRead.validCount > 0 else {
                     vocal_ring_buffer_set_seek_mute(ringBuffer, false)
-                    markRealtimeEOFAndSchedulePrecompute()
+                    markRealtimeEOFAndSchedulePrecompute(reachedEOFFrame: originalStartFrame)
                     break
                 }
                 chunkL = firstRead.left
@@ -639,7 +716,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 let nextHop = reader.readSequential(count: hopSamples)
                 let newValid = retained + nextHop.validCount
                 guard newValid > 0 else {
-                    markRealtimeEOFAndSchedulePrecompute()
+                    markRealtimeEOFAndSchedulePrecompute(reachedEOFFrame: originalStartFrame)
                     break
                 }
                 if nextHop.validCount > 0 {
@@ -717,6 +794,15 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             if emitCount > 0 {
                 let remainingOrig = originalWindowL.count - originalReadIndex
                 let alignedCount = min(emitCount, remainingOrig)
+                guard alignedCount > 0 else {
+                    if isLastChunk {
+                        markRealtimeEOFAndSchedulePrecompute(reachedEOFFrame: originalStartFrame)
+                        break
+                    }
+                    modelCursor += Int64(hopSamples)
+                    isFirstChunk = false
+                    continue
+                }
                 let emittedModelFrame = originalStartFrame
                 originalStartFrame += Int64(alignedCount)
 
@@ -788,11 +874,7 @@ final class VocalSeparationPipeline: @unchecked Sendable {
             }
 
             if isLastChunk {
-                if startModelFrame == 0 && !hadUnderrunJump {
-                    stemCache?.markCompleted(totalWrittenFrames: originalStartFrame)
-                    releaseModelReference()
-                }
-                markRealtimeEOFAndSchedulePrecompute()
+                markRealtimeEOFAndSchedulePrecompute(reachedEOFFrame: originalStartFrame)
                 break
             }
 
@@ -802,11 +884,26 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         return nil
     }
 
-    private func markRealtimeEOFAndSchedulePrecompute() {
+    private func markRealtimeEOFAndSchedulePrecompute(reachedEOFFrame: Int64) {
+        let eofFrame = max(0, reachedEOFFrame)
         stateLock.lock()
         realtimeReachedEOF = true
+        if let existing = actualEOFFrame {
+            actualEOFFrame = min(existing, eofFrame)
+        } else {
+            actualEOFFrame = eofFrame
+        }
+        let effectiveEOF = actualEOFFrame ?? eofFrame
         stateLock.broadcast()
         stateLock.unlock()
+
+        if let cache = stemCache, !cache.isCompleted, effectiveEOF > 0 {
+            if cache.firstMissingRange(upTo: effectiveEOF) == nil {
+                cache.markCompleted(totalWrittenFrames: effectiveEOF)
+                releaseModelReference()
+                return
+            }
+        }
         scheduleWholeTrackPrecomputeIfNeeded()
     }
 
@@ -883,13 +980,29 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         }
     }
 
-    /// Background whole-track precomputation: fills ONLY uncomputed gaps in `VocalStemCache`
-    /// (never re-inferring chunks already written by real-time playback) at `.background` priority,
-    /// yielding whenever the real-time ring buffer needs ANE headroom.
+    /// Background gap backfill: fills ONLY uncomputed gaps behind the active real-time
+    /// playhead (or remaining gaps after real-time EOF), never racing ahead of real-time
+    /// streaming and never running while backgrounded on iOS or under thermal pressure.
     private func scheduleWholeTrackPrecomputeIfNeeded() {
         guard let cache = stemCache, !cache.isCompleted else { return }
         stateLock.lock()
-        guard !isStopped, !precomputeScheduled else {
+        guard isPrecomputePermittedLocked(), !precomputeScheduled else {
+            stateLock.unlock()
+            return
+        }
+        let eof = realtimeReachedEOF
+        let knownEOF = actualEOFFrame
+        let startFrame = realtimeStartModelFrame
+        stateLock.unlock()
+
+        let tentativeLimit = knownEOF.map { min(cache.totalFrames, $0) } ?? cache.totalFrames
+        let upperBound = eof ? tentativeLimit : min(tentativeLimit, startFrame)
+        guard upperBound > 0, cache.firstMissingRange(upTo: upperBound) != nil else {
+            return
+        }
+
+        stateLock.lock()
+        guard isPrecomputePermittedLocked(), !precomputeScheduled, !cache.isCompleted else {
             stateLock.unlock()
             return
         }
@@ -914,7 +1027,10 @@ final class VocalSeparationPipeline: @unchecked Sendable {
     }
 
     private func runWholeTrackPrecompute(cache: VocalStemCache) {
-        guard isPipelineRunning(), !cache.isCompleted else { return }
+        guard isPrecomputePermitted(), !cache.isCompleted else { return }
+        let initialBound = precomputeUpperBound(total: cache.totalFrames)
+        guard initialBound > 0, cache.firstMissingRange(upTo: initialBound) != nil else { return }
+
         guard let reader = try? Stereo44kFileReader(url: sourceURL, targetSampleRate: spec.sampleRate),
               let precomputeWorkspace = try? InferenceWorkspace(spec: spec) else {
             return
@@ -923,47 +1039,69 @@ final class VocalSeparationPipeline: @unchecked Sendable {
         let chunkSamples = (spec.dimT - 1) * spec.hopLength
         let hopSamples = chunkSamples / 2
         let tailKeep = chunkSamples - hopSamples
-        let total = reader.totalTargetFrames
+        var effectiveTotal = reader.totalTargetFrames
         let cushionFrames = UInt32(outputSampleRate * 4.5)
 
-        while isPipelineRunning() && !cache.isCompleted {
-            guard let gap = cache.firstMissingRange(upTo: total) else {
-                cache.markCompleted(totalWrittenFrames: total)
-                releaseModelReference()
+        // Reuse overlap-adder weights and chunk buffers across gaps so we never
+        // recompute cosine tables or reallocate 2 MB buffers per iteration.
+        var adder = ChunkOverlapAdder(chunkSize: chunkSamples, trimRatio: 0.10)
+        var chunkL = [Float](repeating: 0, count: chunkSamples)
+        var chunkR = [Float](repeating: 0, count: chunkSamples)
+        var origWinL: [Float] = []
+        var origWinR: [Float] = []
+        var previousGap: Range<Int64>?
+
+        while isPrecomputePermitted() && !cache.isCompleted {
+            let upperBound = precomputeUpperBound(total: effectiveTotal)
+            guard upperBound > 0, let gap = cache.firstMissingRange(upTo: upperBound) else {
+                if isRealtimeEOF() {
+                    let completionLimit = effectiveEOFFrame(total: effectiveTotal)
+                    if completionLimit > 0, cache.firstMissingRange(upTo: completionLimit) == nil {
+                        cache.markCompleted(totalWrittenFrames: completionLimit)
+                        releaseModelReference()
+                    }
+                }
                 break
             }
+            // Hard progress guard: never re-attempt the exact same gap.
+            if gap == previousGap {
+                break
+            }
+            previousGap = gap
 
             // Fill this contiguous missing gap `[gap.lowerBound ..< gap.upperBound)` sequentially
-            var adder = ChunkOverlapAdder(chunkSize: chunkSamples, trimRatio: 0.10)
+            adder.reset()
             var cursor = gap.lowerBound
             var writtenCursor = gap.lowerBound
             var isFirst = true
-
-            var chunkL = [Float](repeating: 0, count: chunkSamples)
-            var chunkR = [Float](repeating: 0, count: chunkSamples)
             var chunkValidCount = 0
-            var origWinL: [Float] = []
-            var origWinR: [Float] = []
+            origWinL.removeAll(keepingCapacity: true)
+            origWinR.removeAll(keepingCapacity: true)
             var origReadIdx = 0
+            var hitFileEOF = false
+            var wroteFramesInGap = false
 
             reader.seek(toModelFrame: cursor)
 
-            while isPipelineRunning() && !cache.isCompleted && writtenCursor < gap.upperBound {
+            while isPrecomputePermitted() && !cache.isCompleted && writtenCursor < gap.upperBound {
                 // Never compete with real-time ANE inference unless ring buffer has >= 4.5s cushion or EOF
-                while isPipelineRunning() &&
+                while isPrecomputePermitted() &&
                       !isRealtimeEOF() &&
                       vocal_ring_buffer_available_read(ringBuffer) < cushionFrames {
                     waitOnStateCondition(forTimeInterval: 0.15) {
-                        !self.isStopped
+                        self.isPrecomputePermittedLocked()
                             && !self.realtimeReachedEOF
                             && vocal_ring_buffer_available_read(self.ringBuffer) < cushionFrames
                     }
                 }
-                guard isPipelineRunning(), !cache.isCompleted else { return }
+                guard isPrecomputePermitted(), !cache.isCompleted else { return }
 
                 if isFirst {
                     let read = reader.readSequential(count: chunkSamples)
-                    guard read.validCount > 0 else { break }
+                    guard read.validCount > 0 else {
+                        hitFileEOF = true
+                        break
+                    }
                     chunkL = read.left
                     chunkR = read.right
                     chunkValidCount = read.validCount
@@ -986,7 +1124,10 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     }
                     let nextHop = reader.readSequential(count: hopSamples)
                     let newValid = retained + nextHop.validCount
-                    guard newValid > 0 else { break }
+                    guard newValid > 0 else {
+                        hitFileEOF = true
+                        break
+                    }
                     if nextHop.validCount > 0 {
                         chunkL.withUnsafeMutableBufferPointer { dst in
                             nextHop.left.withUnsafeBufferPointer { src in
@@ -1012,7 +1153,8 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                 }
 
                 let reachesGapEnd = cursor + Int64(chunkValidCount) >= gap.upperBound
-                let isLast = reachesGapEnd || (cursor + Int64(chunkValidCount) >= total) || (chunkValidCount < chunkSamples)
+                let truncatedByEOF = chunkValidCount < chunkSamples && !reachesGapEnd
+                let isLast = reachesGapEnd || (cursor + Int64(chunkValidCount) >= effectiveTotal) || (chunkValidCount < chunkSamples)
 
                 guard let separated = runModelChunk(
                     left: chunkL,
@@ -1021,12 +1163,12 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                     isRealtime: false,
                     shouldAbort: { [weak self] in
                         guard let self else { return true }
-                        return !self.isPipelineRunning() || cache.isCompleted
+                        return !self.isPrecomputePermitted() || cache.isCompleted
                     }
                 ) else { return }
 
                 let validForPush = isLast
-                    ? min(chunkValidCount, Int(max(0, min(gap.upperBound, total) - cursor)))
+                    ? min(chunkValidCount, Int(max(0, min(gap.upperBound, effectiveTotal) - cursor)))
                     : chunkValidCount
                 let combined = adder.push(
                     left: separated.left,
@@ -1042,8 +1184,11 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                         if spec.outputStem == .instrumental {
                             let outL = count == combined.left.count ? combined.left : Array(combined.left.prefix(count))
                             let outR = count == combined.right.count ? combined.right : Array(combined.right.prefix(count))
-                            cache.write(left: outL, right: outR, atFrame: writtenCursor)
+                            guard cache.write(left: outL, right: outR, atFrame: writtenCursor) else {
+                                return
+                            }
                             writtenCursor += Int64(count)
+                            wroteFramesInGap = true
                         } else {
                             let availOrig = origWinL.count - origReadIdx
                             let n = min(count, availOrig)
@@ -1056,7 +1201,9 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                                         vDSP_vsub(combined.right, 1, oRBuf.baseAddress!.advanced(by: origReadIdx), 1, &instR, 1, vDSP_Length(n))
                                     }
                                 }
-                                cache.write(left: instL, right: instR, atFrame: writtenCursor)
+                                guard cache.write(left: instL, right: instR, atFrame: writtenCursor) else {
+                                    return
+                                }
                                 origReadIdx += n
                                 if origReadIdx >= chunkSamples {
                                     origWinL.removeFirst(origReadIdx)
@@ -1064,18 +1211,39 @@ final class VocalSeparationPipeline: @unchecked Sendable {
                                     origReadIdx = 0
                                 }
                                 writtenCursor += Int64(n)
+                                wroteFramesInGap = true
                             }
                         }
                     }
                 }
 
-                if isLast { break }
+                if isLast {
+                    if truncatedByEOF {
+                        hitFileEOF = true
+                    }
+                    break
+                }
                 cursor += Int64(hopSamples)
                 isFirst = false
-                // Cooperative yield so background precomputation never competes with 120 fps CoreAnimation
-                waitOnStateCondition(forTimeInterval: 0.05) {
-                    !self.isStopped
+                // Thermal-aware cooperative yield so gap backfill stays cool and never
+                // competes with UI rendering. Wakes immediately on stop or backgrounding.
+                let yieldInterval = precomputeYieldInterval()
+                waitOnStateCondition(forTimeInterval: yieldInterval) {
+                    self.isPrecomputePermittedLocked() && !cache.isCompleted
                 }
+            }
+
+            if hitFileEOF {
+                recordActualEOFFrame(writtenCursor)
+                effectiveTotal = min(effectiveTotal, writtenCursor)
+                if effectiveTotal > 0, cache.firstMissingRange(upTo: effectiveTotal) == nil {
+                    cache.markCompleted(totalWrittenFrames: effectiveTotal)
+                    releaseModelReference()
+                    break
+                }
+            }
+            if !wroteFramesInGap {
+                break
             }
         }
         if cache.isCompleted {

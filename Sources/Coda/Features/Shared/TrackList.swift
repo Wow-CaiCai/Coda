@@ -27,6 +27,7 @@ enum RecommendationContext {
 private final class TrackRowPlaybackState: ObservableObject {
     struct Snapshot: Equatable {
         var trackID: Int?
+        var target: RecordingTarget?
         var isPlaying: Bool
         var showNowPlaying: Bool
     }
@@ -37,14 +38,25 @@ private final class TrackRowPlaybackState: ObservableObject {
 
     private init() {
         let player = PlayerService.shared
-        snapshot = Snapshot(trackID: player.currentTrack?.id, isPlaying: player.isPlaying,
-                            showNowPlaying: player.showNowPlaying)
+        snapshot = Snapshot(
+            trackID: player.currentTrack?.id,
+            target: player.currentTrack.map(RecordingTarget.init(track:)),
+            isPlaying: player.isPlaying,
+            showNowPlaying: player.showNowPlaying
+        )
         subscription = Publishers.CombineLatest3(
-            player.$currentTrack.map { $0?.id }.removeDuplicates(),
+            player.$currentTrack.removeDuplicates { $0?.id == $1?.id },
             player.$isPlaying.removeDuplicates(),
             player.$showNowPlaying.removeDuplicates()
         )
-        .map { Snapshot(trackID: $0.0, isPlaying: $0.1, showNowPlaying: $0.2) }
+        .map { track, isPlaying, showNowPlaying in
+            Snapshot(
+                trackID: track?.id,
+                target: track.map(RecordingTarget.init(track:)),
+                isPlaying: isPlaying,
+                showNowPlaying: showNowPlaying
+            )
+        }
         .removeDuplicates()
         .sink { [weak self] in self?.snapshot = $0 }
     }
@@ -54,17 +66,22 @@ private final class TrackRowPlaybackState: ObservableObject {
 /// actually changed invalidate on track skips, play/pause, or opening Now Playing.
 @MainActor
 private final class TrackRowPlaybackController: ObservableObject {
+    private var track: Track?
     private var trackID: Int = 0
+    private var titleKeys: Set<String> = []
     private var versionIDs: [Int] = []
+    private(set) var isExactCurrent = false
     private(set) var isCurrent = false
     private(set) var isPlaying = false
     private(set) var isAnimating = false
     private var subscription: AnyCancellable?
 
-    func bind(trackID: Int, versionIDs: [Int]) {
-        let changed = self.trackID != trackID || self.versionIDs != versionIDs
+    func bind(track: Track, versionIDs: [Int]) {
+        let changed = self.trackID != track.id || self.versionIDs != versionIDs
         if changed {
-            self.trackID = trackID
+            self.track = track
+            self.trackID = track.id
+            self.titleKeys = RecordingTitle(track.name).names(aliases: track.alias + track.transNames)
             self.versionIDs = versionIDs
             apply(TrackRowPlaybackState.shared.snapshot, notify: false)
         }
@@ -79,13 +96,31 @@ private final class TrackRowPlaybackController: ObservableObject {
     }
 
     private func apply(_ snapshot: TrackRowPlaybackState.Snapshot, notify: Bool) {
-        let nextCurrent = snapshot.trackID.map { $0 == trackID || versionIDs.contains($0) } ?? false
+        let nextExact = snapshot.trackID.map { $0 == trackID || versionIDs.contains($0) } ?? false
+        let nextCurrent: Bool
+        if nextExact {
+            nextCurrent = true
+        } else if let target = snapshot.target, let track, !titleKeys.isEmpty,
+                  !target.names.isDisjoint(with: titleKeys) {
+            nextCurrent = AudioCacheRecording.matches(
+                title: track.name,
+                artists: track.artists.map(\.name),
+                album: track.album.name,
+                duration: track.duration,
+                aliases: track.alias + track.transNames,
+                target: target
+            ) != nil
+        } else {
+            nextCurrent = false
+        }
         let nextPlaying = nextCurrent && snapshot.isPlaying
         let nextAnimating = nextPlaying && !snapshot.showNowPlaying
-        guard nextCurrent != isCurrent || nextPlaying != isPlaying || nextAnimating != isAnimating else {
+        guard nextExact != isExactCurrent || nextCurrent != isCurrent
+                || nextPlaying != isPlaying || nextAnimating != isAnimating else {
             return
         }
         if notify { objectWillChange.send() }
+        isExactCurrent = nextExact
         isCurrent = nextCurrent
         isPlaying = nextPlaying
         isAnimating = nextAnimating
@@ -215,7 +250,7 @@ struct TrackRow: View {
         self.onRemoved = onRemoved
         self.onRecommendationReduced = onRecommendationReduced
         self.onPlay = onPlay
-        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
+        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track))
     }
 
     private var versions: [AggregateSearch.Hit<Track>] { trackVersions[track.id] ?? [] }
@@ -277,7 +312,7 @@ struct TrackRow: View {
     }
 
     var body: some View {
-        let _ = rowPlayback.bind(trackID: track.id, versionIDs: versions.map(\.item.id))
+        let _ = rowPlayback.bind(track: track, versionIDs: versions.map(\.item.id))
         HStack(spacing: Theme.Spacing.control) {
             if !hidesLeadingIndex {
                 leadingIndicator
@@ -429,6 +464,11 @@ struct TrackRow: View {
 
     private func playSelectedTrack() {
         guard !needsNetwork, isPlayable else { return }
+        if rowPlayback.isCurrent && !rowPlayback.isExactCurrent,
+           let currentProvider = player.currentTrack?.provider,
+           currentProvider != track.provider {
+            ToastCenter.shared.show(String(localized: "已切换至 \(track.provider.name)"))
+        }
         onPlay()
     }
 
@@ -556,7 +596,7 @@ struct TrackRow: View {
                     .foregroundStyle(Theme.accent)
                     .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
             } else if isHovering, isPlayable, !highlightsTopRanks {
-                Button(action: onPlay) {
+                Button(action: playSelectedTrack) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -588,14 +628,15 @@ struct TrackRow: View {
         HStack(spacing: 8) {
             #if os(macOS)
             if isHovering || isCurrent {
+                let showsPause = rowPlayback.isExactCurrent && rowPlayback.isPlaying
                 Button {
-                    if isCurrent {
+                    if rowPlayback.isExactCurrent {
                         PlayerService.shared.togglePlayPause()
                     } else {
-                        onPlay()
+                        playSelectedTrack()
                     }
                 } label: {
-                    Image(systemName: rowPlayback.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: showsPause ? "pause.fill" : "play.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(isCurrent ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
                         .detailVibrantSecondary(!isCurrent)
@@ -603,8 +644,8 @@ struct TrackRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(rowPlayback.isPlaying ? "暂停" : "播放")
-                .help(rowPlayback.isPlaying ? "暂停" : "播放")
+                .accessibilityLabel(showsPause ? "暂停" : "播放")
+                .help(showsPause ? "暂停" : "播放")
             }
             if !showsMoreMenu && showsLikeButton {
                 TrackRowFavoriteIcon(track: track)
@@ -1149,7 +1190,7 @@ private enum TrackRowMacMenu {
         guard !LocalImportedMusic.shared.isLocalImport(track.id),
               track.platformSong?.kugou?.cloud == nil else { return }
         let downloads = DownloadManager.shared
-        let state = downloads.trackState(for: track.id)
+        let state = downloads.trackState(for: track)
         let activeStatuses: [DownloadStatus] = [.queued, .resolving, .downloading, .verifying, .waitingNetwork]
 
         if state.isDownloaded {
@@ -1177,12 +1218,15 @@ private enum TrackRowMacMenu {
                 for asset in state.downloadedAssets {
                     let title = String(localized: "移除\(asset.displayQuality)（\(asset.formattedSize)）")
                     sub.addItem(ActionItem(title: title, systemImage: "trash") {
-                        Task { await downloads.deleteLocalAudio(assetID: asset.id, trackID: track.id) }
+                        Task { await downloads.deleteLocalAudio(assetID: asset.id, trackID: asset.trackID) }
                     })
                 }
             } else {
                 sub.addItem(ActionItem(title: String(localized: "移除下载"), systemImage: "trash") {
-                    Task { await downloads.deleteLocalAudio(trackID: track.id) }
+                    Task {
+                        let ids = Set(downloads.matchingOfflineTrackIDs(for: track, downloadedOnly: true))
+                        _ = await downloads.deleteLocalAudio(trackIDs: ids)
+                    }
                 })
             }
             let item = NSMenuItem(title: String(localized: "下载…"), action: nil, keyEquivalent: "")

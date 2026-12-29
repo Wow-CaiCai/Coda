@@ -19,7 +19,7 @@ struct TrackDownloadButton: View {
         self.isVisible = isVisible
         self.showsCompleted = showsCompleted
         self.reservesSpace = reservesSpace
-        _state = ObservedObject(wrappedValue: state ?? DownloadManager.shared.trackState(for: track.id))
+        _state = ObservedObject(wrappedValue: state ?? DownloadManager.shared.trackState(for: track))
     }
 
     private var showsControl: Bool {
@@ -133,7 +133,8 @@ private struct TrackDownloadControl: View {
         isRemoving = true
         Task {
             defer { isRemoving = false }
-            let succeeded = await downloads.deleteLocalAudio(trackIDs: [track.id])
+            let ids = Set(downloads.matchingOfflineTrackIDs(for: track, downloadedOnly: true))
+            let succeeded = await downloads.deleteLocalAudio(trackIDs: ids)
             if !succeeded { ToastCenter.shared.show(String(localized: "部分下载未能移除，请重试")) }
         }
     }

@@ -461,9 +461,9 @@ struct SongURLData: Decodable, Hashable {
         if let level, !level.isEmpty { return nil }
         if ["flac", "alac", "wav", "ape"].contains(type?.lowercased() ?? "") { return .lossless }
         guard br > 0 else { return nil }
-        if br <= 128_000 { return .standard }
-        if br <= 192_000 { return .higher }
-        if br <= 320_000 { return .exhigh }
+        if br <= 160_000 { return .standard }
+        if br <= 224_000 { return .higher }
+        if br <= 360_000 { return .exhigh }
         return nil
     }
 
@@ -838,7 +838,8 @@ struct AudioQualityOption: Identifiable, Equatable {
     var badgeText: String {
         switch quality {
         case .standard: return String(localized: "标准")
-        case .higher, .exhigh: return String(localized: "高品质")
+        case .higher: return String(localized: "较高")
+        case .exhigh: return String(localized: "高品质")
         case .lossless: return String(localized: "无损")
         case .hires: return "Hi-Res"
         case .jyeffect: return String(localized: "环绕")
@@ -853,7 +854,7 @@ struct AudioQualityOption: Identifiable, Equatable {
             return Self.formattedMB(Double(byteCount), estimated: false)
         }
         guard duration.isFinite, duration > 0 else { return nil }
-        let bps = bitrate
+        let bps = bitrate.flatMap(AudioQualityCheck.bitrateBPS)
             ?? Self.parsedBitrateBPS(from: title)
             ?? Self.typicalBitrateBPS(for: quality)
         guard bps > 0 else { return nil }
@@ -880,7 +881,10 @@ struct AudioQualityOption: Identifiable, Equatable {
         case .higher: return 192_000
         case .exhigh: return 320_000
         case .lossless: return 900_000
-        case .hires, .jyeffect, .sky, .jymaster: return 2_400_000
+        case .hires: return 1_700_000
+        case .jyeffect: return 1_800_000
+        case .sky: return 2_200_000
+        case .jymaster: return 3_200_000
         }
     }
 

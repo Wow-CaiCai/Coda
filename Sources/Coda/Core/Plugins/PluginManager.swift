@@ -164,7 +164,7 @@ final class PluginManager: ObservableObject {
     /// Stream sources of source-only plugins, by source id.
     private var foreignSources: [String: ScriptAudioSource] = [:]
     private var bootstrapTask: Task<Void, Never>?
-    private var isBootstrapped = false
+    private(set) var isBootstrapped = false
 
     /// Synced plugins waiting for the user's one confirmation: id → digest.
     @Published private(set) var awaitingApproval: [String: String] =
@@ -314,7 +314,11 @@ final class PluginManager: ObservableObject {
         }
         guard candidates != lyricProviders else { return }
         lyricProviders = candidates
-        Task { await LyricsSelectionCache.shared.clear() }
+        AudioCache.invalidateBestOffers()
+        Task {
+            await BestOfferMemory.shared.removeAll()
+            await LyricsSelectionCache.shared.clear()
+        }
     }
 
     // MARK: - Running

@@ -151,7 +151,7 @@ struct NowPlayingView: View {
         #endif
         .onAppear {
             if iPadPanel == .comments, let track = player.currentTrack, iPadComments?.trackID != track.id {
-                iPadComments = SongCommentsStore(trackID: track.id)
+                iPadComments = SongCommentsStore(track: track)
             }
         }
         .onChange(of: player.currentTrack?.id) { _ in
@@ -1559,7 +1559,6 @@ struct NowPlayingView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: Theme.Spacing.control) {
-                #if os(iOS)
                 if player.lyricsLoadFailed {
                     Text("歌词加载失败")
                         .foregroundStyle(.white.opacity(0.6))
@@ -1571,9 +1570,6 @@ struct NowPlayingView: View {
                 } else {
                     ProgressView().controlSize(.small).tint(.white)
                 }
-                #else
-                ProgressView().controlSize(.small).tint(.white)
-                #endif
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -2529,8 +2525,11 @@ private struct LyricsSourceMenu: View {
     @ObservedObject private var settings = SettingsManager.shared
 
     private var selectedSourceTitle: String {
-        let mode = LyricsSource.saved(for: player.currentTrack?.id ?? 0)
-        if mode == .automatic && player.lyricsSourceLoading { return "自动优选中…" }
+        if player.lyricsSourceLoading {
+            return player.lyricsSource == .automatic
+                ? "自动优选中…"
+                : "正在加载\(player.lyricsSource.title)…"
+        }
         guard let source = player.resolvedLyricsSource else { return "" }
         let wordTimed = player.lyrics?.lines.contains { ($0.words?.count ?? 0) > 1 } == true
         let format = player.lyrics?.isInstrumental == true ? "纯音乐" : (wordTimed ? "逐字歌词" : "逐行歌词")

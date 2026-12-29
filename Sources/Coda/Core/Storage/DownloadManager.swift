@@ -46,6 +46,7 @@ final class TrackProgressState: ObservableObject {
 final class TrackDownloadState: ObservableObject {
     struct DownloadedAsset: Equatable, Identifiable {
         let id: String
+        let trackID: Int
         let quality: String
         let byteCount: Int64
 
@@ -71,6 +72,7 @@ final class TrackDownloadState: ObservableObject {
         var needsNetwork = false
     }
     let trackID: Int
+    fileprivate var track: Track?
     let progress = TrackProgressState()
     @Published private(set) var value = Value()
 
@@ -117,13 +119,75 @@ final class DownloadManager: ObservableObject {
     private(set) var downloadedTracks: [OfflineLibraryTrack] = []
     private(set) var downloadedTrackIDs: Set<Int> = []
     private(set) var offlineTracksByID: [Int: OfflineLibraryTrack] = [:]
+    private var offlineTracksByTitleKey: [String: [OfflineLibraryTrack]] = [:]
     /// Songs the platform's song cache can play without the network. Downloads
     /// know nothing about the cache, but a row offline needs one answer.
     @Published private(set) var cachedTrackIDs: Set<Int> = []
+    private var cachedRecordings: Set<AudioCacheRecording> = []
+    private var cachedRecordingsByTitleKey: [String: [AudioCacheRecording]] = [:]
     private(set) var jobsByTrackID: [Int: DownloadJob] = [:]
     private(set) var pendingJobsByTrackID: [Int: DownloadJob] = [:]
     func isDownloaded(trackID: Int) -> Bool { downloadedTrackIDs.contains(trackID) }
+    func isDownloaded(track: Track) -> Bool {
+        if downloadedTrackIDs.contains(track.id) { return true }
+        return !matchingOfflineTracks(for: track, downloadedOnly: true).isEmpty
+    }
+    func isCached(track: Track) -> Bool {
+        if cachedTrackIDs.contains(track.id) { return true }
+        guard !cachedRecordingsByTitleKey.isEmpty else { return false }
+        let target = RecordingTarget(track: track)
+        guard !target.names.isEmpty, !target.artists.isEmpty else { return false }
+        for name in target.names {
+            guard let bucket = cachedRecordingsByTitleKey[name] else { continue }
+            for recording in bucket where recording.matchScore(for: target) != nil {
+                return true
+            }
+        }
+        return false
+    }
     func isAvailableOffline(trackID: Int) -> Bool { offlineTracksByID[trackID] != nil || cachedTrackIDs.contains(trackID) }
+
+    /// Downloaded/offline tracks from any platform that match `track`'s exact
+    /// recording (same song, artist, album, version, and duration), with an
+    /// exact `track.id` match placed first.
+    func matchingOfflineTracks(for track: Track, downloadedOnly: Bool = false) -> [OfflineLibraryTrack] {
+        var results: [OfflineLibraryTrack] = []
+        if let exact = offlineTracksByID[track.id], !downloadedOnly || exact.isDownloaded {
+            results.append(exact)
+        }
+        let target = RecordingTarget(track: track)
+        guard !target.names.isEmpty, !target.artists.isEmpty else { return results }
+        var seen: Set<Int> = [track.id]
+        var scored: [(item: OfflineLibraryTrack, score: Double)] = []
+        for name in target.names {
+            guard let bucket = offlineTracksByTitleKey[name] else { continue }
+            for item in bucket where seen.insert(item.id).inserted {
+                if downloadedOnly, !item.isDownloaded { continue }
+                if let score = AudioCacheRecording.matches(
+                    title: item.track.name,
+                    artists: item.track.artists.map(\.name),
+                    album: item.track.album.name,
+                    duration: item.track.duration,
+                    aliases: item.track.alias + item.track.transNames,
+                    target: target
+                ) {
+                    scored.append((item, score))
+                }
+            }
+        }
+        scored.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.item.downloadedAt > $1.item.downloadedAt
+        }
+        results.append(contentsOf: scored.map(\.item))
+        return results
+    }
+
+    func matchingOfflineTrackIDs(for track: Track, downloadedOnly: Bool = false) -> [Int] {
+        let matched = matchingOfflineTracks(for: track, downloadedOnly: downloadedOnly).map(\.id)
+        if matched.contains(track.id) { return matched }
+        return [track.id] + matched
+    }
     var pendingJobs: [DownloadJob] {
         jobs.filter { !$0.owners.isEmpty && $0.status != .complete && $0.status != .cancelled }
     }
@@ -1333,8 +1397,19 @@ final class DownloadManager: ObservableObject {
 
     func refreshCachedTracks() async {
         let ids = await cachedTracks()
-        guard ids != cachedTrackIDs else { return }
+        let recordings: Set<AudioCacheRecording> = SettingsManager.shared.enableAudioCache
+            ? ((try? await AudioCache.shared.cachedRecordings()) ?? [])
+            : []
+        guard ids != cachedTrackIDs || recordings != cachedRecordings else { return }
         cachedTrackIDs = ids
+        cachedRecordings = recordings
+        var byTitleKey: [String: [AudioCacheRecording]] = [:]
+        for recording in recordings {
+            for key in recording.lookupKeys where !key.isEmpty {
+                byTitleKey[key, default: []].append(recording)
+            }
+        }
+        cachedRecordingsByTitleKey = byTitleKey
         refreshTrackStates()
     }
 
@@ -1392,7 +1467,7 @@ final class DownloadManager: ObservableObject {
 
     func cachedAudioInfos(for track: Track) async -> [CachedAudioInfo] {
         guard SettingsManager.shared.enableAudioCache,
-              let entries = try? await AudioCache.shared.cachedEntries(for: track.id),
+              let entries = try? await AudioCache.shared.cachedEntries(for: track),
               !entries.isEmpty else {
             return []
         }
@@ -1435,15 +1510,16 @@ final class DownloadManager: ObservableObject {
         let header: Data = {
             guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return Data() }
             defer { try? handle.close() }
-            return (try? handle.read(upToCount: 16)) ?? Data()
+            return (try? handle.read(upToCount: 42)) ?? Data()
         }()
         let extFormat = OfflineAudioFormat(rawValue: fileURL.pathExtension.lowercased())
         guard let format = CustomSourceDownload.format(header: header) ?? extFormat else { return nil }
 
+        let fallbackTier = requestedQuality.flatMap(AudioQuality.init(rawValue:)) ?? .exhigh
         let quality = servedQuality.flatMap(AudioQuality.init(rawValue:))
+            ?? AudioQualityCheck.localTier(url: fileURL, bitrate: bitrate.map(Double.init), fallback: fallbackTier)
             ?? (duration > 0 ? CustomSourceDownload.servedQuality(header: header, format: format, byteCount: byteCount, duration: duration) : nil)
-            ?? requestedQuality.flatMap(AudioQuality.init(rawValue:))
-            ?? .exhigh
+            ?? fallbackTier
 
         return CachedAudioInfo(
             fileURL: fileURL,
@@ -1586,9 +1662,9 @@ final class DownloadManager: ObservableObject {
         guard SettingsManager.shared.enableAudioCache else { return nil }
         let cacheEntry: AudioCacheEntry?
         if let targetQuality {
-            cacheEntry = try? await AudioCache.shared.entry(for: track.id, quality: targetQuality)
+            cacheEntry = try? await AudioCache.shared.entry(for: track, quality: targetQuality)
         } else {
-            cacheEntry = try? await AudioCache.shared.fallbackEntry(for: track.id)
+            cacheEntry = try? await AudioCache.shared.fallbackEntry(for: track)
         }
         guard let cacheEntry else { return nil }
         let leaseID = await AudioCache.shared.retain(cacheEntry)
@@ -2030,6 +2106,14 @@ final class DownloadManager: ObservableObject {
     }
     private func rebuildDownloadIndex() {
         offlineTracksByID = Dictionary(offlineTracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var byTitleKey: [String: [OfflineLibraryTrack]] = [:]
+        for item in offlineTracks {
+            let keys = RecordingTitle(item.track.name).names(aliases: item.track.alias + item.track.transNames)
+            for key in keys where !key.isEmpty {
+                byTitleKey[key, default: []].append(item)
+            }
+        }
+        offlineTracksByTitleKey = byTitleKey
         downloadedTracks = offlineTracks.filter(\.isDownloaded)
         downloadedTrackIDs = Set(downloadedTracks.map(\.id))
         downloadedTrackIDs.formUnion(jobs.filter { $0.status == .complete && !$0.owners.isEmpty }.map { $0.track.id })
@@ -2047,6 +2131,17 @@ final class DownloadManager: ObservableObject {
         return state
     }
 
+    /// Track-aware overload so cached / downloaded icons and offline status
+    /// stay in sync across platforms for the same recording.
+    func trackState(for track: Track) -> TrackDownloadState {
+        let state = trackState(for: track.id)
+        if state.track == nil {
+            state.track = track
+            refresh(state)
+        }
+        return state
+    }
+
     private func refreshTrackStates() {
         var dropped: [Int] = []
         for (trackID, box) in trackStates {
@@ -2060,24 +2155,35 @@ final class DownloadManager: ObservableObject {
         // A cached copy only stands in when the network is gone; online, the
         // song's own playability decides, as it does upstream.
         let isCached = cachedTrackIDs.contains(state.trackID)
+            || (state.track.map { self.isCached(track: $0) } ?? false)
         let cachedOffline = network.isKnown && !network.connected && isCached
         let isLocalImport = LocalImportedMusic.shared.isLocalImport(state.trackID)
-        let isOffline = offlineTracksByID[state.trackID] != nil || isLocalImport || cachedOffline
-        let downloadedAssets: [TrackDownloadState.DownloadedAsset] = (offlineTracksByID[state.trackID]?.assets ?? [])
-            .filter { !$0.retainedBy.isEmpty }
+        let matchedOffline: [OfflineLibraryTrack] = state.track.map { matchingOfflineTracks(for: $0) }
+            ?? (offlineTracksByID[state.trackID].map { [$0] } ?? [])
+        let isOffline = !matchedOffline.isEmpty || isLocalImport || cachedOffline
+        let isDownloaded = downloadedTrackIDs.contains(state.trackID)
+            || matchedOffline.contains(where: \.isDownloaded)
+        var seenAssetIDs: Set<String> = []
+        let downloadedAssets: [TrackDownloadState.DownloadedAsset] = matchedOffline
+            .flatMap { item in
+                item.assets
+                    .filter { !$0.retainedBy.isEmpty && seenAssetIDs.insert($0.id).inserted }
+                    .map { (trackID: item.id, record: $0) }
+            }
             .sorted { lhs, rhs in
-                let l = AudioQuality(rawValue: lhs.descriptor.identity.quality).map { AudioQuality.allCases.firstIndex(of: $0) ?? 0 } ?? 0
-                let r = AudioQuality(rawValue: rhs.descriptor.identity.quality).map { AudioQuality.allCases.firstIndex(of: $0) ?? 0 } ?? 0
-                return l != r ? l < r : lhs.expectedFileSize < rhs.expectedFileSize
+                let l = AudioQuality(rawValue: lhs.record.descriptor.identity.quality).map { AudioQuality.allCases.firstIndex(of: $0) ?? 0 } ?? 0
+                let r = AudioQuality(rawValue: rhs.record.descriptor.identity.quality).map { AudioQuality.allCases.firstIndex(of: $0) ?? 0 } ?? 0
+                return l != r ? l < r : lhs.record.expectedFileSize < rhs.record.expectedFileSize
             }
             .map {
                 TrackDownloadState.DownloadedAsset(
-                    id: $0.id,
-                    quality: $0.descriptor.identity.quality,
-                    byteCount: $0.expectedFileSize
+                    id: $0.record.id,
+                    trackID: $0.trackID,
+                    quality: $0.record.descriptor.identity.quality,
+                    byteCount: $0.record.expectedFileSize
                 )
             }
-        state.apply(.init(jobID: job?.id, status: job?.status, isDownloaded: downloadedTrackIDs.contains(state.trackID),
+        state.apply(.init(jobID: job?.id, status: job?.status, isDownloaded: isDownloaded,
                           downloadedAssets: downloadedAssets,
                           isCached: isCached,
                           isOffline: isOffline, needsNetwork: network.isKnown && !network.connected && !isOffline))

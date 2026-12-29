@@ -244,9 +244,11 @@ final class VocalStemCache {
     }
 
     /// Writes stereo interleaved 16-bit PCM instrumental frames starting at `frameOffset`.
-    func write(left: [Float], right: [Float], atFrame frameOffset: Int64) {
+    /// Returns `true` if the frames were written and recorded in `writtenRanges`.
+    @discardableResult
+    func write(left: [Float], right: [Float], atFrame frameOffset: Int64) -> Bool {
         let count = min(left.count, right.count)
-        guard count > 0, frameOffset >= 0 else { return }
+        guard count > 0, frameOffset >= 0 else { return false }
 
         // Vectorized interleave + clamp [-1, 1] + Float32 -> Int16 conversion
         var interleavedF32 = [Float](repeating: 0, count: count * 2)
@@ -277,7 +279,7 @@ final class VocalStemCache {
 
         lock.lock()
         defer { lock.unlock() }
-        guard let handle = fileHandle else { return }
+        guard let handle = fileHandle else { return false }
         let byteOffset = UInt64(Self.headerBytes) + UInt64(frameOffset) * 2 * UInt64(MemoryLayout<Int16>.size)
         do {
             try handle.seek(toOffset: byteOffset)
@@ -302,8 +304,10 @@ final class VocalStemCache {
                first.upperBound >= totalFrames {
                 markCompletedLocked(totalWrittenFrames: first.upperBound)
             }
+            return true
         } catch {
             // Best-effort temporary cache; inference continues in RAM regardless.
+            return false
         }
     }
 

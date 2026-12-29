@@ -118,6 +118,23 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         }
     }
 
+    /// Missing byte ranges strictly before the current active stream position
+    /// (for example, the prefix skipped by an initial seek on a mid-song quality
+    /// switch), so backfill can run immediately without duplicating the live tail.
+    func leadingMissingRangesSnapshot() -> MissingRangesSnapshot? {
+        queue.sync {
+            guard !closed, !finished, let totalLength, totalLength > 0 else { return nil }
+            let missing = ranges.leadingMissingRanges()
+            guard !missing.isEmpty else { return nil }
+            return MissingRangesSnapshot(
+                ranges: missing,
+                totalLength: totalLength,
+                contentType: contentType,
+                validator: validator
+            )
+        }
+    }
+
     func cancel() {
         queue.async {
             self.closed = true

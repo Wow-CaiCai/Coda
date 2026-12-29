@@ -118,13 +118,16 @@ enum PlaybackSourceResolver {
     static let catchUp: TimeInterval = 2.5
 
     /// Asks the track's own platform.
-    static func official(_ track: Track) async -> Official {
+    static func official(_ track: Track, goal explicitGoal: QualityRace.Goal? = nil) async -> Official {
         let settings = SettingsManager.shared
-        let preferSpatial = settings.preferSpatialAudio
-        let quality = settings.preferredPlaybackQuality
-        let alwaysHighest = settings.alwaysHighestAudioQuality
+        let preferSpatial = explicitGoal?.spatial ?? settings.preferSpatialAudio
+        let quality = explicitGoal?.wanted ?? settings.preferredPlaybackQuality
+        let alwaysHighest = explicitGoal.map { !$0.strict } ?? settings.alwaysHighestAudioQuality
         let trackID = track.id
         do {
+            if let explicitGoal, explicitGoal.strict, !explicitGoal.spatial {
+                return Official(data: try await MusicLibrary.songURL(ids: [trackID], level: explicitGoal.wanted.rawValue).first)
+            }
             // Query the spatial mix and the expected tier concurrently so songs
             // without spatial audio don't pay two sequential network round-trips.
             if preferSpatial, quality != .sky {
@@ -154,8 +157,14 @@ enum PlaybackSourceResolver {
     /// serving the expected tier plays (`QualityRace`).
     static func resolve(_ track: Track, official known: Official? = nil,
                         excluding excluded: Set<AudioSourceID> = [],
-                        purpose: AudioSourceResolver.Purpose = .playback) async -> Resolution {
-        let goal = QualityRace.Goal.current
+                        purpose: AudioSourceResolver.Purpose = .playback,
+                        goal explicitGoal: QualityRace.Goal? = nil) async -> Resolution {
+        await PluginManager.shared.bootstrap()
+        if Task.isCancelled {
+            return Resolution(failure: PlaybackFailure(platform: platformName(track),
+                                                       reason: PlaybackFailure.describe(CancellationError())))
+        }
+        let goal = explicitGoal ?? QualityRace.Goal.current
         let wanted = goal.wanted
         let mode = SettingsManager.shared.playbackSourceMode
         let start = Date()
@@ -167,7 +176,7 @@ enum PlaybackSourceResolver {
         switch mode {
         case .custom:
             // An encrypted file arrives decrypted (`AudioSourceResolver`).
-            resolution = await resolveCustom(track, excluding: excluded, wanted: wanted)
+            resolution = await resolveCustom(track, excluding: excluded, goal: goal)
         case .official:
             resolution = await resolveRace(track, official: known, excluding: excluded.union([.custom]),
                                            purpose: purpose, goal: goal)
@@ -227,7 +236,7 @@ enum PlaybackSourceResolver {
                 resolution.url = nil
                 resolution.data = nil
                 if external.id == .custom, !Task.isCancelled {
-                    let retry = await AudioSourceResolver.resolve(track, quality: wanted, excluding: excluded)
+                    let retry = await AudioSourceResolver.resolve(track, quality: wanted, goal: goal, excluding: excluded)
                     resolution.failure.sources += retry.failures
                     resolution.attemptedSources.formUnion(retry.attemptedSources)
                     if let source = retry.source {
@@ -253,13 +262,13 @@ enum PlaybackSourceResolver {
 
     /// Only the custom sources; the platforms are never asked.
     private static func resolveCustom(_ track: Track, excluding excluded: Set<AudioSourceID>,
-                                      wanted: AudioQuality) async -> Resolution {
+                                      goal: QualityRace.Goal) async -> Resolution {
         var failure = PlaybackFailure()
         guard await CustomAudioSource().isAvailable() else {
             failure.sources = [.init(source: .custom, reason: CustomSourceDownload.Failure.noSource.localizedDescription)]
             return Resolution(failure: failure)
         }
-        let replacement = await AudioSourceResolver.resolve(track, quality: wanted, excluding: excluded)
+        let replacement = await AudioSourceResolver.resolve(track, quality: goal.wanted, goal: goal, excluding: excluded)
         failure.sources = replacement.failures
         return Resolution(url: replacement.source?.url, external: replacement.source,
                           attemptedSources: replacement.attemptedSources, failure: failure)
@@ -309,7 +318,7 @@ enum PlaybackSourceResolver {
         // Step 1: When "prefer track's own platform" is enabled, ask the own platform first.
         var answered = known
         if asksOwnFirst && answered == nil {
-            answered = await Self.official(track)
+            answered = await Self.official(track, goal: goal)
             if Task.isCancelled {
                 return Resolution(failure: PlaybackFailure(platform: platformName(track),
                                                            reason: PlaybackFailure.describe(CancellationError())))
@@ -333,9 +342,10 @@ enum PlaybackSourceResolver {
         var failure = PlaybackFailure(platform: platformName(track),
                                       official: answered.flatMap { reason($0, url: officialURL, track: track) })
 
-        // If "prefer track's own platform" is enabled and it already satisfies the expected
-        // quality tier, play it immediately without querying other platforms or custom sources.
-        if asksOwnFirst && officialFullStream && (goal.meets(officialQuality) || goal.meetsTier(officialQuality)) {
+        // If "prefer track's own platform" is enabled and it already satisfies the full
+        // playback goal (including spatial or strict extended tier), play it immediately
+        // without querying other platforms or custom sources.
+        if asksOwnFirst && officialFullStream && goal.meets(officialQuality) {
             PlaybackDiagnostics.note("  race winner=official (own platform satisfied goal)")
             return Resolution(url: officialURL, data: official.data, attemptedSources: [],
                               failure: failure, official: answered)
@@ -371,7 +381,7 @@ enum PlaybackSourceResolver {
                     if let preKnown {
                         result = preKnown
                     } else {
-                        result = await Self.official(track)
+                        result = await Self.official(track, goal: goal)
                     }
                     let url = result.data?.url.flatMap { track.playbackURL($0) }
                     let isFull = url != nil && result.data?.freeTrialInfo == nil
@@ -533,8 +543,8 @@ enum PlaybackSourceResolver {
     }
 
     private static func qualityTierRank(_ served: AudioQuality?, goal: QualityRace.Goal) -> Int {
-        if goal.meets(served) { return 200 }
-        if goal.meetsTier(served) { return 100 }
+        if goal.meets(served) { return 300 }
+        if goal.meetsTier(served) { return 100 + (served.map(DownloadSourceSearch.rank) ?? 0) }
         return served.map(DownloadSourceSearch.rank) ?? -1
     }
 

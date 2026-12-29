@@ -325,7 +325,12 @@ final class SettingsManager: ObservableObject {
     }
 
     @Published var playbackSourceMode: PlaybackSourceMode {
-        didSet { RunLog.setting("音源模式", oldValue, playbackSourceMode); UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.sourceMode) }
+        didSet {
+            RunLog.setting("音源模式", oldValue, playbackSourceMode)
+            UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.sourceMode)
+            AudioCache.invalidateBestOffers()
+            Task { await BestOfferMemory.shared.removeAll() }
+        }
     }
 
     /// When enabled, the track's own platform is asked first and plays immediately
@@ -335,6 +340,8 @@ final class SettingsManager: ObservableObject {
         didSet {
             RunLog.setting("优先歌曲原属平台", oldValue, preferTrackOwnPlatform)
             UserDefaults.standard.set(preferTrackOwnPlatform, forKey: Keys.preferTrackOwnPlatform)
+            AudioCache.invalidateBestOffers()
+            Task { await BestOfferMemory.shared.removeAll() }
         }
     }
 
@@ -343,6 +350,8 @@ final class SettingsManager: ObservableObject {
     @Published var audioSourceOrder: [String] {
         didSet {
             UserDefaults.standard.set(audioSourceOrder, forKey: Keys.audioSourceOrder)
+            AudioCache.invalidateBestOffers()
+            Task { await BestOfferMemory.shared.removeAll() }
         }
     }
 
@@ -351,6 +360,8 @@ final class SettingsManager: ObservableObject {
     @Published var disabledAudioPlatforms: Set<String> {
         didSet {
             UserDefaults.standard.set(Array(disabledAudioPlatforms).sorted(), forKey: Keys.disabledAudioPlatforms)
+            AudioCache.invalidateBestOffers()
+            Task { await BestOfferMemory.shared.removeAll() }
         }
     }
 

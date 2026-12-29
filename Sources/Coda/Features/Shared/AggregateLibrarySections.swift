@@ -94,7 +94,7 @@ struct PlatformPlaylistsView: View {
                                                       showsPlayCount: false)
                                 }
                                 .buttonStyle(.interactiveCard)
-                                .contextMenu { playlistContextMenu(playlist) }
+                                .contextMenu { playlistContextMenu(playlist).tint(.primary) }
                             }
                         }
                     }
@@ -112,7 +112,7 @@ struct PlatformPlaylistsView: View {
                                                       showsPlayCount: false)
                                 }
                                 .buttonStyle(.interactiveCard)
-                                .contextMenu { playlistContextMenu(playlist) }
+                                .contextMenu { playlistContextMenu(playlist).tint(.primary) }
                             }
                         }
                     }
@@ -1055,7 +1055,7 @@ struct AggregateLibrarySections: View {
                             #endif
                         }
                         .buttonStyle(.interactiveCard)
-                        .contextMenu { playlistMenu(entry) }
+                        .contextMenu { playlistMenu(entry).tint(.primary) }
                     }
                     if let error {
                         HStack(spacing: Theme.Spacing.small) {

@@ -30,6 +30,16 @@ enum AMLLLyricsAPI {
             let raw = song.reference.pluginData?["qqMid"]?.string ?? song.platformHandle
             return raw.isEmpty ? nil : raw
         }()
+        let appleMusicID: String? = {
+            guard track.provider.rawValue == "applemusic", let song = track.platformSong else { return nil }
+            let raw = song.reference.pluginData?["catalogId"]?.string ?? song.platformHandle
+            return raw.isEmpty ? nil : raw
+        }()
+        let spotifyID: String? = {
+            guard track.provider.rawValue == "spotify", let song = track.platformSong else { return nil }
+            let raw = song.platformHandle
+            return raw.isEmpty ? nil : raw
+        }()
 
         guard let index else {
             // Without the index only a NetEase id can be asked for directly.
@@ -40,10 +50,24 @@ enum AMLLLyricsAPI {
 
         // The track's own id in this database names its recording.
         if let own = index.first(where: { entry in
-            (neteaseID.map(entry.ncmMusicIDs.contains) ?? false) || (qqMid.map(entry.qqMusicIDs.contains) ?? false)
+            if let neteaseID, entry.ncmMusicIDs.contains(neteaseID) { return true }
+            if let qqMid, entry.qqMusicIDs.contains(qqMid) { return true }
+            if let appleMusicID, entry.appleMusicIDs.contains(appleMusicID) { return true }
+            if let spotifyID, entry.spotifyIDs.contains(spotifyID) { return true }
+            return false
         }) {
-            let path = neteaseID.flatMap { own.ncmMusicIDs.contains($0) ? Folder.ncm.rawValue + "/\($0).ttml" : nil }
-                ?? qqMid.map { Folder.qq.rawValue + "/\($0).ttml" } ?? own.path
+            let path: String
+            if let neteaseID, own.ncmMusicIDs.contains(neteaseID) {
+                path = Folder.ncm.rawValue + "/\(neteaseID).ttml"
+            } else if let qqMid, own.qqMusicIDs.contains(qqMid) {
+                path = Folder.qq.rawValue + "/\(qqMid).ttml"
+            } else if let appleMusicID, own.appleMusicIDs.contains(appleMusicID) {
+                path = Folder.appleMusic.rawValue + "/\(appleMusicID).ttml"
+            } else if let spotifyID, own.spotifyIDs.contains(spotifyID) {
+                path = Folder.spotify.rawValue + "/\(spotifyID).ttml"
+            } else {
+                path = own.path
+            }
             if let ttml = try await file(path: path),
                let candidate = candidate(ttml: ttml, id: own.key, track: track, matchedByID: true) {
                 return [candidate]

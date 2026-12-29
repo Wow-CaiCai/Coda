@@ -9,8 +9,8 @@ enum AudioQualityCheck {
 
     static func lossyTier(bitrate: Double?, fallback: AudioQuality? = nil) -> AudioQuality? {
         if let bitrate {
-            if bitrate <= 128_000 { return .standard }
-            if bitrate <= 192_000 { return .higher }
+            if bitrate <= 160_000 { return .standard }
+            if bitrate <= 224_000 { return .higher }
             return .exhigh
         }
         if let fallback, [.standard, .higher, .exhigh].contains(fallback) { return fallback }

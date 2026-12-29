@@ -51,10 +51,13 @@ struct CustomAudioSource: AudioSource {
     }
 
     /// Asked for the playback preference, the race also follows the
-    /// master-tier and spatial settings.
+    /// master-tier and spatial settings; an explicit tier different from the
+    /// preference asks for that exact tier strictly.
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
         let current = await QualityRace.Goal.current
-        let goal = current.wanted == quality ? current : QualityRace.Goal(wanted: quality)
+        let goal = current.wanted == quality
+            ? current
+            : QualityRace.Goal(wanted: quality, strict: true, spatial: quality == .sky)
         return try await resolve(query, goal: goal, store: .shared)
     }
 
@@ -229,7 +232,10 @@ struct CustomAudioSource: AudioSource {
     /// How an answer ranks against the other rounds': meeting the goal, then
     /// the tier, then the tier served; a quick one above a slow one.
     private static func score(_ served: AudioQuality?, slow: Bool, goal: QualityRace.Goal) -> Int {
-        var score = goal.meets(served) ? 200 : goal.meetsTier(served) ? 100 : (served.map(DownloadSourceSearch.rank) ?? -1) * 2
+        let tierRank = served.map(DownloadSourceSearch.rank) ?? -1
+        var score = goal.meets(served) ? 300
+            : goal.meetsTier(served) ? 100 + max(0, tierRank) * 2
+            : tierRank * 2
         if !slow { score += 1 }
         return score
     }
@@ -519,6 +525,7 @@ struct CustomAudioSource: AudioSource {
             if let channels = AudioQualityCheck.flacChannels(header: header) ?? channels { return channels > 2 ? .sky : served }
             return AudioContainer.sniff(header) == .m4a ? .sky : served
         }
+        if named?.kind == .effect, served == .hires { return .jyeffect }
         if named?.canonical == "master", served == .hires { return .jymaster }
         return served
     }
@@ -645,11 +652,15 @@ struct CustomAudioSource: AudioSource {
         let seconds = Double(durationMS) / 1000
         let qishui = await qishuiHeader(url)
         let headerTier = qishui.flatMap(ContentDecryption.qishuiHeaderTier) ?? AudioQualityCheck.flacTier(header: file.header)
-        let served = labelled(headerTier ?? AudioQualityCheck.lossyTier(bitrate: bitrate.map { $0 * 0.95 }),
-                              token: token, header: file.header, channels: qishui.flatMap(ContentDecryption.qishuiChannelCount))
+        let tokenFallback = token.flatMap { LXQualityToken.named($0)?.tier }
+        let served = labelled(
+            headerTier ?? AudioQualityCheck.lossyTier(bitrate: bitrate.map { $0 * 0.95 }, fallback: tokenFallback),
+            token: token,
+            header: file.header,
+            channels: qishui.flatMap(ContentDecryption.qishuiChannelCount)
+        )
         let title = served.map {
-            AudioQualityOption.unifiedTitle(quality: $0, reportedBitrate: nil,
-                                            byteCount: file.byteCount, durationSeconds: seconds)
+            AudioQualityOption.unifiedTitle(quality: $0, bitrate: bitrate, estimated: true)
         }
         return .init(stream: AudioSourceStream(url: url, quality: served, bitrate: bitrate.map { Int($0) }, title: title),
                      byteCount: file.byteCount.map { Int64($0) }, format: CustomSourceDownload.format(header: file.header),
@@ -678,7 +689,10 @@ struct CustomAudioSource: AudioSource {
         case .unknown: return nil
         }
         let seconds = Double(durationMS) / 1000
-        let bitrate = AudioQualityOption.estimatedBitrate(byteCount: file.byteCount, durationSeconds: seconds)
+        let audioByteCount = file.byteCount.map { total in
+            file.id3TagBytes > 0 && total > Double(file.id3TagBytes) ? total - Double(file.id3TagBytes) : total
+        }
+        let bitrate = AudioQualityOption.estimatedBitrate(byteCount: audioByteCount, durationSeconds: seconds)
         let minimum = file.isCompact ? minimumBitrate / 2 : minimumBitrate
         if let bitrate, bitrate < minimum { throw AudioSourceMiss.noStream(String(localized: "仅提供试听片段")) }
         return (file, bitrate)
@@ -733,15 +747,15 @@ struct CustomAudioSource: AudioSource {
         throw firstError ?? AudioSourceMiss.noMatch
     }
 
-    /// The first bytes and total size of a resolved address, for a download
-    /// that has to know both before the transfer starts.
-    static func downloadProbe(_ url: URL, decryptor: ContentDecryption.StreamDecryptor? = nil) async throws -> (header: Data, byteCount: Int64) {
+    /// The first bytes, total size, and leading ID3 tag size of a resolved
+    /// address, for a download that has to know both before the transfer starts.
+    static func downloadProbe(_ url: URL, decryptor: ContentDecryption.StreamDecryptor? = nil) async throws -> (header: Data, byteCount: Int64, id3TagBytes: Int) {
         var result = await probe(url, ranged: true, decryptor: decryptor)
         if case .refused = result { result = await probe(url, ranged: false, decryptor: decryptor) }
         switch result {
         case .file(let file):
             guard let size = file.byteCount, size > 0 else { throw AudioSourceMiss.noStream(String(localized: "音源未提供文件大小")) }
-            return (file.header, Int64(size))
+            return (file.header, Int64(size), file.id3TagBytes)
         case .refused(let status): throw AudioSourceMiss.noStream(String(localized: "播放地址已失效（HTTP \(status)）"))
         case .notAudio: throw AudioSourceMiss.noStream(String(localized: "返回的不是音频文件"))
         case .unknown: throw URLError(.cannotConnectToHost)
@@ -753,6 +767,7 @@ struct CustomAudioSource: AudioSource {
     private struct Probe {
         let header: Data
         let byteCount: Double?
+        let id3TagBytes: Int
         /// AAC and Ogg sound full at rates where an MP3 could only be a preview.
         var isCompact: Bool { [.m4a, .aac, .ogg].contains(AudioContainer.sniff(header)) }
     }
@@ -780,9 +795,11 @@ struct CustomAudioSource: AudioSource {
         // An ID3 tag in front (QQ Music puts one on FLAC too) hides the
         // audio's own header: read the bytes just past it.
         if let decryptor { header = decryptor.decrypt(header, offset: 0) }
+        var id3TagBytes = 0
         if ranged, let tagEnd = AudioContainer.id3End([UInt8](header)),
            let inner = await audioBytes(of: url, from: tagEnd, decryptor: decryptor), AudioContainer.sniff(inner) != nil {
             header = inner
+            id3TagBytes = tagEnd
         }
         // Judged by the bytes, as a browser's player would: the type a server
         // names can be wrong (QQ Music calls FLAC `audio/x-ogg`), and an
@@ -801,7 +818,7 @@ struct CustomAudioSource: AudioSource {
         } else {
             total = nil
         }
-        return .file(Probe(header: header, byteCount: total))
+        return .file(Probe(header: header, byteCount: total, id3TagBytes: id3TagBytes))
     }
 
     /// 42 bytes from `offset`, or nil when the server will not send them.

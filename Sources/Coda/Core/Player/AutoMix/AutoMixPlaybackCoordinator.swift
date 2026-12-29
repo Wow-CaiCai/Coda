@@ -16,6 +16,7 @@ final class AutoMixIncomingSource {
     let externalSourceName: String?
     let externalQualityTitle: String?
     let externalBitrate: Int?
+    let externalPin: CustomSourcePin?
     var cacheLease: UUID?
     var offlineLease: OfflinePlaybackLease?
     var streamCache: StreamingAudioCacheWriter?
@@ -24,6 +25,7 @@ final class AutoMixIncomingSource {
     init(source: PlaybackSource, isLocal: Bool, servedQuality: String?, durationMS: Int?,
          externalSourceID: AudioSourceID? = nil, externalSourceName: String? = nil,
          externalQualityTitle: String? = nil, externalBitrate: Int? = nil,
+         externalPin: CustomSourcePin? = nil,
          cacheLease: UUID? = nil, offlineLease: OfflinePlaybackLease? = nil,
          streamCache: StreamingAudioCacheWriter? = nil) {
         self.source = source
@@ -34,6 +36,7 @@ final class AutoMixIncomingSource {
         self.externalSourceName = externalSourceName
         self.externalQualityTitle = externalQualityTitle
         self.externalBitrate = externalBitrate
+        self.externalPin = externalPin
         self.cacheLease = cacheLease
         self.offlineLease = offlineLease
         self.streamCache = streamCache

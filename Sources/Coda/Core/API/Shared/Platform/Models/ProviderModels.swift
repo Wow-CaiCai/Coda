@@ -8,6 +8,8 @@ enum ProviderAudioQuality: String, CaseIterable, Identifiable {
     case exhigh
     case lossless
     case hires
+    /// Effect / spatial-enhanced tier (e.g. NetEase 高清臻音 / QQ 臻品音质).
+    case jyeffect
     /// The surround mix (KuGou 蝰蛇全景声). Raw values match `AudioQuality`.
     case sky
     /// The master tier (KuGou 蝰蛇超清, 96 kHz/24-bit).
@@ -21,7 +23,7 @@ enum ProviderAudioQuality: String, CaseIterable, Identifiable {
     }
 
     /// Tiers above Hi-Res that only some platforms serve.
-    var isExtended: Bool { self == .sky || self == .jymaster }
+    var isExtended: Bool { self == .jyeffect || self == .sky || self == .jymaster }
 
     /// 网易云 songURL 的 level 参数
     var level: String { rawValue }
@@ -138,6 +140,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let source = try c.decodeIfPresent(ProviderSongSource.self, forKey: .source) ?? .netease
         self.init(
             id: try c.decode(Int.self, forKey: .id),
             name: try c.decode(String.self, forKey: .name),
@@ -145,7 +148,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
             album: try c.decodeIfPresent(String.self, forKey: .album) ?? "",
             coverURL: try c.decodeIfPresent(URL.self, forKey: .coverURL),
             duration: try c.decodeIfPresent(TimeInterval.self, forKey: .duration) ?? 0,
-            source: try c.decodeIfPresent(ProviderSongSource.self, forKey: .source) ?? .netease,
+            source: source,
             qqMid: try c.decodeIfPresent(String.self, forKey: .qqMid),
             qqMediaMid: try c.decodeIfPresent(String.self, forKey: .qqMediaMid),
             qqAlbumMID: try c.decodeIfPresent(String.self, forKey: .qqAlbumMID),
@@ -159,8 +162,8 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
             qishui: try c.decodeIfPresent(QishuiTrackReference.self, forKey: .qishui),
             bodian: try c.decodeIfPresent(BodianTrackReference.self, forKey: .bodian),
             fee: try c.decodeIfPresent(Int.self, forKey: .fee) ?? 0)
-        if case .plugin(let source, _) = reference {
-            self = with(reference: .plugin(source, try c.decodeIfPresent(PluginData.self, forKey: .pluginData) ?? [:]))
+        if let pluginData = try c.decodeIfPresent(PluginData.self, forKey: .pluginData) {
+            self = with(reference: .plugin(source, pluginData))
         }
     }
 
@@ -308,23 +311,27 @@ struct ProviderPlaylist: Identifiable, Hashable, Codable, Sendable {
         isOwned = try c.decodeIfPresent(Bool.self, forKey: .isOwned)
         isSubscribed = try c.decodeIfPresent(Bool.self, forKey: .isSubscribed)
         let source = try c.decode(ProviderSongSource.self, forKey: .source)
-        switch source {
-        case .netease: reference = .netease
-        case .qq:
-            reference = .qq(.init(directoryID: try c.decodeIfPresent(Int.self, forKey: .qqDirectoryID),
-                                  isRadio: try c.decodeIfPresent(Bool.self, forKey: .isQQRadio)))
-        case .kugou:
-            reference = .kugou(.init(
-                globalCollectionID: try c.decodeIfPresent(String.self, forKey: .kugouGlobalCollectionID),
-                createUserID: try c.decodeIfPresent(String.self, forKey: .kugouCreateUserID),
-                createListID: try c.decodeIfPresent(String.self, forKey: .kugouCreateListID),
-                createGID: try c.decodeIfPresent(String.self, forKey: .kugouCreateGID),
-                intro: try c.decodeIfPresent(String.self, forKey: .kugouIntro),
-                tags: try c.decodeIfPresent(String.self, forKey: .kugouTags),
-                sort: try c.decodeIfPresent(Int.self, forKey: .kugouSort)))
-        case .qishui: reference = .qishui(try c.decodeIfPresent(QishuiPlaylistReference.self, forKey: .qishui))
-        case .bodian: reference = .bodian(try c.decodeIfPresent(BodianPlaylistReference.self, forKey: .bodian))
-        default: reference = .plugin(source, try c.decodeIfPresent(PluginData.self, forKey: .pluginData) ?? [:])
+        if let pluginData = try c.decodeIfPresent(PluginData.self, forKey: .pluginData) {
+            reference = .plugin(source, pluginData)
+        } else {
+            switch source {
+            case .netease: reference = .netease
+            case .qq:
+                reference = .qq(.init(directoryID: try c.decodeIfPresent(Int.self, forKey: .qqDirectoryID),
+                                      isRadio: try c.decodeIfPresent(Bool.self, forKey: .isQQRadio)))
+            case .kugou:
+                reference = .kugou(.init(
+                    globalCollectionID: try c.decodeIfPresent(String.self, forKey: .kugouGlobalCollectionID),
+                    createUserID: try c.decodeIfPresent(String.self, forKey: .kugouCreateUserID),
+                    createListID: try c.decodeIfPresent(String.self, forKey: .kugouCreateListID),
+                    createGID: try c.decodeIfPresent(String.self, forKey: .kugouCreateGID),
+                    intro: try c.decodeIfPresent(String.self, forKey: .kugouIntro),
+                    tags: try c.decodeIfPresent(String.self, forKey: .kugouTags),
+                    sort: try c.decodeIfPresent(Int.self, forKey: .kugouSort)))
+            case .qishui: reference = .qishui(try c.decodeIfPresent(QishuiPlaylistReference.self, forKey: .qishui))
+            case .bodian: reference = .bodian(try c.decodeIfPresent(BodianPlaylistReference.self, forKey: .bodian))
+            default: reference = .plugin(source, [:])
+            }
         }
     }
 

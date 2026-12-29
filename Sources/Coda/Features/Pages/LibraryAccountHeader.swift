@@ -688,7 +688,7 @@ private struct CenteredCircularAvatarPicker: View {
                         panOffset = max(minPan, min(maxPan, target))
                     }
                 },
-            including: (spread && maxPan > minPan) ? .gesture : .subviews
+            including: (spread && maxPan > minPan) ? .all : .subviews
         )
         .animation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8), value: animationKey)
     }

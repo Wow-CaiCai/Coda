@@ -224,6 +224,9 @@ struct AppleMusicSingControl: View {
                                 preparingRotation = 360
                             }
                         }
+                        .onDisappear {
+                            preparingRotation = 0
+                        }
                 }
 
                 singAnimatedGlyph(

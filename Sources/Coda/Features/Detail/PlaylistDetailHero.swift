@@ -1269,18 +1269,21 @@ struct DetailSearchOverlayModifier: ViewModifier {
                 if enabled && isPresented {
                     HStack(spacing: Theme.Spacing.tight) {
                         PlaylistSearchBar(text: $text, isFocused: $searchFocused, placeholder: prompt)
-                        Button("取消") {
+                        Button {
                             text = ""
                             searchFocused = false
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                                 isPresented = false
                             }
+                        } label: {
+                            Text("取消")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 12)
+                                .frame(height: Theme.Layout.controlHeight)
+                                .compatGlass(interactive: true, in: Capsule())
+                                .contentShape(Capsule())
                         }
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 12)
-                        .frame(height: Theme.Layout.controlHeight)
-                        .compatGlass(interactive: true, in: Capsule())
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, Theme.Spacing.phonePage)

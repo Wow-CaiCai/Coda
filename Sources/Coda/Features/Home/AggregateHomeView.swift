@@ -664,8 +664,7 @@ private struct AggregateSongsPage: View {
                 onToggleSaved: {},
                 onPlayAll: { player.play(tracks: displayed, source: .none) },
                 onShufflePlay: { player.playShuffled(tracks: displayed, source: .none) },
-                showsSaveButton: false,
-                showsSaveInTrailingSlot: true
+                showsSaveButton: false
             ) {
                 Menu {
                     #if os(iOS)

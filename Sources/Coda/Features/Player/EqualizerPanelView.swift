@@ -165,6 +165,10 @@ private struct IPadEqualizerFormSheetPresenter: UIViewControllerRepresentable {
                                  environment: environment)
     }
 
+    static func dismantleUIViewController(_ uiViewController: UIViewController, coordinator: Coordinator) {
+        coordinator.dismissIfNeeded()
+    }
+
     @MainActor
     final class Coordinator: NSObject, UIAdaptivePresentationControllerDelegate {
         var isPresented: Binding<Bool>
@@ -173,6 +177,15 @@ private struct IPadEqualizerFormSheetPresenter: UIViewControllerRepresentable {
 
         init(isPresented: Binding<Bool>) {
             self.isPresented = isPresented
+        }
+
+        func dismissIfNeeded() {
+            guard let host = presentedHost else { return }
+            presentedHost = nil
+            host.presentationController?.delegate = nil
+            if host.presentingViewController != nil {
+                host.dismiss(animated: false)
+            }
         }
 
         private static func estimatedHeight() -> CGFloat {

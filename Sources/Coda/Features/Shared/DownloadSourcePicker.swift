@@ -211,17 +211,24 @@ struct DownloadSourcePicker: View {
     private func download(pin: CustomSourcePin? = nil, quality: AudioQuality, preferOfficial: Bool = false) {
         let track = track
         dismiss()
-        MeteredDownloadCenter.shared.confirmNetwork(bulk: false, count: 1, network: DownloadManager.shared.network) { metered in
-            Task {
-                await DownloadManager.shared.enqueue(
-                    track: track,
-                    quality: quality.rawValue,
-                    allowsMetered: metered,
-                    pin: pin,
-                    preferOfficial: preferOfficial
-                )
+        let startConfirm: @MainActor () -> Void = {
+            MeteredDownloadCenter.shared.confirmNetwork(bulk: false, count: 1, network: DownloadManager.shared.network) { metered in
+                Task {
+                    await DownloadManager.shared.enqueue(
+                        track: track,
+                        quality: quality.rawValue,
+                        allowsMetered: metered,
+                        pin: pin,
+                        preferOfficial: preferOfficial
+                    )
+                }
             }
         }
+        #if os(iOS)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: startConfirm)
+        #else
+        startConfirm()
+        #endif
     }
 }
 

@@ -143,8 +143,12 @@ private struct MeteredDownloadAlertHost: View {
             }), presenting: enabled ? center.notice : nil) { notice in
                 Button("同意并下载") {
                     center.notice = nil
-                    // Let this alert close before a metered prompt may open.
+                    // Let this alert finish dismissing before a metered prompt may open.
+                    #if os(iOS)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) { notice.accept() }
+                    #else
                     DispatchQueue.main.async { notice.accept() }
+                    #endif
                 }
                 Button("取消", role: .cancel) { center.notice = nil }
             } message: { _ in

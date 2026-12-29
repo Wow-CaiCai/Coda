@@ -1192,6 +1192,7 @@ public struct IOSMainWindow: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .blocksTouchPassThrough(in: Circle())
             .accessibilityLabel("返回")
             .padding(.leading, LandscapeChromeBar.sideInset)
             .padding(.top, 6)

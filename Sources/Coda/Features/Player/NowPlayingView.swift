@@ -2024,7 +2024,6 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         }
         .menuOrder(.fixed)
         .tint(.white)
-        .preferredColorScheme(.dark)
         .buttonStyle(.pressable)
         .frame(width: 44, height: 44)
         .contentShape(Rectangle())

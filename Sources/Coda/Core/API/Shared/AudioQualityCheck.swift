@@ -8,9 +8,9 @@ enum AudioQualityCheck {
     }
 
     static func lossyTier(bitrate: Double?, fallback: AudioQuality? = nil) -> AudioQuality? {
-        if let bitrate {
-            if bitrate <= 128_000 { return .standard }
-            if bitrate <= 192_000 { return .higher }
+        if let bitrate = bitrate.flatMap(bitrateBPS) {
+            if bitrate <= 160_000 { return .standard }
+            if bitrate <= 224_000 { return .higher }
             return .exhigh
         }
         if let fallback, [.standard, .higher, .exhigh].contains(fallback) { return fallback }
@@ -84,10 +84,12 @@ enum AudioQualityCheck {
         return mp3 || adts ? (lossyTier(bitrate: bitrate) ?? .standard) : nil
     }
 
-    static func localLevel(url: URL, reported: String?) -> String? {
+    static func localLevelAsync(url: URL, reported: String?) async -> String? {
         guard let reported, let tier = AudioQuality(rawValue: reported),
               [.lossless, .hires].contains(tier) else { return reported }
-        return localTier(url: url, bitrate: nil, fallback: tier)?.rawValue ?? reported
+        return await Task.detached(priority: .userInitiated) {
+            localTier(url: url, bitrate: nil, fallback: tier)?.rawValue ?? reported
+        }.value
     }
 
     static func localBitrate(url: URL) -> Int? {
@@ -95,6 +97,12 @@ enum AudioQualityCheck {
         guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &file) == noErr, let file else { return nil }
         defer { AudioFileClose(file) }
         return bitrate(of: file)
+    }
+
+    static func localBitrateAsync(url: URL) async -> Int? {
+        await Task.detached(priority: .userInitiated) {
+            localBitrate(url: url)
+        }.value
     }
 
     private static func bitrate(of file: AudioFileID) -> Int? {

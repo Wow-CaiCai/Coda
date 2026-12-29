@@ -6,6 +6,7 @@ struct SongCommentsColumn: View {
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openLogin) private var openLogin
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
+    @Environment(\.nowPlayingHeaderSpacing) private var headerSpacing
     @ObservedObject private var sources = SongCommentSources.shared
     @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
@@ -104,8 +105,15 @@ struct SongCommentsColumn: View {
         }
         .foregroundStyle(.white)
         .padding(.horizontal, flushPanelEdges ? 0 : Theme.Layout.contentInset)
-        .padding(.top, flushPanelEdges ? 0 : Theme.Spacing.component)
+        .padding(.top, titleTopPadding)
         .padding(.bottom, flushPanelEdges ? 0 : Theme.Spacing.small)
+    }
+
+    private var titleTopPadding: CGFloat {
+        if let headerSpacing {
+            return max(0, Theme.Spacing.component + Theme.Spacing.control - headerSpacing)
+        }
+        return flushPanelEdges ? 0 : Theme.Spacing.component
     }
 
     /// One button per platform. A platform keeps its place from song to song;
@@ -197,6 +205,14 @@ struct SongCommentsColumn: View {
         #if os(iOS)
         .scrollDismissesKeyboard(.interactively)
         #endif
+        .mask {
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: 0.025),
+                .init(color: .black, location: 0.91),
+                .init(color: .clear, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+        }
         .refreshable { await model.reload() }
     }
 

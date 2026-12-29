@@ -95,6 +95,13 @@ final class CustomSourceStats {
         return Date().timeIntervalSince(last) < 24 * 3600
     }
 
+    /// Drops stored failure/success history for a script so an updated or
+    /// reloaded script is not penalized by stale `neverServes` records.
+    func clear(_ id: String) {
+        guard entries.removeValue(forKey: id) != nil else { return }
+        scheduleSave()
+    }
+
     // MARK: - Storage
 
     private func scheduleSave() {

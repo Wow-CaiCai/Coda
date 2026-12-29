@@ -1,29 +1,148 @@
 import SwiftUI
 
-/// The explore page's browse content: every enabled platform's charts, then one
-/// two-row cover shelf per playlist category with all platforms' playlists.
+/// Dedicated Explore tab root: every enabled platform's charts and curated playlist shelves.
+struct ExploreView: View {
+    private var phoneLayout = PhonePageLayout()
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ScenePreservingScrollView {
+            VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
+                AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
+                ExploreShelves()
+                    .pageHeaderTopPadding(8)
+                PlayerClearanceSpacer()
+            }
+            .pageHeaderTopPadding(phoneLayout.contentInset - 8)
+            .appTabRootTitleLift(pageTopPadding: phoneLayout.contentInset - 8)
+            .padding(.bottom, phoneLayout.contentInset - 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Theme.LikedMusic.background(colorScheme))
+        .appTabRootNavigationTitle(String(localized: "探索"))
+    }
+}
+
+/// The explore page's browse content: top dimension pills (loaded on demand when selected),
+/// with 1-row 2.5-card shelves on compact iOS and unchanged full-size 2-row shelves on iPad/macOS.
 struct ExploreShelves: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var catalog = ExploreCatalog.shared
+    @State private var selectedDimension: ExploreDimension = .featured
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var sectionWidth: CGFloat = 0
+    #endif
+    private var phoneLayout = PhonePageLayout()
+
+    private var isCompactPhone: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    /// Matches Library's compact shelf width on compact iOS; full `HomeLayout.coverSize` on iPad regular & macOS.
+    private var shelfCardWidth: CGFloat {
+        #if os(iOS)
+        isCompactPhone
+            ? Theme.Layout.compactShelfCardWidth(in: sectionWidth, inset: phoneLayout.contentInset)
+            : HomeLayout.coverSize
+        #else
+        HomeLayout.coverSize
+        #endif
+    }
+
+    private var shelfRows: Int { isCompactPhone ? 1 : 2 }
+    private var shelfCornerRadius: CGFloat {
+        #if os(iOS)
+        isCompactPhone ? Theme.Radius.shelfCover : HomeLayout.coverCornerRadius
+        #else
+        HomeLayout.coverCornerRadius
+        #endif
+    }
 
     var body: some View {
-        PageSectionStack(spacing: HomeLayout.sectionSpacing) {
-            if aggregate.browsingProviders.contains(where: { $0.supports(.toplists) }) {
-                ExploreToplists(providers: aggregate.browsingProviders)
-                    .pageSection(kind: "explore-toplists", estimatedHeight: 620)
+        let dimensions = catalog.availableDimensions
+        let activeDimension = dimensions.contains(selectedDimension) ? selectedDimension : (dimensions.first ?? .featured)
+        let activeCategories = catalog.categories(in: activeDimension)
+
+        VStack(alignment: .leading, spacing: isCompactPhone ? 18 : HomeLayout.sectionSpacing) {
+            if dimensions.count > 1 {
+                dimensionBar(dimensions: dimensions, active: activeDimension)
             }
-            ForEach(catalog.categories) { category in
-                ExploreCategoryShelf(category: category)
-                    .pageSection(kind: "explore-category", estimatedHeight: 480)
+
+            // Only the selected dimension's shelves are mounted, so unselected dimensions
+            // trigger zero network requests until tapped.
+            PageSectionStack(spacing: isCompactPhone ? 22 : HomeLayout.sectionSpacing) {
+                ForEach(activeCategories) { category in
+                    ExploreCategoryShelf(
+                        category: category,
+                        cardWidth: shelfCardWidth,
+                        rows: shelfRows,
+                        cornerRadius: shelfCornerRadius
+                    )
+                    .pageSection(kind: "explore-category", estimatedHeight: isCompactPhone ? 240 : 480)
+                }
             }
+            .id(activeDimension)
         }
+        #if os(iOS)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
+        #endif
         .task(id: ExploreCatalog.providers) { await catalog.load() }
+    }
+
+    private func dimensionBar(dimensions: [ExploreDimension], active: ExploreDimension) -> some View {
+        ScenePreservingScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(dimensions) { dimension in
+                    let isSelected = dimension == active
+                    Button {
+                        withAnimation(AppAnimation.quick) {
+                            selectedDimension = dimension
+                        }
+                    } label: {
+                        Text(dimension.title)
+                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? AnyShapeStyle(.background) : AnyShapeStyle(.primary))
+                            .lineLimit(1)
+                            .padding(.horizontal, 15)
+                            .frame(minWidth: 52, minHeight: 34)
+                            .background {
+                                if isSelected {
+                                    Capsule().fill(.primary)
+                                }
+                            }
+                            .modifier(ExploreChipGlassModifier(isSelected: isSelected))
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, phoneLayout.contentInset)
+        }
+        .aboveHorizontalScroller()
+    }
+}
+
+private struct ExploreChipGlassModifier: ViewModifier {
+    let isSelected: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isSelected {
+            content.contentShape(Capsule())
+        } else {
+            content.libraryGlass(in: Capsule())
+        }
     }
 }
 
 /// The charts of every aggregated platform in one shelf.
-private struct ExploreToplists: View {
+struct ExploreToplists: View {
     let providers: [MusicProvider]
     private var phoneLayout = PhonePageLayout()
     @ObservedObject private var model = HomeViewModel.aggregateToplists
@@ -51,24 +170,27 @@ private struct ExploreToplists: View {
 
 private struct ExploreCategoryShelf: View {
     let category: ExploreCategory
+    let cardWidth: CGFloat
+    let rows: Int
+    let cornerRadius: CGFloat
     private var phoneLayout = PhonePageLayout()
     @Environment(\.openDestination) private var openDestination
     @ObservedObject private var model: ExploreCategoryModel
 
-    init(category: ExploreCategory) {
+    init(category: ExploreCategory, cardWidth: CGFloat, rows: Int, cornerRadius: CGFloat) {
         self.category = category
+        self.cardWidth = cardWidth
+        self.rows = rows
+        self.cornerRadius = cornerRadius
         model = .shared(category.title)
     }
 
-    /// Same cover size as the home shelves and radar cards.
-    private var cardWidth: CGFloat { HomeLayout.coverSize }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+        VStack(alignment: .leading, spacing: rows == 1 ? 12 : HomeLayout.headerSpacing) {
             SectionHeader(title: LocalizedStringKey(category.title), action: {
                 openDestination(.exploreCategory(category.title))
             })
-                .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: rows == 1 ? nil : HomeLayout.headerHeight, alignment: .leading)
                 .padding(.horizontal, phoneLayout.contentInset)
 
             if model.items.isEmpty, let error = model.errorMessage {
@@ -83,11 +205,15 @@ private struct ExploreCategoryShelf: View {
                 Text("暂无歌单")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 120)
+            } else if model.items.isEmpty {
+                HorizontalCardLoadingColumn(rows: rows, width: cardWidth, cornerRadius: cornerRadius)
+                    .padding(.horizontal, phoneLayout.contentInset)
             } else {
-                HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth) { item in
+                HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth, rows: rows) { item in
                     NavigationLink(value: Destination.playlist(item.playlist.id)) {
-                        PlaylistCoverCard(playlist: item.playlist, size: cardWidth,
-                                          cornerRadius: HomeLayout.coverCornerRadius, badge: item.provider) {
+                        PlaylistCoverCard(playlist: item.playlist,
+                                          size: cardWidth,
+                                          cornerRadius: cornerRadius, badge: item.provider) {
                             Task { await ExplorePlayback.play(item.playlist) }
                         }
                     }
@@ -120,13 +246,15 @@ struct ExploreCategoryView: View {
     }
 
     var body: some View {
-        let category = catalog.category(titled: title) ?? ExploreCategory(title: title, sources: [])
+        let category = catalog.category(titled: title) ?? ExploreCategory(title: title, dimension: .more, sources: [])
         ScenePreservingScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 CardGrid {
                     ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
                         NavigationLink(value: Destination.playlist(item.playlist.id)) {
-                            PlaylistCoverCard(playlist: item.playlist, badge: item.provider) {
+                            PlaylistCoverCard(playlist: item.playlist,
+                                              subtitle: title == "电台" ? item.playlist.copywriter ?? item.playlist.creator?.nickname : nil,
+                                              badge: item.provider) {
                                 Task { await ExplorePlayback.play(item.playlist) }
                             }
                         }

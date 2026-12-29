@@ -10,11 +10,14 @@ cd "$ROOT"
 CONF="${1:-debug}"
 source "$ROOT/Scripts/app-identity.sh"
 BUNDLE_ID="${CODA_BUILD_BUNDLE_ID:-$BUNDLE_ID}"
-# Version resolution: environment > version.env > defaults.
+# Version resolution: environment > version.env > git commit count (matches release.yml) > defaults.
 ENV_MARKETING_VERSION="${MARKETING_VERSION:-}"
 ENV_BUILD_NUMBER="${BUILD_NUMBER:-}"
-MARKETING_VERSION="0.1.7"
+MARKETING_VERSION="0.1.707"
 BUILD_NUMBER="1"
+if GIT_COMMIT_COUNT="$(git rev-list --count HEAD 2>/dev/null)" && [ -n "$GIT_COMMIT_COUNT" ]; then
+  BUILD_NUMBER="$((100 + GIT_COMMIT_COUNT))"
+fi
 [ -f "$ROOT/version.env" ] && source "$ROOT/version.env"
 [ -n "$ENV_MARKETING_VERSION" ] && MARKETING_VERSION="$ENV_MARKETING_VERSION"
 [ -n "$ENV_BUILD_NUMBER" ] && BUILD_NUMBER="$ENV_BUILD_NUMBER"
@@ -37,6 +40,9 @@ EXTRA_FLAGS=()
 for flag in ${SWIFT_BUILD_FLAGS:-}; do
   EXTRA_FLAGS+=("$flag")
 done
+if [ "$CONF" = "release" ]; then
+  EXTRA_FLAGS+=(-Xlinker -dead_strip)
+fi
 
 # Record the real SDK version in the linked binary. Left to itself, SwiftPM
 # passes the deployment target as both the minimum *and* the SDK version on
@@ -82,6 +88,9 @@ if [ "${#SLICE_BINARIES[@]}" -gt 1 ]; then
 else
   cp "${SLICE_BINARIES[0]}" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 fi
+if [ "$CONF" = "release" ]; then
+  strip -x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+fi
 chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 # Embed Sparkle.framework (SwiftPM binary artifact) into Contents/Frameworks.
@@ -113,7 +122,7 @@ if [ -d "$ICON_SOURCE" ]; then
   # Share the collection and player glyphs with the iPad app.
   SHARED_ASSETS="$BUILD_DIR/SharedAssets.xcassets"
   mkdir -p "$SHARED_ASSETS"
-  for asset in CollectionStar FavoriteHeart FavoriteHeartFilled HeartPulse PlaylistAddNetease PlaylistAddQQ PlaylistAddKugou PlaylistAddQishui PlaylistAddBodian PlaylistClose PlaylistConfirm LyricsLanguages LyricsRomaji LyricsTimingEarlier LyricsTimingReset LyricsTimingLater; do
+  for asset in FavoriteHeart FavoriteHeartFilled HeartPulse PlaylistClose PlaylistConfirm LyricsLanguages LyricsRomaji LyricsTimingEarlier LyricsTimingReset LyricsTimingLater; do
     if [ -d "$ROOT/ios/CodaIOS/Assets.xcassets/$asset.imageset" ]; then
       cp -R "$ROOT/ios/CodaIOS/Assets.xcassets/$asset.imageset" "$SHARED_ASSETS/"
     fi
@@ -150,6 +159,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
         <string>en</string>
     </array>
     <key>CFBundleExecutable</key><string>$APP_NAME</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundleIcons</key>
     <dict>

@@ -20,6 +20,7 @@ struct LyricsSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable
     }
 
     static let automatic = Self(known: "automatic")
+    static let local = Self(known: "local")
     static let amll = Self(known: "amll")
     static let netease = Self(provider: .netease)
     static let qqMusic = Self(provider: .qq)
@@ -36,7 +37,7 @@ struct LyricsSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable
     /// The music platform plugin behind this source, or `nil` for built-in modes / public databases.
     var provider: MusicProvider? {
         switch rawValue {
-        case "automatic", "amll", "lrclib": return nil
+        case "automatic", "local", "amll", "lrclib": return nil
         case "qqMusic": return .qq
         default: return MusicProvider(rawValue: rawValue)
         }
@@ -45,6 +46,7 @@ struct LyricsSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable
     var title: String {
         switch rawValue {
         case "automatic": return "自动优选"
+        case "local": return "本地歌词"
         case "amll": return "AMLL TTML"
         case "lrclib": return "LRCLIB"
         default: return provider?.name ?? rawValue
@@ -64,14 +66,28 @@ struct LyricsSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable
         return list
     }
 
-    /// Menu items for the lyrics source picker: automatic, active providers, and any extra source currently selected.
+    /// Active providers ordered by user preference, excluding sources turned off
+    /// for automatic selection.
     @MainActor
-    static func menuSources(including extra: [Self] = []) -> [Self] {
-        var list = [.automatic] + activeProviders
-        for source in extra where source != .automatic && !list.contains(source) {
-            list.append(source)
+    static var autoProviders: [Self] {
+        let settings = SettingsManager.shared
+        return settings.resolvedLyricsSources(active: activeProviders)
+            .filter { settings.isLyricsSourceEnabled($0) }
+    }
+
+    /// Active providers ordered by user preference, partitioned into sources enabled
+    /// for automatic selection and sources disabled for automatic selection (still
+    /// available for manual picking).
+    @MainActor
+    static func orderedMenuSources(including extra: [Self] = []) -> (enabled: [Self], disabled: [Self]) {
+        let settings = SettingsManager.shared
+        var ordered = settings.resolvedLyricsSources(active: activeProviders)
+        for source in extra where source != .automatic && source != .local && !ordered.contains(source) {
+            ordered.append(source)
         }
-        return list
+        let enabled = ordered.filter { settings.isLyricsSourceEnabled($0) }
+        let disabled = ordered.filter { !settings.isLyricsSourceEnabled($0) }
+        return (enabled, disabled)
     }
 
     init(from decoder: Decoder) throws {
@@ -104,10 +120,13 @@ extension LyricsSource {
     /// song is only worth saying when the user picked that source; automatic
     /// loads on every track change stay quiet about it.
     func failureToast(for error: Error, userInitiated: Bool, keptLyrics: Bool) -> String? {
+        guard userInitiated else { return nil }
         guard (error as? AlternativeLyricsAPI.Failure) == .noMatch else {
+            if ConnectivityFailure.matches(error) {
+                return String(localized: "当前无网络连接，无法获取歌词")
+            }
             return String(localized: "\(title)：\(error.localizedDescription)")
         }
-        guard userInitiated else { return nil }
         if self == .automatic { return String(localized: "未找到这首歌的同步歌词") }
         return keptLyrics
             ? String(localized: "\(title)没有这首歌的歌词，已保留当前歌词")
@@ -132,17 +151,19 @@ enum AlternativeLyricsAPI {
     typealias SourceCheck = @Sendable (LyricsSource, Bool) async -> Void
 
     static func resolve(track: Track, source: LyricsSource,
+                        ignoreCache: Bool = false,
                         onUpdate: (@Sendable (LyricsSelection) async -> Void)? = nil,
                         onChecked: SourceCheck? = nil) async throws -> LyricsSelection {
         try Task.checkCancellation()
         if source == .automatic {
-            if let cached = await LyricsSelectionCache.shared.value(for: track) {
+            let autoProviders = await MainActor.run { LyricsSource.autoProviders }
+            if !ignoreCache, let cached = await LyricsSelectionCache.shared.value(for: track, providers: autoProviders) {
                 for (checked, hasLyrics) in cached.checks { await onChecked?(checked, hasLyrics) }
                 return cached.selection
             }
-            let activeProviders = await MainActor.run { LyricsSource.activeProviders }
+            guard !autoProviders.isEmpty else { throw Failure.noMatch }
             let checks = LyricsSourceChecks()
-            let selection = try await automatic(track: track, providers: activeProviders,
+            let selection = try await automatic(track: track, providers: autoProviders,
                                                 onUpdate: onUpdate, onChecked: { checked, hasLyrics in
                 await checks.record(checked, hasLyrics)
                 await onChecked?(checked, hasLyrics)
@@ -150,7 +171,8 @@ enum AlternativeLyricsAPI {
                 try await candidates(track: track, source: source)
             }
             try Task.checkCancellation()
-            await LyricsSelectionCache.shared.store(selection, checks: await checks.values, for: track)
+            await LyricsSelectionCache.shared.store(selection, checks: await checks.values,
+                                                    providers: autoProviders, for: track)
             return selection
         }
         let results: [LyricsCandidate]
@@ -170,16 +192,24 @@ enum AlternativeLyricsAPI {
 
     /// Each provider runs independently with a deadline. Arrival order does not
     /// affect ranking, and a missing or broken provider cannot discard good hits.
+    /// Once a valid match arrives, remaining slow providers get at most `catchUp`
+    /// seconds to beat it so a stalled host never delays caching for the full
+    /// timeout window.
     static func automatic(track: Track, timeout: TimeInterval = 12,
+                          catchUp: TimeInterval = 3.5,
                           providers: [LyricsSource] = LyricsSource.providers,
                           onUpdate: (@Sendable (LyricsSelection) async -> Void)? = nil,
                           onChecked: SourceCheck? = nil,
                           loader: @escaping @Sendable (LyricsSource) async throws -> [LyricsCandidate]) async throws -> LyricsSelection {
-        let results = await withTaskGroup(of: (LyricsSource, [LyricsCandidate]?).self) { group in
+        enum Event: @unchecked Sendable {
+            case result(LyricsSource, [LyricsCandidate]?)
+            case catchUpEnded
+        }
+        let scoredResults = await withTaskGroup(of: Event.self) { group in
             for source in providers {
                 group.addTask {
                     // nil: the provider failed or ran out of time.
-                    await withTaskGroup(of: [LyricsCandidate]?.self) { race in
+                    let value: [LyricsCandidate]? = await withTaskGroup(of: [LyricsCandidate]?.self) { race in
                         race.addTask {
                             do { return try await loader(source) } catch Failure.noMatch { return [] } catch { return nil }
                         }
@@ -189,26 +219,50 @@ enum AlternativeLyricsAPI {
                         }
                         let first = await race.next() ?? nil
                         race.cancelAll()
-                        return (source, first)
+                        return first
                     }
+                    return .result(source, value)
                 }
             }
-            var all: [LyricsCandidate] = []
+            defer { group.cancelAll() }
+            var scored: [LyricsMatching.ScoredCandidate] = []
             var previousSource: LyricsSource?
-            for await (source, candidates) in group {
-                guard let candidates else { continue }
-                all.append(contentsOf: candidates)
-                guard !Task.isCancelled else { continue }
-                await onChecked?(source, LyricsMatching.best(candidates, for: track) != nil)
-                if let best = LyricsMatching.best(all, for: track), best.source != previousSource {
-                    previousSource = best.source
-                    await onUpdate?(best)
+            var remaining = providers.count
+            var catchUpStarted = false
+            for await event in group {
+                switch event {
+                case .catchUpEnded:
+                    return scored
+                case .result(let source, let candidates):
+                    remaining -= 1
+                    if let candidates {
+                        let batch = candidates.compactMap { LyricsMatching.evaluate($0, for: track, preferredOrder: providers) }
+                        if !Task.isCancelled {
+                            await onChecked?(source, LyricsMatching.bestScored(batch, preferredOrder: providers) != nil)
+                            if !batch.isEmpty {
+                                scored.append(contentsOf: batch)
+                                if let best = LyricsMatching.bestScored(scored, preferredOrder: providers), best.source != previousSource {
+                                    previousSource = best.source
+                                    await onUpdate?(best)
+                                }
+                                if !catchUpStarted, remaining > 0 {
+                                    catchUpStarted = true
+                                    let grace = min(max(0, timeout), max(0, catchUp))
+                                    group.addTask {
+                                        try? await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000))
+                                        return .catchUpEnded
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if remaining == 0 { return scored }
                 }
             }
-            return all
+            return scored
         }
         try Task.checkCancellation()
-        guard let selection = LyricsMatching.best(results, for: track) else { throw Failure.noMatch }
+        guard let selection = LyricsMatching.bestScored(scoredResults, preferredOrder: providers) else { throw Failure.noMatch }
         return selection
     }
 
@@ -232,7 +286,7 @@ enum AlternativeLyricsAPI {
                 ownSong: track.provider == provider ? PlatformCatalogStore.shared.song(of: track) : nil
             )
         }
-        guard capabilities.canLyrics else { throw Failure.noMatch }
+        guard capabilities.canLyrics else { throw Failure.invalidResponse }
         return try await pluginCandidates(
             track: track,
             provider: provider,

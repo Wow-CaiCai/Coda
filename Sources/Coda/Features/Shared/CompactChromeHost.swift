@@ -1,85 +1,17 @@
 #if os(iOS)
 import SwiftUI
 
-/// iPadOS 16 can route touches to NavigationStack's UIKit content underneath
-/// SwiftUI overlays. Give the shared bottom controls their own native sibling
-/// above that navigation host, with a boundary limited to the chrome's height.
-struct CompactChromeHost<Content: View, Chrome: View>: UIViewControllerRepresentable {
-    let chromeHeight: CGFloat
-    var onPageBackgroundChange: (Color?) -> Void = { _ in }
-    @ViewBuilder var content: () -> Content
-    @ViewBuilder var chrome: () -> Chrome
-    @Environment(\.self) private var environment
-
-    func makeUIViewController(context: Context) -> Controller {
-        Controller()
-    }
-
-    func updateUIViewController(_ controller: Controller, context: Context) {
-        controller.update(
-            content: AnyView(content().environment(\.self, environment)
-                .onPreferenceChange(AppPageBackgroundKey.self, perform: onPageBackgroundChange)),
-            chrome: AnyView(chrome().environment(\.self, environment).ignoresSafeArea()),
-            height: chromeHeight
-        )
-    }
-
-    final class Controller: UIViewController {
-        private let contentHost = UIHostingController(rootView: AnyView(EmptyView()))
-        private let chromeHost = UIHostingController(rootView: AnyView(EmptyView()))
-        private let touchBoundary = ChromeTouchBoundary()
-        private var chromeHeight: NSLayoutConstraint!
-
-        override func loadView() {
-            view = UIView()
-            view.backgroundColor = .clear
-            attach(contentHost, to: view)
-
-            touchBoundary.backgroundColor = .clear
-            touchBoundary.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(touchBoundary)
-            chromeHeight = touchBoundary.heightAnchor.constraint(equalToConstant: 0)
-            NSLayoutConstraint.activate([
-                touchBoundary.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-                touchBoundary.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-                touchBoundary.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-                chromeHeight
-            ])
-            attach(chromeHost, to: touchBoundary)
-        }
-
-        private func attach(_ child: UIViewController, to container: UIView) {
-            addChild(child)
-            child.view.backgroundColor = .clear
-            child.view.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(child.view)
-            NSLayoutConstraint.activate([
-                child.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                child.view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                child.view.topAnchor.constraint(equalTo: container.topAnchor),
-                child.view.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-            child.didMove(toParent: self)
-        }
-
-        func update(content: AnyView, chrome: AnyView, height: CGFloat) {
-            loadViewIfNeeded()
-            contentHost.rootView = content
-            chromeHost.rootView = chrome
-            chromeHeight.constant = height
-            view.bringSubviewToFront(touchBoundary)
-        }
-
-        override func viewDidLayoutSubviews() {
-            super.viewDidLayoutSubviews()
-            view.bringSubviewToFront(touchBoundary)
-        }
-    }
-}
-
 /// Child controls get first refusal. Padding and gaps consume touches here
 /// even when SwiftUI's transparent hosting view returns no hit-tested child.
+/// `hitInsets` excludes the outer shadow bleed so touches outside the actual
+/// chrome frame pass straight through to the content underneath.
 private final class ChromeTouchBoundary: UIView {
+    var hitInsets: UIEdgeInsets = .zero
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.inset(by: hitInsets).contains(point)
+    }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard isUserInteractionEnabled, !isHidden, alpha > 0.01,
               self.point(inside: point, with: event) else { return nil }
@@ -92,12 +24,17 @@ private final class ChromeTouchBoundary: UIView {
 /// controls never leak to UIKit scroll views underneath, while the open center
 /// top area remains completely transparent to hits.
 struct WideChromeHost<Content: View, TopLeading: View, TopTrailing: View, BottomChrome: View>: UIViewControllerRepresentable {
+    /// Extra room around each hosted chrome view so `StaticDropShadow` (28pt reach)
+    /// and the tab bar lens overlay are never clipped by `UIHostingController`'s bounds.
+    private static var shadowBleed: CGFloat { 32 }
+
     let showsTopChrome: Bool
     let topInset: CGFloat
     let sideInset: CGFloat
     let bottomHeight: CGFloat
     let bottomOffset: CGFloat
     var onPageBackgroundChange: (Color?) -> Void = { _ in }
+    var onPageColorSchemeChange: (ColorScheme?) -> Void = { _ in }
     @ViewBuilder var content: () -> Content
     @ViewBuilder var topLeading: () -> TopLeading
     @ViewBuilder var topTrailing: () -> TopTrailing
@@ -107,17 +44,28 @@ struct WideChromeHost<Content: View, TopLeading: View, TopTrailing: View, Bottom
     func makeUIViewController(context: Context) -> Controller { Controller() }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
+        let bleed = Self.shadowBleed
         controller.update(
             content: AnyView(content().environment(\.self, environment)
-                .onPreferenceChange(AppPageBackgroundKey.self, perform: onPageBackgroundChange)),
-            topLeading: AnyView(topLeading().environment(\.self, environment)),
-            topTrailing: AnyView(topTrailing().environment(\.self, environment)),
-            bottom: AnyView(bottom().environment(\.self, environment).ignoresSafeArea()),
+                .onPreferenceChange(AppPageBackgroundKey.self, perform: onPageBackgroundChange)
+                .onPreferenceChange(AppPageColorSchemeKey.self) { chrome in
+                    if !chrome.isPending { onPageColorSchemeChange(chrome.scheme) }
+                }),
+            topLeading: AnyView(topLeading().environment(\.self, environment)
+                .padding(bleed)
+                .ignoresSafeArea()),
+            topTrailing: AnyView(topTrailing().environment(\.self, environment)
+                .padding(bleed)
+                .ignoresSafeArea()),
+            bottom: AnyView(bottom().environment(\.self, environment)
+                .padding(.vertical, bleed)
+                .ignoresSafeArea()),
             showsTopChrome: showsTopChrome,
             topInset: topInset,
             sideInset: sideInset,
             bottomHeight: bottomHeight,
-            bottomOffset: bottomOffset
+            bottomOffset: bottomOffset,
+            shadowBleed: bleed
         )
     }
 
@@ -144,6 +92,11 @@ struct WideChromeHost<Content: View, TopLeading: View, TopTrailing: View, Bottom
             for host in [topLeadingHost, topTrailingHost] {
                 if #available(iOS 16.0, *) {
                     host.sizingOptions = .intrinsicContentSize
+                }
+            }
+            for host in [topLeadingHost, topTrailingHost, bottomHost] {
+                if #available(iOS 16.4, *) {
+                    host.safeAreaRegions = []
                 }
             }
 
@@ -192,7 +145,8 @@ struct WideChromeHost<Content: View, TopLeading: View, TopTrailing: View, Bottom
         }
 
         func update(content: AnyView, topLeading: AnyView, topTrailing: AnyView, bottom: AnyView,
-                    showsTopChrome: Bool, topInset: CGFloat, sideInset: CGFloat, bottomHeight: CGFloat, bottomOffset: CGFloat) {
+                    showsTopChrome: Bool, topInset: CGFloat, sideInset: CGFloat,
+                    bottomHeight: CGFloat, bottomOffset: CGFloat, shadowBleed: CGFloat) {
             loadViewIfNeeded()
             contentHost.rootView = content
             topLeadingHost.rootView = topLeading
@@ -202,12 +156,16 @@ struct WideChromeHost<Content: View, TopLeading: View, TopTrailing: View, Bottom
             topLeadingBoundary.isUserInteractionEnabled = showsTopChrome
             topTrailingBoundary.isHidden = !showsTopChrome
             topTrailingBoundary.isUserInteractionEnabled = showsTopChrome
-            topLeadingTop.constant = topInset
-            topLeadingLeft.constant = sideInset
-            topTrailingTop.constant = topInset
-            topTrailingRight.constant = -sideInset
-            self.bottomHeight.constant = bottomHeight
-            bottomConstraint.constant = -bottomOffset
+            let allSidesBleed = UIEdgeInsets(top: shadowBleed, left: shadowBleed, bottom: shadowBleed, right: shadowBleed)
+            topLeadingBoundary.hitInsets = allSidesBleed
+            topTrailingBoundary.hitInsets = allSidesBleed
+            bottomBoundary.hitInsets = UIEdgeInsets(top: shadowBleed, left: 0, bottom: shadowBleed, right: 0)
+            topLeadingTop.constant = topInset - shadowBleed
+            topLeadingLeft.constant = sideInset - shadowBleed
+            topTrailingTop.constant = topInset - shadowBleed
+            topTrailingRight.constant = -(sideInset - shadowBleed)
+            self.bottomHeight.constant = bottomHeight + shadowBleed * 2
+            bottomConstraint.constant = -(bottomOffset - shadowBleed)
             topLeadingHost.view.invalidateIntrinsicContentSize()
             topTrailingHost.view.invalidateIntrinsicContentSize()
             bringChromeToFront()

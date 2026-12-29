@@ -26,6 +26,15 @@ final class SyncService: ObservableObject {
     /// The connected folder's name: every device has to be in the same one.
     @Published private(set) var directoryName: String?
     @Published private(set) var resumingDeviceID: UUID?
+    @Published private(set) var dismissedHandoffRevisions: [UUID: SyncRevision] = [:]
+
+    func dismissHandoffBanner(for record: SyncRecord<PlaybackCheckpoint>) {
+        dismissedHandoffRevisions[record.id] = record.revision
+    }
+
+    func isHandoffBannerDismissed(for record: SyncRecord<PlaybackCheckpoint>) -> Bool {
+        dismissedHandoffRevisions[record.id] == record.revision
+    }
 
     private let repository = SyncRepository()
     private let defaults: UserDefaults
@@ -242,6 +251,7 @@ final class SyncService: ObservableObject {
         pendingSyncRequest = SyncRequest()
         resumeRequestID = UUID()
         resumingDeviceID = nil
+        dismissedHandoffRevisions.removeAll()
         sessions = []
         directoryName = nil
         revisionClock = nil
@@ -536,7 +546,12 @@ final class SyncService: ObservableObject {
 
     // The event value is used directly: @Published emits before isPlaying changes.
     func updatePeriodicRefreshTask(isPlaying: Bool) {
-        guard foreground || isPlaying, enabled, connected else {
+        #if os(iOS)
+        let shouldRunPeriodicRefresh = foreground
+        #else
+        let shouldRunPeriodicRefresh = foreground || isPlaying
+        #endif
+        guard shouldRunPeriodicRefresh, enabled, connected else {
             periodicRefreshTask?.cancel()
             periodicRefreshTask = nil
             return
@@ -563,6 +578,10 @@ final class SyncService: ObservableObject {
                 guard let self, self.enabled, self.connected, self.connectionID == activeConnectionID,
                     self.foreground || PlayerService.shared.isPlaying
                 else { return }
+                if let ownDeviceID = self.revisionClock?.deviceID.uuidString,
+                    url.pathComponents.contains(ownDeviceID) {
+                    return
+                }
                 let affectedDomains: Set<SyncRepository.Domain>
                 if url.lastPathComponent == "Packages" || url.deletingLastPathComponent().lastPathComponent == "Packages" {
                     affectedDomains = [.plugins]

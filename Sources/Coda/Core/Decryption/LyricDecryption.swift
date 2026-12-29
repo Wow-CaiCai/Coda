@@ -10,11 +10,13 @@ enum KRCDecryptor {
     static func decrypt(_ base64: String) -> String? {
         guard let data = Data(base64Encoded: base64), data.starts(with: magic) else { return nil }
         let compressed = data.dropFirst(4).enumerated().map { $0.element ^ key[$0.offset % key.count] }
+        guard !compressed.isEmpty else { return nil }
         var output = [UInt8](repeating: 0, count: 4 * 1024 * 1024)
         var size = uLongf(output.count)
         let status = compressed.withUnsafeBufferPointer { input in
             output.withUnsafeMutableBufferPointer { out in
-                uncompress(out.baseAddress!, &size, input.baseAddress!, uLong(compressed.count))
+                guard let inBase = input.baseAddress, let outBase = out.baseAddress else { return Z_DATA_ERROR }
+                return uncompress(outBase, &size, inBase, uLong(compressed.count))
             }
         }
         guard status == Z_OK else { return nil }

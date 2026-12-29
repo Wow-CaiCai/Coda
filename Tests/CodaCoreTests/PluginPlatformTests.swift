@@ -158,7 +158,7 @@ struct PluginPlatformTests {
         let stream = try await platform.stream(for: song, quality: .exhigh, level: "exhigh", single: true)
         let url = try #require(stream.url.flatMap(URL.init(string:)))
         #expect(stream.level == "exhigh")
-        #expect(stream.bitrate == 320)
+        #expect(stream.bitrate == 320_000)
         #expect(url.absoluteString != "https://cdn.example.com/a.mflac", "the decryption key travels with the address")
 
         let options = try await platform.qualityOptions(for: song, id: track.id)

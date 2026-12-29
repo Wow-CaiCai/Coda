@@ -65,11 +65,25 @@ struct NowPlayingSplitColumnPlanTests {
     }
 
     @Test func tallMacWindowGrowsCover() {
-        let size = CGSize(width: 1600, height: 1170)
+        let size = CGSize(width: 1280, height: 1024)
         let plan = NowPlayingSplitColumnPlan(size: size, allowsHidingVolume: true)
         #expect(plan.coverSize > Self.legacy(size: size).cover)
         #expect(plan.footerGap < 40)
     }
+
+    #if os(macOS)
+    @Test func desktopCapsKeepFullScreenSlightlyLargerThanWindowed() {
+        let largeDisplay = CGSize(width: 2560, height: 1440)
+        let windowed = NowPlayingSplitColumnPlan(size: largeDisplay, allowsHidingVolume: true, isFullScreen: false)
+        let fullScreen = NowPlayingSplitColumnPlan(size: largeDisplay, allowsHidingVolume: true, isFullScreen: true)
+        #expect(abs(windowed.coverSize - NowPlayingSplitColumnPlan.maximumCover) < 0.5)
+        #expect(abs(windowed.scale - NowPlayingSplitColumnPlan.desktopMaximumScale) < 0.001)
+        #expect(abs(fullScreen.coverSize - NowPlayingSplitColumnPlan.fullScreenMaximumCover) < 0.5)
+        #expect(abs(fullScreen.scale - NowPlayingSplitColumnPlan.fullScreenMaximumScale) < 0.001)
+        #expect(fullScreen.coverSize > windowed.coverSize)
+        #expect(fullScreen.scale > windowed.scale)
+    }
+    #endif
 
     @Test func shortMacWindowDropsVolumeBeforeShrinkingCoverTooFar() {
         let plan = NowPlayingSplitColumnPlan(size: .init(width: 1200, height: 520), allowsHidingVolume: true)

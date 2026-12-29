@@ -101,6 +101,8 @@ struct PhoneFlowSongs: Equatable {
 final class PhoneFlowCenter: ObservableObject {
     static let shared = PhoneFlowCenter()
     @Published private(set) var songs: [Destination: PhoneFlowSongs] = [:]
+    /// Platform filter shared between `LikedSongsView` and its Cover Flow overlay (`nil` = all platforms).
+    @Published var likedSongsProvider: MusicProvider?
     /// Where each row stopped.
     var focus: [CoverFlowOverlay.Page: String] = [:]
     private var order: [Destination] = []
@@ -162,7 +164,7 @@ struct CoverFlowOverlay: View {
                 guard tab == .library else { return nil }
                 self = .playlists
             case .collections?: self = .albums
-            case .playlist?, .radarPlaylist?, .album?, .daily?, .recents?, .cloud?, .downloaded?,
+            case .playlist?, .radarPlaylist?, .album?, .daily?, .likedSongs?, .recents?, .cloud?, .downloaded?,
                  .sidebar(.playlist)?, .sidebar(.daily)?, .sidebar(.likedSongs)?, .sidebar(.recents)?,
                  .sidebar(.cloud)?, .sidebar(.downloaded)?:
                 self = .songs(path[path.count - 1])
@@ -207,13 +209,39 @@ struct CoverFlowOverlay: View {
     var topInset: CGFloat = 6
     /// Horizontal margin reserved on each side of the title for top floating controls.
     var titleHorizontalInset: CGFloat = LandscapeChromeBar.sideInset + 56
+    /// Trailing inset for the Cover Flow top-right filter/order button; wide windows
+    /// offset it past `WideTopChromeTrailing` so those buttons never cover it.
+    var topTrailingControlInset: CGFloat = LandscapeChromeBar.sideInset
     /// Height reserved below the row for the floating chrome bar.
     var bottomInset: CGFloat = LandscapeChromeBar.height + LandscapeChromeBar.bottomInset
 
     @ObservedObject private var center = PhoneFlowCenter.shared
+    @ObservedObject private var downloads = DownloadManager.shared
     @ObservedObject private var collectionsPage = CollectionsPage.shared
     @ObservedObject private var collections = AggregateCollections.shared
     @ObservedObject private var mode = AggregateMode.shared
+    private enum PlaylistFilter: Hashable {
+        case all
+        case recent
+        case platform(MusicProvider)
+
+        var id: String {
+            switch self {
+            case .all: return "all"
+            case .recent: return "recent"
+            case .platform(let provider): return provider.rawValue
+            }
+        }
+    }
+
+    @ObservedObject private var recentCollections = RecentCollectionHistory.shared
+    /// Frozen order of recent collections while browsing `.playlists`, refreshed only
+    /// when entering `.playlists` or switching filters so direct playback doesn't jump
+    /// the current card to index 0 mid-browse.
+    @State private var recentSnapshot: [RecentCollectionItem] = RecentCollectionHistory.shared.items
+    @AppStorage(LibraryPlaylistOrder.coverFlowStorageKey) private var coverFlowPlaylistOrder = ""
+    @State private var playlistFilter: PlaylistFilter = .all
+    @State private var isReorderingPlaylists = false
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openDestination) private var openDestination
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedPlaylistOrder = ""
@@ -226,6 +254,7 @@ struct CoverFlowOverlay: View {
     @State private var flip = CoverFlowFlip()
     @State private var size = CGSize.zero
     @State private var isTurning = false
+    @State private var isLeaving = false
     @State private var isWaiting = false
     @State private var turn: Task<Void, Never>?
     /// The row being left, while its picture slides away.
@@ -233,6 +262,14 @@ struct CoverFlowOverlay: View {
     /// Being pushed in over an ordinary page: Core Animation draws the floor too.
     @State private var hidesFloor = false
     @State private var controlsOwner = UUID()
+    @State private var observedTrackID = PlayerService.shared.currentTrack?.id
+    @State private var observedShowNowPlaying = PlayerChromeState.shared.showNowPlaying
+    @State private var isShuffleEnabled = PlayerService.shared.shuffleEnabled
+    @State private var pendingShuffleToast: Bool?
+    @State private var shuffledTrackIDs = PlayerService.shared.shuffledQueue.map(\.id)
+    @State private var playbackSource = PlayerService.shared.source
+    @State private var scrollRequest: CoverFlowScrollRequest?
+    @State private var scrollRequestToken = 0
 
     private var displayed: Page { shown ?? page }
 
@@ -275,13 +312,61 @@ struct CoverFlowOverlay: View {
         }
         .ignoresSafeArea()
         .onAppear {
+            syncPlaybackState()
+            refreshRecentSnapshot()
             guard turn == nil && !flip.isActive else { return }
             settle(on: page)
             enter()
         }
         .onChange(of: page) { next in
+            if next == .playlists { refreshRecentSnapshot() }
             // During a turn this is the page it leads to; its row mounts behind the turning cover.
             if isTurning { mount(next) } else { settle(on: next) }
+        }
+        .onChange(of: playlistFilter) { _ in
+            refreshRecentSnapshot()
+        }
+        .onReceive(PlayerService.shared.$currentTrack.map { $0?.id }.removeDuplicates()) { trackID in
+            guard observedTrackID != trackID else { return }
+            observedTrackID = trackID
+            guard let trackID else { return }
+            followCurrentTrackIfNeeded(trackID: trackID)
+        }
+        .onReceive(PlayerService.shared.$shuffleEnabled.removeDuplicates()) { enabled in
+            guard isShuffleEnabled != enabled else { return }
+            isShuffleEnabled = enabled
+            if PlayerChromeState.shared.showNowPlaying {
+                pendingShuffleToast = enabled
+            } else {
+                followCurrentTrackIfNeeded(animated: true)
+                showOrderChangeToast(shuffled: enabled)
+            }
+        }
+        .onReceive(PlayerService.shared.$shuffledQueue.map { $0.map(\.id) }.removeDuplicates()) { ids in
+            guard shuffledTrackIDs != ids else { return }
+            shuffledTrackIDs = ids
+            if !PlayerChromeState.shared.showNowPlaying && isShuffleEnabled {
+                followCurrentTrackIfNeeded(animated: true)
+            }
+        }
+        .onReceive(PlayerService.shared.$source.removeDuplicates()) { source in
+            guard playbackSource != source else { return }
+            playbackSource = source
+        }
+        .onReceive(PlayerChromeState.shared.$showNowPlaying.removeDuplicates()) { showing in
+            guard observedShowNowPlaying != showing else { return }
+            observedShowNowPlaying = showing
+            guard !showing else { return }
+            let previousShuffle = isShuffleEnabled
+            syncPlaybackState()
+            followCurrentTrackIfNeeded(animated: false)
+            let pending = pendingShuffleToast
+            pendingShuffleToast = nil
+            if let pending {
+                showOrderChangeToast(shuffled: pending, allowWhileTurning: true)
+            } else if previousShuffle != isShuffleEnabled {
+                showOrderChangeToast(shuffled: isShuffleEnabled, allowWhileTurning: true)
+            }
         }
         .onDisappear {
             CoverFlowControls.shared.detach(controlsOwner)
@@ -327,21 +412,45 @@ struct CoverFlowOverlay: View {
                 if hidesRow {
                     Color.clear
                 } else if !items.isEmpty {
-                    CoverFlowView(items: items, initial: initial(of: displayed), bottomInset: bottomInset,
-                                  showsControls: !isTurning, onFocus: focus, onPlay: play, onOpen: open)
+                    CoverFlowView(items: items, initial: initial(of: displayed), scrollRequest: scrollRequest,
+                                  bottomInset: bottomInset, showsControls: !isTurning,
+                                  onFocus: focus, onPlay: play, onOpen: open)
                         .allowsHitTesting(!isTurning)
                 } else if !isTurning {
                     emptyState
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .id(displayed)
+            .id(rowIdentity)
             .transition(.opacity)
             // iOS 16 gives touches to the hosted view's container even when the view declines
             // them; the row below ignores its own while it turns.
             CoverFlowFlipHost(flip: flip).allowsHitTesting(false)
             if isWaiting { ProgressView().controlSize(.large) }
             titleBar
+            if displayed == .playlists && (mode.providers.count > 1 || !recentCollections.items.isEmpty || playlists.count > 1) {
+                playlistTopTrailingControl
+            } else if isLikedSongsPage && likedProviders.count > 1 {
+                likedSongsTopTrailingControl
+            }
+        }
+        .sheet(isPresented: $isReorderingPlaylists) {
+            LibraryPlaylistOrderSheet(
+                entries: playlists,
+                showsPlatform: activePlaylistFilter == .all && mode.providers.count > 1
+            ) { ordered in
+                if let provider = activePlatformFilter {
+                    let current = LibraryPlaylistOrder.decode(coverFlowPlaylistOrder)
+                    let updated = LibraryPlaylistOrder.replacing(
+                        provider: provider,
+                        with: ordered?.map(\.id),
+                        in: current
+                    )
+                    coverFlowPlaylistOrder = LibraryPlaylistOrder.encode(updated)
+                } else {
+                    coverFlowPlaylistOrder = ordered.map { LibraryPlaylistOrder.encode($0.map(\.id)) } ?? ""
+                }
+            }
         }
     }
 
@@ -366,10 +475,207 @@ struct CoverFlowOverlay: View {
 
     private func title(of page: Page) -> String {
         switch page {
-        case .playlists: return String(localized: "音乐库")
+        case .playlists:
+            #if os(iOS)
+            switch activePlaylistFilter {
+            case .all: return String(localized: "音乐库")
+            case .recent: return String(localized: "继续播放")
+            case .platform(let provider): return provider.name
+            }
+            #else
+            return String(localized: "音乐库")
+            #endif
         case .albums: return String(localized: "我的收藏")
-        case .songs: return songs(of: page)?.title ?? ""
+        case .songs:
+            #if os(iOS)
+            if isLikedSongsPage(page), let provider = activeLikedProvider {
+                return String(localized: "我喜欢的音乐 · \(provider.name)")
+            }
+            #endif
+            return songs(of: page)?.title ?? ""
         }
+    }
+
+    private var rowIdentity: String {
+        switch displayed {
+        case .playlists: return "\(displayed)|\(activePlaylistFilter.id)"
+        case .songs(.likedSongs), .songs(.sidebar(.likedSongs)):
+            return "\(displayed)|\(activeLikedProvider?.rawValue ?? "all")"
+        default: return "\(displayed)"
+        }
+    }
+
+    private var isLikedSongsPage: Bool { isLikedSongsPage(displayed) }
+
+    private func isLikedSongsPage(_ page: Page) -> Bool {
+        switch page {
+        case .songs(.likedSongs), .songs(.sidebar(.likedSongs)): return true
+        default: return false
+        }
+    }
+
+    private var likedProviders: [MusicProvider] {
+        mode.providers.filter { mode.likedPlaylist(of: $0) != nil }
+    }
+
+    private var activeLikedProvider: MusicProvider? {
+        guard let selected = center.likedSongsProvider, likedProviders.contains(selected) else { return nil }
+        return selected
+    }
+
+    /// Top-right glass circle button on the Cover Flow liked-songs page:
+    /// lets the user filter liked songs by platform (or all platforms).
+    private var likedSongsTopTrailingControl: some View {
+        let side: CGFloat = FloatingGlassCircleButton.defaultDiameter
+        let iconSize: CGFloat = FloatingGlassCircleButton.defaultIconSize
+        let active = activeLikedProvider
+        let selection = Binding<MusicProvider?>(
+            get: { active },
+            set: { center.likedSongsProvider = $0 }
+        )
+        return Menu {
+            Picker("筛选平台", selection: selection) {
+                Label("全部平台", systemImage: "heart.fill")
+                    .tag(MusicProvider?.none)
+                ForEach(likedProviders) { provider in
+                    PlatformMenuLabel(provider: provider)
+                        .tag(MusicProvider?.some(provider))
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Group {
+                if let provider = active {
+                    topTrailingPlatformMark(provider, side: side)
+                } else {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: iconSize, weight: .semibold))
+                }
+            }
+            .foregroundStyle(.primary)
+            .frame(width: side, height: side)
+            .contentShape(Circle())
+        }
+        #if os(macOS)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #endif
+        .tint(.primary)
+        .frame(width: side, height: side)
+        .modifier(FloatingGlassSurface(shape: Circle(), interactive: true))
+        .contentShape(Circle())
+        .padding(.top, topInset)
+        .padding(.trailing, topTrailingControlInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .opacity(hidesRow || isTurning ? 0 : 1)
+        .allowsHitTesting(!(hidesRow || isTurning))
+        .accessibilityLabel("筛选红心平台")
+    }
+    private var activePlaylistFilter: PlaylistFilter {
+        switch playlistFilter {
+        case .all: return .all
+        case .recent: return .recent
+        case .platform(let provider):
+            return mode.providers.contains(provider) ? .platform(provider) : .all
+        }
+    }
+
+    private var activePlatformFilter: MusicProvider? {
+        if case .platform(let provider) = activePlaylistFilter { return provider }
+        return nil
+    }
+
+    /// Top-right glass circle button on the Cover Flow library page:
+    /// lets the user filter by Continue Playing / platform and customize Cover Flow's playlist order.
+    private var playlistTopTrailingControl: some View {
+        let side: CGFloat = FloatingGlassCircleButton.defaultDiameter
+        let iconSize: CGFloat = FloatingGlassCircleButton.defaultIconSize
+        let active = activePlaylistFilter
+        let hasRecent = !recentCollections.items.isEmpty || active == .recent
+        return Menu {
+            if mode.providers.count > 1 || hasRecent {
+                Picker("筛选平台", selection: $playlistFilter) {
+                    Label("全部平台", systemImage: "square.grid.2x2")
+                        .tag(PlaylistFilter.all)
+                    if hasRecent {
+                        Label("继续播放", systemImage: "clock")
+                            .tag(PlaylistFilter.recent)
+                    }
+                    if mode.providers.count > 1 {
+                        ForEach(mode.providers) { provider in
+                            PlatformMenuLabel(provider: provider)
+                                .tag(PlaylistFilter.platform(provider))
+                        }
+                    }
+                }
+                .pickerStyle(.inline)
+                if active != .recent && playlists.count > 1 {
+                    Divider()
+                }
+            }
+            if active != .recent && playlists.count > 1 {
+                Button {
+                    isReorderingPlaylists = true
+                } label: {
+                    Label("调整歌单顺序…", systemImage: "arrow.up.arrow.down")
+                }
+            }
+        } label: {
+            Group {
+                switch active {
+                case .platform(let provider):
+                    topTrailingPlatformMark(provider, side: side)
+                case .recent:
+                    Image(systemName: "clock")
+                        .font(.system(size: iconSize, weight: .semibold))
+                case .all:
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: iconSize, weight: .semibold))
+                }
+            }
+            .foregroundStyle(.primary)
+            .frame(width: side, height: side)
+            .contentShape(Circle())
+        }
+        #if os(macOS)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #endif
+        .tint(.primary)
+        .frame(width: side, height: side)
+        .modifier(FloatingGlassSurface(shape: Circle(), interactive: true))
+        .contentShape(Circle())
+        .padding(.top, topInset)
+        .padding(.trailing, topTrailingControlInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .opacity(hidesRow || isTurning ? 0 : 1)
+        .allowsHitTesting(!(hidesRow || isTurning))
+        .accessibilityLabel("筛选平台与排序")
+    }
+
+    /// Template image on iOS (explicit fill on macOS) so the `Menu` label renders the
+    /// platform icon crisp white in dark mode instead of inheriting a muted gray style.
+    private func topTrailingPlatformMark(_ provider: MusicProvider, side: CGFloat) -> some View {
+        let size: CGFloat = side <= 36 ? 18 : 20
+        let color: Color = colorScheme == .dark ? .white : .primary
+        #if os(iOS)
+        return Image(uiImage: PlatformMark.menuImage(for: provider, size: size))
+            .renderingMode(.template)
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(provider.name)
+        #else
+        return PlatformGlyph(provider: provider)
+            .fill(color)
+            .frame(width: size, height: size)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(provider.name)
+        #endif
     }
 
     // MARK: - Switching
@@ -467,6 +773,7 @@ struct CoverFlowOverlay: View {
             hidesFloor = false
             hidesRow = false
             isTurning = false
+            isLeaving = false
         }
         guard flip.isActive, await pause(0.05) else { return }
         flip.fadeOut(duration: 0.1)
@@ -553,9 +860,10 @@ struct CoverFlowOverlay: View {
 
     /// The iPod's way into an album: the centered cover turns over while the rest move
     /// aside, and the next row gathers around its back. Going back turns it the other way.
-    private func go(to next: Page, forward: Bool, navigate: @escaping () -> Void) {
+    private func go(to next: Page, forward: Bool, navigate: @escaping () -> Void, interrupt: Bool = false) {
         // While songs are awaited the cover rests, and may turn back.
-        guard !isTurning || isWaiting else { return }
+        // Back navigation (`interrupt: true`) can also interrupt an in-flight forward/entry animation.
+        guard !isLeaving, interrupt || !isTurning || isWaiting else { return }
         turn?.cancel()
         isWaiting = false
         var row = items(of: displayed)
@@ -564,7 +872,15 @@ struct CoverFlowOverlay: View {
             row = [resting]
             index = 0
         }
-        guard canDisplay(in: size), row.indices.contains(index) else { return navigate() }
+        guard canDisplay(in: size), row.indices.contains(index) else {
+            flip.end()
+            isTurning = false
+            isLeaving = false
+            hidesRow = false
+            hidesFloor = false
+            return navigate()
+        }
+        if next == .playlists { refreshRecentSnapshot() }
         let known = items(of: next)
         let back = known.isEmpty ? row[index] : known[start(of: next, in: known)]
         if !reduceMotion {
@@ -572,7 +888,10 @@ struct CoverFlowOverlay: View {
                        bottomInset: bottomInset, scale: displayScale,
                        floor: CoverFlowReflection.floor(colorScheme))
         }
+        hidesRow = false
+        hidesFloor = false
         isTurning = true
+        isLeaving = !forward
         turn = Task {
             // The turn is under way before the page below starts to open.
             guard await pause(0.02) else { return }
@@ -592,25 +911,33 @@ struct CoverFlowOverlay: View {
                 guard await pause(max(0, rest) + 0.03) else { return }
             }
             flip.end()
+            isLeaving = false
             // Without cards the row shows that it is empty, or still loading.
             withAnimation(.easeOut(duration: 0.22)) { isTurning = false }
         }
     }
 
     private func leave(_ navigate: @escaping () -> Void) {
-        if let previous { go(to: previous, forward: false, navigate: navigate) } else { exit(navigate) }
+        guard !isLeaving else { return }
+        if let previous {
+            go(to: previous, forward: false, navigate: navigate, interrupt: true)
+        } else {
+            exit(navigate, interrupt: true)
+        }
     }
 
     /// Cover Flow going away over an ordinary page, as going back to 推荐 from 每日推荐.
     /// The page coming back is rebuilt on the main thread meanwhile; pushed by SwiftUI,
     /// the live row would stutter with it. Its picture, floor and all, is pushed off by
     /// Core Animation instead, while the live view, emptied, stays until it is removed.
-    private func exit(_ navigate: @escaping () -> Void) {
-        guard !isTurning || isWaiting else { return }
+    private func exit(_ navigate: @escaping () -> Void, interrupt: Bool = false) {
+        guard !isLeaving, interrupt || !isTurning || isWaiting else { return }
         turn?.cancel()
         isWaiting = false
         guard canDisplay(in: size), !reduceMotion else {
             flip.end()
+            isTurning = false
+            isLeaving = false
             return navigate()
         }
         let row = items(of: displayed)
@@ -622,6 +949,7 @@ struct CoverFlowOverlay: View {
         still.disablesAnimations = true
         withTransaction(still) {
             isTurning = true
+            isLeaving = true
             hidesRow = true
             hidesFloor = true
         }
@@ -661,6 +989,7 @@ struct CoverFlowOverlay: View {
             hidesFloor = false
             hidesRow = false
             isTurning = false
+            isLeaving = false
             isWaiting = false
         }
     }
@@ -698,40 +1027,175 @@ struct CoverFlowOverlay: View {
 
     private func items(of page: Page) -> [CoverFlowItem] {
         switch page {
-        case .playlists: return playlists.map { entry in
-            CoverFlowItem(id: entry.id, cover: entry.playlist.coverURL,
-                          playlistID: entry.playlist.id, title: entry.playlist.name,
-                          subtitle: "\(entry.provider.name) · \(String(localized: "\(entry.playlist.trackCount) 首歌"))",
-                          providers: [entry.provider],
-                          target: .playlist(entry.playlist.id, name: entry.playlist.name))
-        }
+        case .playlists:
+            if activePlaylistFilter == .recent {
+                return recentCollectionFlowItems
+            }
+            return playlists.map { entry in
+                CoverFlowItem(id: entry.id, cover: entry.playlist.coverURL,
+                              playlistID: entry.playlist.id, title: entry.playlist.name,
+                              subtitle: "\(entry.provider.name) · \(String(localized: "\(entry.playlist.trackCount) 首歌"))",
+                              providers: [entry.provider],
+                              target: .playlist(entry.playlist.id, name: entry.playlist.name))
+            }
         case .albums: return collectionsPage.tab == .albums ? collectionsPage.flowItems(collections.albums) : []
-        case .songs(let destination): return center.cards(of: destination)
+        case .songs(let destination):
+            var cards = center.cards(of: destination)
+            if isShuffleEnabled, !shuffledTrackIDs.isEmpty,
+               let songs = center.songs[destination],
+               matchesPlaybackSource(of: page, songs: songs, source: playbackSource) {
+                cards = reorderedForShuffle(cards, trackIDs: shuffledTrackIDs)
+            }
+            guard downloads.network.isKnown && !downloads.network.connected else { return cards }
+            return cards.map { card in
+                guard case .track(let trackID) = card.target,
+                      !downloads.isAvailableOffline(trackID: trackID) else { return card }
+                var copy = card
+                copy.needsNetwork = true
+                return copy
+            }
         }
     }
 
-    /// The lists of 音乐库, matching `AggregateLibrarySections` and the user's custom order.
+    private func refreshRecentSnapshot() {
+        recentSnapshot = recentCollections.items
+    }
+
+    /// Preserves the frozen order of `recentSnapshot` while keeping live metadata
+    /// (resolved cover URL, liked-songs count) up to date.
+    private var orderedRecentSnapshot: [RecentCollectionItem] {
+        let liveByID = Dictionary(recentCollections.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return recentSnapshot.map { liveByID[$0.id] ?? $0 }
+    }
+
+    /// The lists of 音乐库.
+    /// On iOS Cover Flow: recently played playlists (继续播放) lead automatically,
+    /// followed by each platform's playlists (interleaved across platforms when
+    /// showing all), and overridden by Cover Flow's own custom order if set.
     private var playlists: [LibraryPlaylistEntry] {
-        let all = mode.providers.flatMap { provider in
+        let active = activePlatformFilter
+        let providers = active.map { [$0] } ?? mode.providers
+        let storedPerPlatform = LibraryPlaylistOrder.decode(storedPlaylistOrder)
+        let perPlatform: [[LibraryPlaylistEntry]] = providers.map { provider in
             let likedID = provider == account.provider ? account.likedSongsPlaylist?.id : nil
-            return mode.orderedPlaylists(of: provider, likedID: likedID)
+            let raw = mode.orderedPlaylists(of: provider, likedID: likedID)
                 .map { LibraryPlaylistEntry(playlist: $0, provider: provider) }
+            return LibraryPlaylistOrder.apply(storedPerPlatform, to: raw)
         }
-        func rank(_ entry: LibraryPlaylistEntry) -> Int {
-            let likedID = entry.provider == account.provider ? account.likedSongsPlaylist?.id : nil
-            if entry.playlist.isLikedSongsList || entry.playlist.id == likedID { return 0 }
-            return mode.isCreated(entry.playlist, on: entry.provider) ? 1 : 2
+
+        // Interleave across platforms so no single platform dominates the front.
+        var interleaved: [LibraryPlaylistEntry] = []
+        let maxCount = perPlatform.map(\.count).max() ?? 0
+        for index in 0..<maxCount {
+            for list in perPlatform where index < list.count {
+                interleaved.append(list[index])
+            }
         }
-        let ranked = all.map { (entry: $0, rank: rank($0)) }
-        let ordered = (0...2).flatMap { value in ranked.filter { $0.rank == value }.map(\.entry) }
-        return LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedPlaylistOrder), to: ordered)
+
+        // Move recently played playlists (继续播放) to the very front in newest-first order.
+        let recentIDs = orderedRecentSnapshot
+            .filter { $0.kind == .playlist }
+            .map { "\($0.provider.rawValue):\($0.itemID)" }
+        let byID = Dictionary(interleaved.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        var defaultOrdered: [LibraryPlaylistEntry] = []
+        for id in recentIDs {
+            if let entry = byID[id], seen.insert(id).inserted {
+                defaultOrdered.append(entry)
+            }
+        }
+        for entry in interleaved where seen.insert(entry.id).inserted {
+            defaultOrdered.append(entry)
+        }
+
+        let customOrder = LibraryPlaylistOrder.decode(coverFlowPlaylistOrder)
+        guard !customOrder.isEmpty else { return defaultOrdered }
+        return LibraryPlaylistOrder.apply(customOrder, to: defaultOrdered)
+    }
+
+    private func reorderedForShuffle(_ cards: [CoverFlowItem], trackIDs: [Int]) -> [CoverFlowItem] {
+        guard !cards.isEmpty, !trackIDs.isEmpty else { return cards }
+        var buckets: [Int: [CoverFlowItem]] = [:]
+        for card in cards {
+            guard case .track(let id) = card.target else { continue }
+            buckets[id, default: []].append(card)
+        }
+        var used: [Int: Int] = [:]
+        var ordered: [CoverFlowItem] = []
+        ordered.reserveCapacity(cards.count)
+        for trackID in trackIDs {
+            guard let list = buckets[trackID] else { continue }
+            let offset = used[trackID, default: 0]
+            guard offset < list.count else { continue }
+            ordered.append(list[offset])
+            used[trackID] = offset + 1
+        }
+        if ordered.count < cards.count {
+            var remainingCursor = used
+            for card in cards {
+                guard case .track(let id) = card.target else {
+                    ordered.append(card)
+                    continue
+                }
+                let consumed = remainingCursor[id, default: 0]
+                if consumed > 0 {
+                    remainingCursor[id] = consumed - 1
+                } else {
+                    ordered.append(card)
+                }
+            }
+        }
+        return ordered
+    }
+
+    private func matchesPlaybackSource(of page: Page, songs: PhoneFlowSongs, source: PlaySource? = nil) -> Bool {
+        let source = source ?? PlayerService.shared.source
+        if source.matches(songs.source) { return true }
+        if isLikedSongsPage(page), source == .none { return true }
+        return false
+    }
+
+    private func currentPlayingCardID(in page: Page, trackID: Int? = nil) -> String? {
+        guard let songs = songs(of: page),
+              matchesPlaybackSource(of: page, songs: songs, source: playbackSource),
+              let id = trackID ?? observedTrackID ?? PlayerService.shared.currentTrack?.id,
+              songs.tracks.contains(where: { $0.id == id }) else { return nil }
+        return String(id)
+    }
+
+    private func syncPlaybackState() {
+        let shuffle = PlayerService.shared.shuffleEnabled
+        if isShuffleEnabled != shuffle { isShuffleEnabled = shuffle }
+        let ids = PlayerService.shared.shuffledQueue.map(\.id)
+        if shuffledTrackIDs != ids { shuffledTrackIDs = ids }
+        let source = PlayerService.shared.source
+        if playbackSource != source { playbackSource = source }
+        let trackID = PlayerService.shared.currentTrack?.id
+        if observedTrackID != trackID { observedTrackID = trackID }
+        let showing = PlayerChromeState.shared.showNowPlaying
+        if observedShowNowPlaying != showing { observedShowNowPlaying = showing }
+    }
+
+    private func showOrderChangeToast(shuffled: Bool, allowWhileTurning: Bool = false) {
+        guard allowWhileTurning || (!isTurning && !hidesRow),
+              let songs, songs.tracks.count > 1,
+              matchesPlaybackSource(of: displayed, songs: songs) else { return }
+        let message = shuffled
+            ? String(localized: "当前为随机播放，列表已按待播顺序重排")
+            : String(localized: "已切回顺序播放，列表恢复原顺序")
+        ToastCenter.shared.show(message)
+    }
+
+    private func followCurrentTrackIfNeeded(trackID: Int? = nil, animated: Bool = true) {
+        guard !isTurning && !hidesRow,
+              let id = currentPlayingCardID(in: displayed, trackID: trackID) else { return }
+        scrollRequestToken += 1
+        scrollRequest = CoverFlowScrollRequest(id: id, token: scrollRequestToken, animated: animated)
     }
 
     private func initial(of page: Page) -> String? {
         // What is playing from here comes first, then where the row was left.
-        if let songs = songs(of: page), PlayerService.shared.source == songs.source,
-           let current = PlayerService.shared.currentTrack,
-           songs.tracks.contains(where: { $0.id == current.id }) { return String(current.id) }
+        if let currentID = currentPlayingCardID(in: page) { return currentID }
         return lastFocus(on: page)
     }
 
@@ -751,9 +1215,57 @@ struct CoverFlowOverlay: View {
     // MARK: - Actions
 
     private func play(_ item: CoverFlowItem) {
+        guard !item.needsNetwork else { return }
         guard case .track(let id) = item.target else { return CoverFlowPlayback.shared.play(item.target) }
         guard let songs, let track = songs.tracks.first(where: { $0.id == id }) else { return }
+        if PlayerService.shared.shuffleEnabled,
+           matchesPlaybackSource(of: displayed, songs: songs),
+           PlayerService.shared.shuffledQueue.contains(where: { $0.id == track.id }) {
+            PlayerService.shared.jumpTo(track)
+            return
+        }
         PlayerService.shared.play(tracks: songs.tracks, source: songs.source, startAt: track, context: songs.context)
+        syncPlaybackState()
+        if PlayerService.shared.shuffleEnabled && songs.tracks.count > 1 {
+            ToastCenter.shared.show(String(localized: "当前为随机播放，列表已按待播顺序重排"))
+        }
+    }
+
+    /// Cards for the "继续播放" filter: includes playlists, albums, and aggregated liked songs.
+    private var recentCollectionFlowItems: [CoverFlowItem] {
+        orderedRecentSnapshot.map { item in
+            switch item.kind {
+            case .playlist:
+                return CoverFlowItem(
+                    id: item.id,
+                    cover: item.coverURL,
+                    playlistID: item.itemID,
+                    title: item.name,
+                    subtitle: "\(item.provider.name) · \(String(localized: "歌单"))",
+                    providers: [item.provider],
+                    target: .playlist(item.itemID, name: item.name)
+                )
+            case .album:
+                return CoverFlowItem(
+                    id: item.id,
+                    cover: item.coverURL,
+                    title: item.name,
+                    subtitle: "\(item.provider.name) · \(String(localized: "专辑"))",
+                    providers: [item.provider],
+                    target: .album([item.itemID], name: item.name)
+                )
+            case .likedSongs:
+                let countText = item.trackCount.map { String(localized: "\($0) 首歌") } ?? String(localized: "全部平台")
+                return CoverFlowItem(
+                    id: item.id,
+                    cover: nil,
+                    title: String(localized: "我喜欢的音乐"),
+                    subtitle: countText,
+                    providers: [],
+                    target: .likedSongs
+                )
+            }
+        }
     }
 
     private func open(_ item: CoverFlowItem) {
@@ -763,7 +1275,10 @@ struct CoverFlowOverlay: View {
         case .album(let ids, _):
             guard let id = ids.first else { return }
             go(to: .songs(.album(id)), forward: true) { openDestination(.album(id)) }
+        case .likedSongs:
+            select(.library(.likedSongs))
         case .track(let id):
+            guard !item.needsNetwork else { return }
             // The song already playing opens the player instead of starting over.
             if PlayerService.shared.currentTrack?.id == id { PlayerService.shared.showNowPlaying = true } else { play(item) }
         }

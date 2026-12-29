@@ -1,3 +1,6 @@
+#if os(macOS)
+import Combine
+#endif
 import CryptoKit
 import Foundation
 import ImageIO
@@ -15,6 +18,9 @@ actor ImageCache {
         init(_ image: PlatformImage, fetchedAt: Date) { self.image = image; self.fetchedAt = fetchedAt }
     }
     private nonisolated(unsafe) let memory = NSCache<NSString, Entry>()
+    #if os(macOS)
+    private let memoryPressureSource: DispatchSourceMemoryPressure?
+    #endif
     private nonisolated let lifetime: TimeInterval
     private let maximumDiskBytes: Int64
     private nonisolated let now: @Sendable () -> Date
@@ -44,16 +50,31 @@ actor ImageCache {
         self.maximumDiskBytes = max(0, maximumDiskBytes)
         self.now = now
         #if os(macOS)
-        // Keep covers across an aggregated multi-platform recommendation page
-        // and large playlists resident so scrolling back and forth never thrashes disk/decode.
-        memory.countLimit = 2_000
-        memory.totalCostLimit = 192 * 1024 * 1024
+        // Bound decoded RGBA covers on macOS and purge proactively under memory pressure.
+        memory.countLimit = 220
+        memory.totalCostLimit = 32 * 1024 * 1024
+        let cache = memory
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        source.setEventHandler {
+            cache.removeAllObjects()
+        }
+        source.resume()
+        memoryPressureSource = source
         #else
         memory.countLimit = 300
         memory.totalCostLimit = 64 * 1024 * 1024
         #endif
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
+
+    #if os(macOS)
+    deinit {
+        memoryPressureSource?.cancel()
+    }
+    #endif
 
     private static func loadOfflineArtwork(for url: URL) async -> Data? {
         let scope = await MainActor.run { DownloadManager.scope }
@@ -106,6 +127,14 @@ actor ImageCache {
                 // fallback while fetching the actual requested CDN resource.
             }
             let stale = resident?.image ?? exact ?? offline ?? preview
+            if sourceURL.isFileURL {
+                guard let data = try? Data(contentsOf: sourceURL),
+                      let image = await Self.decoded(data, for: url) else { return stale }
+                if generation == requestGeneration {
+                    store(image, url: url, fetchedAt: now(), generation: requestGeneration)
+                }
+                return image
+            }
             var request = URLRequest(url: sourceURL)
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
             guard let (data, response) = try? await session.data(for: request),
@@ -192,7 +221,20 @@ actor ImageCache {
     private func store(_ image: PlatformImage, url: URL, fetchedAt: Date, generation: UInt64) {
         guard self.generation == generation else { return }
         memory.setObject(Entry(image, fetchedAt: fetchedAt), forKey: url.absoluteString as NSString,
-                         cost: Int(image.size.width * image.size.height * 4))
+                         cost: Self.memoryCost(for: image))
+    }
+
+    private static func memoryCost(for image: PlatformImage) -> Int {
+        #if os(macOS)
+        if let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return max(1, pixels.width * pixels.height * 4)
+        }
+        #else
+        if let pixels = image.cgImage {
+            return max(1, pixels.width * pixels.height * 4)
+        }
+        #endif
+        return max(1, Int(image.size.width * image.size.height * 4))
     }
 
     private func touch(_ url: URL) {
@@ -230,10 +272,17 @@ actor ImageCache {
         var keys = Set<String>(minimumCapacity: entries.count)
         for (url, _, _) in entries { keys.insert(url.lastPathComponent) }
         var bytes = entries.reduce(Int64(0)) { $0 + $1.1 }
-        for (url, size, _) in entries.sorted(by: { $0.2 < $1.2 }) where bytes > maximumDiskBytes {
-            try FileManager.default.removeItem(at: url)
-            keys.remove(url.lastPathComponent)
-            bytes -= size
+        if bytes > maximumDiskBytes {
+            // For real multi-MB caches, trim down to an 80% low-water mark so
+            // subsequent writes don't re-scan the entire directory on every cover.
+            let targetBytes = maximumDiskBytes >= 4 * 1_024 * 1_024
+                ? (maximumDiskBytes * 8 / 10)
+                : maximumDiskBytes
+            for (url, size, _) in entries.sorted(by: { $0.2 < $1.2 }) where bytes > targetBytes {
+                try FileManager.default.removeItem(at: url)
+                keys.remove(url.lastPathComponent)
+                bytes -= size
+            }
         }
         diskBytes = bytes
         diskKeys.withLock { $0 = keys }
@@ -290,7 +339,9 @@ actor ImageCache {
         } else if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
                   let height = properties[kCGImagePropertyPixelHeight] as? Int {
-            options[kCGImageSourceThumbnailMaxPixelSize] = max(width, height)
+            // Cap unbounded covers (e.g. 3000–4000px originals without a CDN size
+            // query) so one album cover never consumes 36–64 MB of RGBA RAM.
+            options[kCGImageSourceThumbnailMaxPixelSize] = min(max(width, height), 1_200)
         } else {
             return PlatformImage(data: data)
         }
@@ -333,12 +384,28 @@ actor ImageCache {
     }
 
     @concurrent private nonisolated func cachedVariant(for url: URL) async -> PlatformImage? {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              components.queryItems?.contains(where: { $0.name == "param" }) == true else { return nil }
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let host = components.host?.lowercased() ?? ""
+        if String.isQQImageHost(host) {
+            let pattern = String.qqPhotoPattern
+            guard components.path.range(of: pattern, options: .regularExpression) != nil else { return nil }
+            let originalPath = components.path
+            for tier in [nil] + String.qqImageTiers.reversed().map(Optional.some) {
+                let replacement = tier.map { "$1R\($0)x\($0)$2" } ?? "$1$2"
+                components.path = originalPath.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+                guard let candidate = components.url, candidate != url else { continue }
+                if let entry = memory.object(forKey: candidate.absoluteString as NSString),
+                   let preview = Self.preview(entry.image, for: url) { return preview }
+                let key = Self.cacheKey(for: candidate)
+                if let image = await diskImage(for: key, requestedURL: url) { return image }
+            }
+            return nil
+        }
+        guard components.queryItems?.contains(where: { $0.name == "param" }) == true else { return nil }
         let otherItems = components.queryItems?.filter { $0.name != "param" } ?? []
         // Sizes used by app surfaces, including existing on-disk caches from
         // before cross-size fallback. Probe largest first without a disk scan.
-        let sizes = [1024, 768, 640, 512, 384, 256, 160, 128, 120, 96, 80, 64, 48]
+        let sizes = [1536, 1024, 768, 640, 512, 384, 256, 160, 144, 128, 120, 96, 80, 64, 48]
         for size in [nil] + sizes.map(Optional.some) {
             components.queryItems = otherItems + (size.map { [URLQueryItem(name: "param", value: "\($0)y\($0)")] } ?? [])
             if components.queryItems?.isEmpty == true { components.queryItems = nil }
@@ -410,6 +477,10 @@ struct CachedImageState {
         guard self.url == url else { return }
         self.image = image
     }
+
+    mutating func releaseImage() {
+        self.image = nil
+    }
 }
 
 /// AsyncImage replacement backed by `ImageCache`, with a crossfade reveal.
@@ -419,6 +490,16 @@ struct CachedAsyncImage<Placeholder: View>: View {
     @ViewBuilder var placeholder: () -> Placeholder
 
     @State private var imageState: CachedImageState
+    #if os(macOS)
+    @Environment(\.tabVisibility) private var tabVisibility
+    @State private var isPurgedForHiddenTab = false
+    @State private var restoreToken: UInt = 0
+
+    private struct LoadKey: Hashable {
+        let url: URL?
+        let restoreToken: UInt
+    }
+    #endif
 
     init(url: URL?, animated: Bool = true,
          @ViewBuilder placeholder: @escaping () -> Placeholder) {
@@ -435,7 +516,13 @@ struct CachedAsyncImage<Placeholder: View>: View {
     var body: some View {
         // A reused row keeps its State. Resolve an already decoded cover
         // synchronously when the URL changes, before the new task runs.
+        #if os(macOS)
+        let image: PlatformImage? = isPurgedForHiddenTab
+            ? nil
+            : (imageState.image(for: url) ?? url.flatMap({ ImageCache.shared.cachedImage(for: $0) }))
+        #else
         let image = imageState.image(for: url) ?? url.flatMap({ ImageCache.shared.cachedImage(for: $0) })
+        #endif
         ZStack {
             // Without a crossfade the placeholder is fully covered once the
             // cover is present; skip drawing it under every scrolling row.
@@ -449,6 +536,41 @@ struct CachedAsyncImage<Placeholder: View>: View {
                     .transition(animated ? .opacity.animation(.easeIn(duration: 0.22)) : .identity)
             }
         }
+        #if os(macOS)
+        .onReceive(tabVisibility?.purgeIdleContent ?? TabVisibility.neverPublisher) { _ in
+            guard !isPurgedForHiddenTab else { return }
+            isPurgedForHiddenTab = true
+            imageState.releaseImage()
+        }
+        .onReceive(tabVisibility?.restoreContent ?? TabVisibility.neverPublisher) { _ in
+            guard isPurgedForHiddenTab else { return }
+            isPurgedForHiddenTab = false
+            if let url, let memoryHit = ImageCache.shared.cachedImage(for: url) {
+                imageState = CachedImageState(url: url, image: memoryHit)
+            } else {
+                restoreToken &+= 1
+            }
+        }
+        .task(id: LoadKey(url: url, restoreToken: restoreToken)) {
+            guard !isPurgedForHiddenTab else { return }
+            guard let url else {
+                imageState = CachedImageState()
+                return
+            }
+            // Synchronous memory hit first — no actor hop, no placeholder frame.
+            let memoryHit = ImageCache.shared.cachedImage(for: url)
+            if imageState.url != url || memoryHit != nil {
+                imageState = CachedImageState(url: url, image: memoryHit)
+            }
+            guard memoryHit == nil else { return }
+            let cached = await ImageCache.shared.image(for: url) { preview in
+                guard !Task.isCancelled, !isPurgedForHiddenTab else { return }
+                imageState.finish(preview, for: url)
+            }
+            guard !Task.isCancelled, !isPurgedForHiddenTab, let cached else { return }
+            imageState.finish(cached, for: url)
+        }
+        #else
         .task(id: url) {
             guard let url else {
                 imageState = CachedImageState()
@@ -467,6 +589,7 @@ struct CachedAsyncImage<Placeholder: View>: View {
             guard !Task.isCancelled, let cached else { return }
             imageState.finish(cached, for: url)
         }
+        #endif
     }
 }
 

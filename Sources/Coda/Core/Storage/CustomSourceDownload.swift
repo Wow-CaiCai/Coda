@@ -22,16 +22,44 @@ enum CustomSourceDownload {
         guard await custom.isAvailable() else { throw Failure.noSource }
         guard track.id != 0, track.duration > 0 else { throw OfflineAudioError.unavailable }
         let quality = AudioQuality(rawValue: level) ?? .exhigh
-        let outcome = await AudioSourceResolver.attempt(custom, query: AudioSourceQuery(track: track), quality: quality,
-                                                    timeout: AudioSourceResolver.importedTimeout)
-        try Task.checkCancellation()
-        switch outcome {
-        case .failed(let reason):
-            throw AudioSourceMiss.noStream(reason)
-        case .found(let winner):
-            return try await resource(track: track, url: winner.url, reported: winner.quality, wanted: quality,
-                                      accountScope: accountScope)
+        let goal = QualityRace.Goal(wanted: quality, strict: true, spatial: quality == .sky)
+        let query = AudioSourceQuery(track: track)
+        let winner: AudioSourceStream
+        do {
+            guard let resolved = try await AudioSourceResolver.withTimeout(AudioSourceResolver.importedTimeout, {
+                try await custom.resolve(query, goal: goal, store: .shared)
+            }) else {
+                throw AudioSourceMiss.noMatch
+            }
+            winner = resolved
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let miss as AudioSourceMiss {
+            throw miss
+        } catch {
+            throw AudioSourceMiss.noStream(PlaybackFailure.describe(error))
         }
+        try Task.checkCancellation()
+        return try await resource(track: track, url: winner.url, reported: winner.quality, wanted: quality,
+                                  token: winner.pin?.token, accountScope: accountScope)
+    }
+
+    /// Resolves directly from the track's own official platform at the requested tier.
+    static func officialResource(track: Track, level: String, accountScope: String) async throws -> OfflineAudioResource {
+        guard track.id != 0, track.duration > 0 else { throw OfflineAudioError.unavailable }
+        let quality = AudioQuality(rawValue: level) ?? .exhigh
+        guard let data = try await MusicLibrary.preferredSongURL(id: track.id, quality: quality, alwaysHighest: false) else {
+            throw AudioSourceMiss.noStream(String(localized: "官方音源未返回可下载地址"))
+        }
+        try Task.checkCancellation()
+        if data.freeTrialInfo != nil {
+            throw AudioSourceMiss.noStream(String(localized: "官方音源仅提供试听片段"))
+        }
+        guard let rawURL = data.url, let url = track.playbackURL(rawURL) else {
+            throw AudioSourceMiss.noStream(String(localized: "官方音源未返回可下载地址"))
+        }
+        let reported = data.level.flatMap(AudioQuality.init(rawValue:))
+        return try await resource(track: track, url: url, reported: reported, wanted: quality, accountScope: accountScope)
     }
 
     /// The address one script gives for one platform and tier: what the user
@@ -77,8 +105,11 @@ enum CustomSourceDownload {
         let probe = try await CustomAudioSource.downloadProbe(url, decryptor: keyed?.decryptor)
         guard let format = format(header: probe.header) else { throw Failure.unsupportedFormat }
         let qishui = await CustomAudioSource.qishuiHeader(url)
+        let audioByteCount = probe.id3TagBytes > 0 && probe.byteCount > Int64(probe.id3TagBytes)
+            ? probe.byteCount - Int64(probe.id3TagBytes)
+            : probe.byteCount
         let measured = qishui.flatMap(ContentDecryption.qishuiHeaderTier)
-            ?? servedQuality(header: probe.header, format: format, byteCount: probe.byteCount, duration: track.duration)
+            ?? servedQuality(header: probe.header, format: format, byteCount: audioByteCount, duration: track.duration)
         let served = reported ?? CustomAudioSource.labelled(measured, token: token, header: probe.header,
                                                                  channels: qishui.flatMap(ContentDecryption.qishuiChannelCount)) ?? wanted
         // Custom sources report no checksum; the file is accepted on size,

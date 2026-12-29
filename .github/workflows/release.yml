@@ -189,7 +189,7 @@ jobs:
           APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
           mkdir -p "$RUNNER_TEMP/payload/Payload"
           cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
-          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
+          bash Scripts/prepare-trollstore-ipa.sh "$RUNNER_TEMP/payload/Payload/CodaIOS.app" "$GITHUB_WORKSPACE/dist/$APP_NAME-iOS-$VERSION.ipa"
           ls -la dist/
 
       - name: Generate AltStore source

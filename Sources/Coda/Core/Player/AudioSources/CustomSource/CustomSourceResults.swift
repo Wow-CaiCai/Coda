@@ -156,6 +156,19 @@ final class CustomSourceResults: ObservableObject {
         revision &+= 1
     }
 
+    /// Drops every cached result, unplayable mark, and chosen pin belonging to
+    /// a script (e.g. after updating, reloading, disabling, or removing it).
+    func clear(sourceID: String) {
+        let hadRecords = records.contains { $0.key.sourceID == sourceID }
+        let hadUnplayable = unplayable.contains { $0.key.sourceID == sourceID }
+        let hadChosen = chosen.contains { $0.value.pin.sourceID == sourceID }
+        guard hadRecords || hadUnplayable || hadChosen else { return }
+        records = records.filter { $0.key.sourceID != sourceID }
+        unplayable = unplayable.filter { $0.key.sourceID != sourceID }
+        chosen = chosen.filter { $0.value.pin.sourceID != sourceID }
+        revision &+= 1
+    }
+
     private func trim(now: Date) {
         guard records.count > Self.capacity else { return }
         records = records.filter { $0.value.expiry > now }

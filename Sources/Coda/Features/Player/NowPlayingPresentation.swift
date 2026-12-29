@@ -37,16 +37,6 @@ enum NowPlayingPresentationMetrics {
         translation < -miniPlayerExpandDistance
             || predictedTranslation < -miniPlayerExpandPrediction
     }
-
-    /// The system can briefly report no accessory placement while it reparents
-    /// the view between the expanded and inline tab-bar containers. Prefer the
-    /// compact layout during that undefined interval so a full-width player
-    /// cannot be laid out inside the inline container for a transient frame.
-    static func shouldUseInlineMiniPlayerLayout(
-        placementIsInline: Bool?
-    ) -> Bool {
-        placementIsInline ?? true
-    }
 }
 
 private struct DismissNowPlayingActionKey: EnvironmentKey {

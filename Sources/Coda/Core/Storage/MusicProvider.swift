@@ -204,6 +204,3 @@ extension Notification.Name {
 extension Data {
     func md5Hex() -> String { Insecure.MD5.hash(data: self).map { String(format: "%02x", $0) }.joined() }
 }
-func providerLocalized(_ chinese: String, _ english: String) -> String {
-    Locale.preferredLanguages.first?.hasPrefix("zh") == true ? chinese : english
-}

@@ -20,7 +20,7 @@ enum AudioQuality: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .standard: return String(localized: "标准")
         case .higher: return String(localized: "较高")
-        case .exhigh: return String(localized: "极高")
+        case .exhigh: return String(localized: "高品质")
         case .lossless: return String(localized: "无损")
         case .hires: return "Hi-Res"
         case .jyeffect: return String(localized: "高清臻音")
@@ -38,6 +38,17 @@ enum AudioQuality: String, CaseIterable, Identifiable, Codable {
         case (.kugou, .jymaster): return String(localized: "蝰蛇超清")
         case (.kugou, .sky): return String(localized: "蝰蛇全景声")
         default: return nil
+        }
+    }
+
+    static let playbackChoices: [AudioQuality] = [.standard, .exhigh, .lossless, .hires]
+
+    var normalizedPlaybackChoice: AudioQuality {
+        switch self {
+        case .standard: return .standard
+        case .higher, .exhigh: return .exhigh
+        case .lossless: return .lossless
+        case .hires, .jyeffect, .sky, .jymaster: return .hires
         }
     }
 }
@@ -134,9 +145,9 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
 
     var summary: String {
         switch self {
-        case .auto: return String(localized: "同时查询所有已启用平台的官方接口与自定义音源，最先返回且满足期望音质的音源用于播放。")
-        case .official: return String(localized: "同时查询所有已启用平台的官方接口（含登录与游客状态），最先返回且满足期望音质的平台用于播放。")
-        case .custom: return String(localized: "只使用已启用的自定义音源，所有歌曲都从自定义音源获取。")
+        case .auto: return String(localized: "自动在官方与自定义音源中优选。")
+        case .official: return String(localized: "仅使用官方平台音源。")
+        case .custom: return String(localized: "仅使用自定义音源，不请求官方接口。")
         }
     }
 
@@ -155,7 +166,7 @@ enum PlaybackQualityLevel: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .standard: return String(localized: "标准")
         case .higher: return String(localized: "较高")
-        case .exhigh: return String(localized: "极高")
+        case .exhigh: return String(localized: "高品质")
         case .lossless: return String(localized: "无损")
         case .hires: return String(localized: "Hi-Res")
         case .master: return String(localized: "母带")
@@ -215,9 +226,15 @@ final class SettingsManager: ObservableObject {
         static let preferSpatialAudio = "settings.preferSpatialAudio"
         static let autoPreferSource = "settings.autoPreferSource"  // replaced by `sourceMode`
         static let sourceMode = "settings.playbackSourceMode"
+        static let preferTrackOwnPlatform = "settings.preferTrackOwnPlatform"
+        static let audioSourceOrder = "settings.audioSourceOrder"
+        static let disabledAudioPlatforms = "settings.disabledAudioPlatforms"
+        static let lyricsSourceOrder = "settings.lyricsSourceOrder"
+        static let disabledLyricsSources = "settings.disabledLyricsSources"
         static let wifiQuality = "settings.wifiPlaybackQuality"
         static let cellularQuality = "settings.cellularPlaybackQuality"
         static let downloadQuality = "settings.downloadQuality"
+        static let autoScanLocalMusic = "settings.autoScanLocalMusic"
         static let appearance = "settings.appearance"
         static let showTranslation = "settings.showLyricsTranslation"
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
@@ -230,23 +247,35 @@ final class SettingsManager: ObservableObject {
         static let autoCheckUpdates = "settings.autoCheckUpdates"
         static let desktopLyrics = "settings.showDesktopLyrics"
         static let automix = "settings.automixEnabled"
-        /// Removed with the old macOS AutoMix stack, deleted at launch.
+        static let equalizerFeature = "settings.equalizerFeatureEnabled"
+        /// Removed settings from older builds, deleted at launch.
         static let legacyAutoMixKeys = [
             "settings.automixTransitions", "settings.automixOrder",
             "settings.loudnessCompensation", "settings.audioCacheLimit",
+            "settings.gaplessPlayback",
         ]
         #if os(iOS)
         static let motionCover = "settings.motionCover"
+        static let motionCoverDataSaver = "settings.motionCoverDataSaver"
         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
         static let mixWithOtherApps = "settings.mixWithOtherApps"
+        static let showLockScreenLyrics = "settings.showLockScreenLyrics"
         static let shakeToRotate = "settings.shakeToRotate"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
+        static let desktopLyricsLocked = "settings.desktopLyricsLocked"
+        #if os(macOS)
+        static let customDownloadDirectory = "settings.customDownloadDirectory"
+        #endif
         static let wideCoverFlowEnabled = "settings.wideCoverFlowEnabled"
         static let mainWindowAmbientBackground = "settings.showMainWindowAmbientBackground"
         static let mainWindowAmbientBackgroundIntensity = "settings.mainWindowAmbientBackgroundIntensity"
         static let enableAudioCache = "settings.enableAudioCache"
+        static let wifiPrefetchCount = "settings.wifiPrefetchCount"
+        static let cellularPrefetchCount = "settings.cellularPrefetchCount"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
+        static let vocalSeparationEnabled = "settings.vocalSeparationEnabled"
+        static let vocalSeparationMemoryWarningDismissed = "settings.vocalSeparationMemoryWarningDismissed"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
     }
 
@@ -296,13 +325,71 @@ final class SettingsManager: ObservableObject {
     }
 
     @Published var playbackSourceMode: PlaybackSourceMode {
-        didSet { RunLog.setting("音源模式", oldValue, playbackSourceMode); UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.sourceMode) }
+        didSet {
+            RunLog.setting("音源模式", oldValue, playbackSourceMode)
+            UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.sourceMode)
+            AudioCache.invalidateBestOffers()
+            Task { await BestOfferMemory.shared.removeAll() }
+        }
+    }
+
+    /// When enabled, the track's own platform is asked first and plays immediately
+    /// if it meets the expected quality; when disabled, every enabled platform and
+    /// custom source races strictly in `audioSourceOrder`.
+    @Published var preferTrackOwnPlatform: Bool {
+        didSet {
+            RunLog.setting("优先歌曲原属平台", oldValue, preferTrackOwnPlatform)
+            UserDefaults.standard.set(preferTrackOwnPlatform, forKey: Keys.preferTrackOwnPlatform)
+            AudioCache.invalidateBestOffers()
+            Task { await BestOfferMemory.shared.removeAll() }
+        }
+    }
+
+    /// Unified priority order of official platforms (`platform:<rawValue>`) and
+    /// imported custom sources (`custom:<scriptID>`).
+    @Published var audioSourceOrder: [String] {
+        didSet {
+            UserDefaults.standard.set(audioSourceOrder, forKey: Keys.audioSourceOrder)
+            AudioCache.invalidateBestOffers()
+            Task { await BestOfferMemory.shared.removeAll() }
+        }
+    }
+
+    /// Official platform raw values excluded from automatic audio resolution and
+    /// the quality-capsule probe. Does not affect library/browse visibility.
+    @Published var disabledAudioPlatforms: Set<String> {
+        didSet {
+            UserDefaults.standard.set(Array(disabledAudioPlatforms).sorted(), forKey: Keys.disabledAudioPlatforms)
+            AudioCache.invalidateBestOffers()
+            Task { await BestOfferMemory.shared.removeAll() }
+        }
+    }
+
+    /// Priority order of lyrics sources (`LyricsSource.rawValue`).
+    @Published var lyricsSourceOrder: [String] {
+        didSet {
+            UserDefaults.standard.set(lyricsSourceOrder, forKey: Keys.lyricsSourceOrder)
+            Task { await LyricsSelectionCache.shared.clear() }
+        }
+    }
+
+    /// Lyrics sources (`LyricsSource.rawValue`) excluded from automatic selection.
+    /// They remain available for manual selection in the player menu.
+    @Published var disabledLyricsSources: Set<String> {
+        didSet {
+            UserDefaults.standard.set(Array(disabledLyricsSources).sorted(), forKey: Keys.disabledLyricsSources)
+            Task { await LyricsSelectionCache.shared.clear() }
+        }
     }
 
     private var isApplyingLevel = false
 
     var activePlaybackQuality: PlaybackQualityLevel {
+        #if os(macOS)
+        wifiPlaybackQuality
+        #else
         usesCellularQuality ? cellularPlaybackQuality : wifiPlaybackQuality
+        #endif
     }
 
     /// Set once the first network report has arrived; until then the Wi-Fi
@@ -313,6 +400,13 @@ final class SettingsManager: ObservableObject {
     /// playback preference. The first report always applies, since the tier
     /// restored from the last session may belong to the other network.
     func updateNetwork(metered: Bool) {
+        #if os(macOS)
+        guard !knowsNetwork || usesCellularQuality else { return }
+        knowsNetwork = true
+        usesCellularQuality = false
+        applyActiveLevel()
+        RunLog.info(.settings, "当前网络：桌面端默认，期望音质 \(activePlaybackQuality.title)")
+        #else
         guard !knowsNetwork || metered != usesCellularQuality else { return }
         let previous = activePlaybackQuality
         knowsNetwork = true
@@ -321,6 +415,7 @@ final class SettingsManager: ObservableObject {
         let level = activePlaybackQuality
         RunLog.info(.settings, "当前网络：\(metered ? "蜂窝/计费网络" : "Wi-Fi/常规网络")，期望音质 \(level.title)")
         if level != previous { networkQualityChanged.send(level) }
+        #endif
     }
 
     /// The expected tier changed because the device moved to another kind of
@@ -344,15 +439,21 @@ final class SettingsManager: ObservableObject {
         let level = PlaybackQualityLevel(quality: audioQuality, alwaysHighest: alwaysHighestAudioQuality)
         isApplyingLevel = true
         defer { isApplyingLevel = false }
+        #if os(macOS)
+        if wifiPlaybackQuality != level {
+            wifiPlaybackQuality = level
+        }
+        #else
         if usesCellularQuality {
             if cellularPlaybackQuality != level { cellularPlaybackQuality = level }
         } else if wifiPlaybackQuality != level {
             wifiPlaybackQuality = level
         }
+        #endif
     }
 
     var preferredPlaybackQuality: AudioQuality {
-        alwaysHighestAudioQuality ? .jymaster : audioQuality
+        activePlaybackQuality.quality ?? .jymaster
     }
 
     /// Kept per device: what fits one device's storage may not fit another's.
@@ -360,11 +461,14 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("下载音质", oldValue, downloadQuality); UserDefaults.standard.set(downloadQuality.rawValue, forKey: Keys.downloadQuality) }
     }
 
-    /// The level new downloads request. Following playback maps "always
-    /// highest" to the best tier a custom source can serve.
+    /// The level new downloads request, following the current playback network tier when unset.
     var preferredDownloadQuality: AudioQuality {
-        if let fixed = downloadQuality.fixedQuality { return fixed }
-        return alwaysHighestAudioQuality ? .hires : audioQuality
+        downloadQuality.fixedQuality ?? preferredPlaybackQuality
+    }
+
+    /// Automatically scan the iOS Files `Coda` folder for newly added local audio when entering Downloads.
+    @Published var autoScanLocalMusic: Bool {
+        didSet { RunLog.setting("自动扫描本地音乐", oldValue, autoScanLocalMusic); UserDefaults.standard.set(autoScanLocalMusic, forKey: Keys.autoScanLocalMusic) }
     }
 
     static let audioCacheSizeRangeMB = 100...10_000
@@ -374,6 +478,32 @@ final class SettingsManager: ObservableObject {
     /// retain completed remote playback for future requests.
     @Published var enableAudioCache: Bool {
         didSet { RunLog.setting("歌曲缓存", oldValue, enableAudioCache); UserDefaults.standard.set(enableAudioCache, forKey: Keys.enableAudioCache) }
+    }
+
+    static let prefetchCountChoices = [0, 1, 2, 3, 5]
+
+    @Published var wifiPrefetchCount: Int {
+        didSet {
+            let normalized = Self.prefetchCountChoices.contains(wifiPrefetchCount) ? wifiPrefetchCount : 3
+            if normalized != wifiPrefetchCount { wifiPrefetchCount = normalized; return }
+            UserDefaults.standard.set(wifiPrefetchCount, forKey: Keys.wifiPrefetchCount)
+        }
+    }
+
+    @Published var cellularPrefetchCount: Int {
+        didSet {
+            let normalized = Self.prefetchCountChoices.contains(cellularPrefetchCount) ? cellularPrefetchCount : 0
+            if normalized != cellularPrefetchCount { cellularPrefetchCount = normalized; return }
+            UserDefaults.standard.set(cellularPrefetchCount, forKey: Keys.cellularPrefetchCount)
+        }
+    }
+
+    func preferredPrefetchCount(expensiveNetwork: Bool) -> Int {
+        #if os(macOS)
+        wifiPrefetchCount
+        #else
+        expensiveNetwork ? cellularPrefetchCount : wifiPrefetchCount
+        #endif
     }
 
     /// Size the song cache from the device's free space instead of
@@ -443,9 +573,13 @@ final class SettingsManager: ObservableObject {
 
     /// The AutoMix master switch (MeloX AutoMix, both platforms). Opt-in:
     /// AutoMix analyzes the upcoming track's audio, which costs CPU and,
-    /// for streamed tracks, an extra download.
+    /// for streamed tracks, an extra download. When off, playback defaults to
+    /// gapless hand-over.
     @Published var automixEnabled: Bool {
-        didSet { RunLog.setting("AutoMix", oldValue, automixEnabled); UserDefaults.standard.set(automixEnabled, forKey: Keys.automix) }
+        didSet {
+            RunLog.setting("AutoMix", oldValue, automixEnabled)
+            UserDefaults.standard.set(automixEnabled, forKey: Keys.automix)
+        }
     }
 
     #if os(iOS)
@@ -460,10 +594,23 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("与其他应用同时播放", oldValue, mixWithOtherApps); UserDefaults.standard.set(mixWithOtherApps, forKey: Keys.mixWithOtherApps) }
     }
 
+    @Published var showLockScreenLyrics: Bool {
+        didSet { RunLog.setting("锁屏歌词", oldValue, showLockScreenLyrics); UserDefaults.standard.set(showLockScreenLyrics, forKey: Keys.showLockScreenLyrics) }
+    }
+
     /// Match albums with Apple Music's motion artwork and fill the iPhone
     /// player's artwork page with it. Experimental, so off until chosen.
     @Published var motionCoverEnabled: Bool {
         didSet { RunLog.setting("动态封面", oldValue, motionCoverEnabled); UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCover) }
+    }
+
+    /// Skip downloading new motion covers on cellular / personal hotspot connections;
+    /// already-cached motion covers still play normally.
+    @Published var motionCoverDataSaverEnabled: Bool {
+        didSet {
+            RunLog.setting("动态封面省流模式", oldValue, motionCoverDataSaverEnabled)
+            UserDefaults.standard.set(motionCoverDataSaverEnabled, forKey: Keys.motionCoverDataSaver)
+        }
     }
 
     /// Shake the device to flip between portrait and landscape, even with
@@ -473,16 +620,64 @@ final class SettingsManager: ObservableObject {
     }
     #endif
 
+    /// Experimental feature switch controlling whether the equalizer entry is
+    /// shown on the player footer; when turned off the EQ is bypassed while
+    /// preserving the user's curve and custom presets.
+    @Published var equalizerFeatureEnabled: Bool {
+        didSet {
+            RunLog.setting("音效均衡器", oldValue, equalizerFeatureEnabled)
+            UserDefaults.standard.set(equalizerFeatureEnabled, forKey: Keys.equalizerFeature)
+            EqualizerStore.shared.refreshOutput()
+        }
+    }
+
     /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
     /// instead of the free-drag position (#48).
     @Published var desktopLyricsCentered: Bool {
         didSet { RunLog.setting("桌面歌词水平居中", oldValue, desktopLyricsCentered); UserDefaults.standard.set(desktopLyricsCentered, forKey: Keys.desktopLyricsCentered) }
     }
 
+    /// Lock the desktop-lyrics overlay in place and make it completely click-through.
+    @Published var desktopLyricsLocked: Bool {
+        didSet { RunLog.setting("锁定桌面歌词", oldValue, desktopLyricsLocked); UserDefaults.standard.set(desktopLyricsLocked, forKey: Keys.desktopLyricsLocked) }
+    }
+
+    #if os(macOS)
+    /// Optional user-selected download folder on macOS. Nil keeps downloads in the app support store.
+    @Published var customDownloadDirectoryPath: String? {
+        didSet {
+            RunLog.setting("下载目录", oldValue ?? "默认", customDownloadDirectoryPath ?? "默认")
+            if let path = customDownloadDirectoryPath, !path.isEmpty {
+                UserDefaults.standard.set(path, forKey: Keys.customDownloadDirectory)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.customDownloadDirectory)
+            }
+        }
+    }
+    #endif
+
     /// Whether Mac and iPad wide windows present supported library/song pages in Cover Flow.
     /// Defaults to true and persists across launches; iPhone landscape always shows Cover Flow.
     @Published var wideCoverFlowEnabled: Bool {
         didSet { RunLog.setting("宽屏封面流", oldValue, wideCoverFlowEnabled); UserDefaults.standard.set(wideCoverFlowEnabled, forKey: Keys.wideCoverFlowEnabled) }
+    }
+
+    /// Experimental feature switch controlling whether the Sing / vocal-separation
+    /// microphone button is shown in the lyrics view.
+    @Published var vocalSeparationEnabled: Bool {
+        didSet {
+            RunLog.setting("实时人声分离开关", oldValue, vocalSeparationEnabled)
+            UserDefaults.standard.set(vocalSeparationEnabled, forKey: Keys.vocalSeparationEnabled)
+            SingModeController.shared.handleModelAvailabilityChanged()
+        }
+    }
+
+    /// Whether the user has dismissed the RAM usage warning when enabling Sing mode.
+    /// Automatically reset when the installed vocal-separation model is removed.
+    @Published var vocalSeparationMemoryWarningDismissed: Bool {
+        didSet {
+            UserDefaults.standard.set(vocalSeparationMemoryWarningDismissed, forKey: Keys.vocalSeparationMemoryWarningDismissed)
+        }
     }
 
     static let mainWindowAmbientBackgroundIntensityRange = 0.5...1.5
@@ -520,9 +715,19 @@ final class SettingsManager: ObservableObject {
         }
         preferSpatialAudio = defaults.bool(forKey: Keys.preferSpatialAudio)
         playbackSourceMode = defaults.string(forKey: Keys.sourceMode).flatMap(PlaybackSourceMode.init) ?? .auto
+        preferTrackOwnPlatform = defaults.object(forKey: Keys.preferTrackOwnPlatform) as? Bool ?? true
+        audioSourceOrder = defaults.stringArray(forKey: Keys.audioSourceOrder) ?? []
+        disabledAudioPlatforms = Set(defaults.stringArray(forKey: Keys.disabledAudioPlatforms) ?? [])
+        lyricsSourceOrder = defaults.stringArray(forKey: Keys.lyricsSourceOrder) ?? []
+        disabledLyricsSources = Set(defaults.stringArray(forKey: Keys.disabledLyricsSources) ?? [])
         defaults.removeObject(forKey: Keys.autoPreferSource)
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback
+        autoScanLocalMusic = defaults.bool(forKey: Keys.autoScanLocalMusic)
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
+        let storedWifiPrefetch = defaults.object(forKey: Keys.wifiPrefetchCount) as? Int ?? 3
+        wifiPrefetchCount = Self.prefetchCountChoices.contains(storedWifiPrefetch) ? storedWifiPrefetch : 3
+        let storedCellularPrefetch = defaults.object(forKey: Keys.cellularPrefetchCount) as? Int ?? 0
+        cellularPrefetchCount = Self.prefetchCountChoices.contains(storedCellularPrefetch) ? storedCellularPrefetch : 0
         // A size somebody chose stays chosen; the untouched default becomes automatic.
         audioCacheAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
             ?? (defaults.object(forKey: Keys.audioCacheSizeMB) as? Int).map { $0 == AudioCache.defaultMaximumSizeMB } ?? true
@@ -545,16 +750,26 @@ final class SettingsManager: ObservableObject {
         Keys.legacySourceKeys.forEach(defaults.removeObject(forKey:))
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
-        automixEnabled = defaults.object(forKey: Keys.automix) as? Bool ?? false
+        let storedAutoMix = defaults.object(forKey: Keys.automix) as? Bool ?? false
+        automixEnabled = storedAutoMix
         Keys.legacyAutoMixKeys.forEach(defaults.removeObject(forKey:))
         #if os(iOS)
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
+        showLockScreenLyrics = defaults.object(forKey: Keys.showLockScreenLyrics) as? Bool ?? true
         motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
+        motionCoverDataSaverEnabled = defaults.bool(forKey: Keys.motionCoverDataSaver)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
+        desktopLyricsLocked = defaults.object(forKey: Keys.desktopLyricsLocked) as? Bool ?? false
+        equalizerFeatureEnabled = defaults.bool(forKey: Keys.equalizerFeature)
+        #if os(macOS)
+        customDownloadDirectoryPath = defaults.string(forKey: Keys.customDownloadDirectory)
+        #endif
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true
+        vocalSeparationEnabled = defaults.bool(forKey: Keys.vocalSeparationEnabled)
+        vocalSeparationMemoryWarningDismissed = defaults.bool(forKey: Keys.vocalSeparationMemoryWarningDismissed)
         defaults.set(false, forKey: Keys.mainWindowAmbientBackground)
         let storedAmbientBackgroundIntensity = defaults.object(
             forKey: Keys.mainWindowAmbientBackgroundIntensity
@@ -563,5 +778,100 @@ final class SettingsManager: ObservableObject {
             max(storedAmbientBackgroundIntensity, Self.mainWindowAmbientBackgroundIntensityRange.lowerBound),
             Self.mainWindowAmbientBackgroundIntensityRange.upperBound
         )
+    }
+
+    // MARK: - Audio & Lyrics Source Preferences
+
+    func isAudioPlatformEnabled(_ provider: MusicProvider) -> Bool {
+        !disabledAudioPlatforms.contains(provider.rawValue)
+    }
+
+    func setAudioPlatformEnabled(_ provider: MusicProvider, enabled: Bool) {
+        if enabled {
+            disabledAudioPlatforms.remove(provider.rawValue)
+        } else {
+            disabledAudioPlatforms.insert(provider.rawValue)
+        }
+    }
+
+    /// Merges the saved order with currently available platforms and custom sources.
+    func resolvedAudioSourceKeys(platforms: [MusicProvider], customSources: [CustomSource]) -> [String] {
+        let defaultKeys = platforms.map(AudioSourcePreferenceKey.platform)
+            + customSources.map { AudioSourcePreferenceKey.custom($0.id) }
+        let valid = Set(defaultKeys)
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for key in audioSourceOrder where valid.contains(key) && seen.insert(key).inserted {
+            ordered.append(key)
+        }
+        for key in defaultKeys where seen.insert(key).inserted {
+            ordered.append(key)
+        }
+        return ordered
+    }
+
+    func resetAudioSourcePreferences() {
+        preferTrackOwnPlatform = true
+        audioSourceOrder = []
+        disabledAudioPlatforms = []
+    }
+
+    func isLyricsSourceEnabled(_ source: LyricsSource) -> Bool {
+        !disabledLyricsSources.contains(source.rawValue)
+    }
+
+    func setLyricsSourceEnabled(_ source: LyricsSource, enabled: Bool) {
+        if enabled {
+            disabledLyricsSources.remove(source.rawValue)
+        } else {
+            disabledLyricsSources.insert(source.rawValue)
+        }
+    }
+
+    /// Orders `active` lyrics sources according to `lyricsSourceOrder`, appending
+    /// newly discovered sources in their default order.
+    func resolvedLyricsSources(active: [LyricsSource]) -> [LyricsSource] {
+        let byRaw = Dictionary(uniqueKeysWithValues: active.map { ($0.rawValue, $0) })
+        var ordered: [LyricsSource] = []
+        var seen = Set<LyricsSource>()
+        for raw in lyricsSourceOrder {
+            if let source = byRaw[raw], seen.insert(source).inserted {
+                ordered.append(source)
+            }
+        }
+        for source in active where seen.insert(source).inserted {
+            ordered.append(source)
+        }
+        return ordered
+    }
+
+    func resetLyricsSourcePreferences() {
+        lyricsSourceOrder = []
+        disabledLyricsSources = []
+    }
+}
+
+/// Stable keys for unified ordering of official music platforms and imported custom sources.
+enum AudioSourcePreferenceKey {
+    static func platform(_ provider: MusicProvider) -> String {
+        "platform:\(provider.rawValue)"
+    }
+
+    static func custom(_ scriptID: String) -> String {
+        "custom:\(scriptID)"
+    }
+
+    static func provider(from key: String) -> MusicProvider? {
+        guard key.hasPrefix("platform:") else { return nil }
+        return MusicProvider(rawValue: String(key.dropFirst("platform:".count)))
+    }
+
+    static func customID(from key: String) -> String? {
+        guard key.hasPrefix("custom:") else { return nil }
+        return String(key.dropFirst("custom:".count))
+    }
+
+    static func rank(for key: String, order: [String]) -> Int {
+        order.firstIndex(of: key) ?? Int.max
     }
 }

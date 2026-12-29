@@ -45,7 +45,9 @@ final class NetworkSessionDelegate: NSObject, URLSessionDataDelegate {
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void)
     {
-        if httpDataSink != nil, let http = response as? HTTPURLResponse {
+        if httpDataSink != nil,
+           dataTask.originalRequest?.value(forHTTPHeaderField: "Range") != "bytes=0-1",
+           let http = response as? HTTPURLResponse {
             cacheRanges[dataTask.taskIdentifier] = HTTPAudioDataRange(response: http)
         }
         guard let stream = stream(for: dataTask) else {

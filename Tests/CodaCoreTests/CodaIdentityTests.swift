@@ -28,10 +28,11 @@ struct CodaIdentityTests {
     @Test func newReleaseUsesCodaAsset() throws {
         let url = try #require(URL(string: "https://api.github.com/repos/Wow-CaiCai/Coda/releases/latest"))
         let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
-        let payload = Data(#"{"tag_name":"v0.1.1","html_url":"https://github.com/Wow-CaiCai/Coda/releases/tag/v0.1.1","assets":[{"name":"Coda-iOS-0.1.1.ipa","browser_download_url":"https://github.com/Wow-CaiCai/Coda/releases/download/v0.1.1/Coda-iOS-0.1.1.ipa"}]}"#.utf8)
+        let payload = Data(####"{"tag_name":"v0.1.1","html_url":"https://github.com/Wow-CaiCai/Coda/releases/tag/v0.1.1","body":"### 新增\n- 支持更新日志","assets":[{"name":"Coda-iOS-0.1.1.ipa","browser_download_url":"https://github.com/Wow-CaiCai/Coda/releases/download/v0.1.1/Coda-iOS-0.1.1.ipa"}]}"####.utf8)
         let release = try ReleaseChecker.parseLatest(data: payload, response: response)
         #expect(release.version == "0.1.1")
         #expect(release.ipaURL?.lastPathComponent == "Coda-iOS-0.1.1.ipa")
+        #expect(release.notes == "### 新增\n- 支持更新日志")
     }
     @MainActor @Test func loginTransferRejectsOtherProductBeforeCredentialAccess() throws {
         let account = MusicAccount(id: "netease:42", provider: .netease, userID: "42",

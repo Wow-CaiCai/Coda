@@ -5,6 +5,7 @@ enum PlaySource: Codable, Equatable {
     case playlist(Int)
     case album(Int)
     case artist(Int)
+    case likedSongs
     case daily
     case cloud
     case none
@@ -26,6 +27,21 @@ enum PlaySource: Codable, Equatable {
     func withQishuiFeed(_ feed: QishuiFeedState) -> Self {
         guard case .qishuiFeed(_, let playlistID) = self else { return self }
         return .qishuiFeed(feed, playlistID: playlistID)
+    }
+
+    /// Whether two sources refer to the same collection, ignoring Qishui feed pagination state.
+    func matches(_ other: PlaySource) -> Bool {
+        if self == other { return true }
+        switch (self, other) {
+        case (.qishuiFeed(_, let lhs), .qishuiFeed(_, let rhs)):
+            return lhs != nil && lhs == rhs
+        case (.playlist(let lhs), .qishuiFeed(_, let rhs)):
+            return rhs == lhs
+        case (.qishuiFeed(_, let lhs), .playlist(let rhs)):
+            return lhs == rhs
+        default:
+            return false
+        }
     }
 }
 
@@ -133,6 +149,27 @@ enum OfflineQueueSelector {
                 return .init(candidate: candidate, lease: lease, skipped: skipped)
             }
             if await isCached(candidate.track.id) { return .init(candidate: candidate, lease: nil, skipped: skipped) }
+        }
+        return nil
+    }
+
+    static func firstAvailable(
+        _ candidates: [PlaybackQueueCandidate],
+        quality: String,
+        store: OfflineStore,
+        matchingTrackIDs: @MainActor (Track) -> [Int],
+        isCachedTrack: (Track) async -> Bool
+    ) async throws -> OfflineQueueSelection? {
+        for (skipped, candidate) in candidates.enumerated() {
+            try Task.checkCancellation()
+            let ids = await matchingTrackIDs(candidate.track)
+            for candidateID in ids {
+                if let lease = try await store.acquire(accountScope: DownloadManager.scope, trackID: candidateID, preferredQuality: quality) {
+                    if Task.isCancelled { try? await store.release(lease); throw CancellationError() }
+                    return .init(candidate: candidate, lease: lease, skipped: skipped)
+                }
+            }
+            if await isCachedTrack(candidate.track) { return .init(candidate: candidate, lease: nil, skipped: skipped) }
         }
         return nil
     }

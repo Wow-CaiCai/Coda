@@ -25,6 +25,7 @@ final class AudioPlaybackEngine {
     var onStateChanged: (() -> Void)?
     var onSeekCompleted: (() -> Void)?
     var onEnded: (() -> Void)?
+    var onBufferingFinished: (() -> Void)?
     var onFailure: ((Error) -> Void)?
 
     // MARK: AutoMix callbacks
@@ -35,6 +36,8 @@ final class AudioPlaybackEngine {
     var onAutoMixPlaybackHandoff: ((Int) -> Void)?
     var onAutoMixTransitionCompleted: ((Int) -> Void)?
     var onAutoMixPreparationFailed: ((Int, Error) -> Void)?
+    /// Single-engine sample-accurate gapless transition advanced to the queued track.
+    var onGaplessAdvanced: ((Int) -> Void)?
 
     private let controller = AutoMixDeckTransitionController()
     private var wantsPlayback = false
@@ -62,7 +65,16 @@ final class AudioPlaybackEngine {
     var sourceURL: URL? { activeDeck.sourceURL }
     var channelCount: AVAudioChannelCount { activeDeck.channelCount }
     var currentPlaybackTime: TimeInterval? { activeDeck.currentPlaybackTime }
+    var outputSampleRate: Double { activeDeck.outputSampleRate }
+    var currentPlayedFrames: Int64 { activeDeck.currentPlayedFrames }
+    var isVocalSeparationActivelyRendering: Bool { activeDeck.isVocalSeparationActivelyRendering }
     var expectsPlaybackToContinue: Bool { wantsPlayback }
+
+    func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
+        for deck in decks {
+            deck.attachVocalRingBuffer(deck === activeDeck ? pointer : nil)
+        }
+    }
 
     func playbackDuration(referenceDuration: TimeInterval) -> TimeInterval? {
         activeDeck.playbackDuration(referenceDuration: referenceDuration)
@@ -72,6 +84,10 @@ final class AudioPlaybackEngine {
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)? {
         get { activeDeck.httpDataSink }
         set { activeDeck.httpDataSink = newValue }
+    }
+    var cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? {
+        get { activeDeck.cachedChunkReader }
+        set { activeDeck.cachedChunkReader = newValue }
     }
     var sampleSink: ((AVAudioPCMBuffer) -> Void)? {
         get { activeDeck.sampleSink }
@@ -96,9 +112,10 @@ final class AudioPlaybackEngine {
     func load(_ source: URL, identifier: Int? = nil,
               startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8,
               startTimeout: TimeInterval? = nil) async -> Bool {
+        activeDeck.cancelGaplessQueue()
         controller.cancel(wantsPlayback: false)
+        stopClock()
         wantsPlayback = autoplay
-        startClock()
         return await activeDeck.load(source, identifier: identifier, startAt: startAt, autoplay: autoplay,
                                      bufferDuration: bufferDuration, startTimeout: startTimeout)
     }
@@ -107,12 +124,17 @@ final class AudioPlaybackEngine {
         wantsPlayback = true
         activeDeck.play()
         controller.resumeIncomingIfNeeded()
-        startClock()
+        if controller.hasPreparedTransition { startClock() }
     }
 
     func pause() {
         wantsPlayback = false
         controller.pauseAll()
+        stopClock()
+    }
+
+    func setSpectrumTapEnabled(_ enabled: Bool) {
+        for deck in decks { deck.setSpectrumTapEnabled(enabled) }
     }
 
     func seek(to seconds: TimeInterval) {
@@ -128,34 +150,74 @@ final class AudioPlaybackEngine {
         clockTask = nil
     }
 
-    // MARK: AutoMix
+    // MARK: AutoMix & Gapless
 
-    var hasPreparedAutoMix: Bool { controller.hasPreparedTransition }
+    var hasPreparedAutoMix: Bool { controller.hasPreparedTransition || activeDeck.hasQueuedGapless }
+    var hasQueuedGapless: Bool { activeDeck.hasQueuedGapless }
+
+    /// Attempts true single-engine sample-accurate gapless queueing on the active deck.
+    /// Returns false when the incoming track is remote while the active deck has an active
+    /// HTTP cache sink (to avoid mixing stream cache bytes across tracks).
+    func queueGapless(_ source: PlaybackSource, identifier: Int) -> Bool {
+        guard source.url.isFileURL || !activeDeck.hasActiveHTTPDataSink else { return false }
+        return activeDeck.queueGapless(source.url, identifier: identifier)
+    }
+
+    func cancelGaplessQueue() { activeDeck.cancelGaplessQueue() }
 
     func prepareAutoMix(_ source: PlaybackSource, identifier: Int, plan: AutoMixTransitionPlan,
                         httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
+                        cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil,
                         sampleSink: ((AVAudioPCMBuffer) -> Void)?) async {
         await controller.prepare(source, identifier: identifier, plan: plan,
-                                 httpDataSink: httpDataSink, sampleSink: sampleSink)
+                                 httpDataSink: httpDataSink,
+                                 cachedChunkReader: cachedChunkReader,
+                                 sampleSink: sampleSink)
         controller.startIfNeeded(wantsPlayback: wantsPlayback)
+        if controller.hasPreparedTransition { startClock() }
     }
 
-    func cancelAutoMix() { controller.cancel(wantsPlayback: wantsPlayback) }
+    func cancelAutoMix() {
+        activeDeck.cancelGaplessQueue()
+        controller.cancel(wantsPlayback: wantsPlayback)
+        stopClock()
+    }
+
+    func promotePreparedGapless(for identifier: Int, wantsPlayback: Bool) -> Bool {
+        self.wantsPlayback = wantsPlayback
+        return controller.promotePreparedGapless(for: identifier, wantsPlayback: wantsPlayback)
+    }
 
     // MARK: Wiring
 
-    /// Polls the hand-over start the way MeloX's engine clock does: the
-    /// transition begins on the first tick past the plan's start time.
+    /// Polls the hand-over start only while a dual-deck prepared transition is
+    /// actually waiting to begin; completely idle during normal & single-engine
+    /// gapless playback (saving 10Hz main-thread wakeups in the background).
     private func startClock() {
-        guard clockTask == nil else { return }
+        guard clockTask == nil, controller.hasPreparedTransition else { return }
         clockTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
-                guard let self else { return }
+                guard let self, self.controller.hasPreparedTransition else {
+                    self?.clockTask = nil
+                    return
+                }
+                let intervalNs: UInt64 = self.controller.isNearPreparedStart
+                    ? 20_000_000
+                    : 100_000_000
+                do { try await Task.sleep(nanoseconds: intervalNs) } catch { return }
+                guard self.controller.hasPreparedTransition else {
+                    self.clockTask = nil
+                    return
+                }
                 guard self.activeDeck.state == .playing else { continue }
                 self.controller.startIfNeeded(wantsPlayback: self.wantsPlayback)
             }
         }
+    }
+
+    private func stopClock() {
+        clockTask?.cancel()
+        clockTask = nil
     }
 
     private func isActive(_ deck: AudioPlaybackDeck) -> Bool { deck === activeDeck }
@@ -164,6 +226,11 @@ final class AudioPlaybackEngine {
         for (index, deck) in decks.enumerated() {
             deck.onStateChanged = { [weak self, weak deck] in
                 guard let self, let deck, self.isActive(deck) else { return }
+                self.onStateChanged?()
+            }
+            deck.onGaplessAdvanced = { [weak self, weak deck] identifier in
+                guard let self, let deck, self.isActive(deck) else { return }
+                self.onGaplessAdvanced?(identifier)
                 self.onStateChanged?()
             }
             deck.onSeekCompleted = { [weak self, weak deck] in
@@ -176,6 +243,10 @@ final class AudioPlaybackEngine {
                 guard self.isActive(deck) else { return }
                 self.wantsPlayback = false
                 self.onEnded?()
+            }
+            deck.onBufferingFinished = { [weak self, weak deck] in
+                guard let self, let deck, self.isActive(deck) else { return }
+                self.onBufferingFinished?()
             }
             deck.onFailure = { [weak self, weak deck] error in
                 guard let self, let deck else { return }

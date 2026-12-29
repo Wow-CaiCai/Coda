@@ -41,6 +41,8 @@ final class ScriptPlatform: MusicPlatform {
     private var credentials: [String: String] = [:]
     /// The plugin's own id for each cloud-drive entry, by Coda track id.
     var cloudEntries: [Int: JSONValue] = [:]
+    /// Original string comment IDs for non-numeric plugin comment IDs, keyed by hashed `commentId`.
+    var commentIDs: [Int: String] = [:]
     /// Explore shelves loaded dynamically via `explore@1.getShelves`.
     var dynamicExploreShelves: [ExploreShelf]?
     private var profile: PlatformProfile?

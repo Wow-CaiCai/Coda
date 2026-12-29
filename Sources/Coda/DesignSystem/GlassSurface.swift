@@ -32,41 +32,74 @@ struct LegacyGlassBackground<S: Shape>: View {
 
     var body: some View {
         let dark = colorScheme == .dark
-        surface
+        surface(dark: dark)
             .overlay {
                 shape.fill((dark ? Color.black : .white)
                     .opacity(GlassSurfaceStyle.faceOpacity(dark: dark)))
             }
             .overlay {
+                #if os(macOS)
+                shape.fill(LinearGradient(
+                    colors: dark
+                        ? [.white.opacity(0.07), .white.opacity(0.01), .black.opacity(0.06)]
+                        : [.white.opacity(0.30), .white.opacity(0.05), .clear],
+                    startPoint: .topLeading, endPoint: .bottomTrailing))
+                #else
                 shape.fill(LinearGradient(
                     colors: [.white.opacity(dark ? 0.07 : 0.18), .white.opacity(0.01),
                              .black.opacity(dark ? 0.06 : 0.02)],
                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                #endif
             }
             .overlay { spotlight(dark: dark) }
-            .overlay {
-                // Keep the edge inside the surface even for a capsule or circle.
-                shape.stroke(LinearGradient(
-                    colors: [.white.opacity(GlassSurfaceStyle.highlightOpacity(dark: dark)),
-                             .white.opacity(dark ? 0.04 : 0.10),
-                             .white.opacity(dark ? 0.14 : 0.30)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
-                    .clipShape(shape)
-            }
+            .overlay { edgeHighlight(dark: dark) }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
 
     @ViewBuilder
-    private var surface: some View {
+    private func surface(dark: Bool) -> some View {
         #if os(macOS)
-        // The fallback is used on macOS 15. A live backdrop across the
-        // full-height floating sidebar makes native window transforms sample
-        // and blur the desktop repeatedly, and AppKit's material is far more
-        // diffused and grey than iOS's. Keep this surface self-contained.
-        shape.fill(Color(nsColor: .windowBackgroundColor))
+        // The fallback is used on macOS 15. Avoid live AppKit materials (heavy
+        // during window transforms) and `NSColor.windowBackgroundColor` (tinted
+        // warm/grey by the user's desktop wallpaper). Use a neutral frosted tone.
+        shape.fill(
+            dark
+                ? Color(.sRGB, red: 0.155, green: 0.160, blue: 0.172, opacity: 0.84)
+                : Color(.sRGB, red: 0.960, green: 0.965, blue: 0.975, opacity: 0.88)
+        )
         #else
         shape.fill(.ultraThinMaterial)
+        #endif
+    }
+
+    @ViewBuilder
+    private func edgeHighlight(dark: Bool) -> some View {
+        #if os(macOS)
+        if dark {
+            shape.stroke(LinearGradient(
+                colors: [.white.opacity(0.24), .white.opacity(0.06), .white.opacity(0.14)],
+                startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
+                .clipShape(shape)
+        } else {
+            ZStack {
+                // Inner specular bevel + outer neutral hairline so light glass
+                // stays crisp on pure white pages without yellowing.
+                shape.stroke(LinearGradient(
+                    colors: [.white.opacity(0.75), .white.opacity(0.18), .white.opacity(0.42)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2)
+                shape.stroke(Color(.sRGB, white: 0, opacity: 0.075), lineWidth: 1)
+            }
+            .clipShape(shape)
+        }
+        #else
+        // Keep the edge inside the surface even for a capsule or circle.
+        shape.stroke(LinearGradient(
+            colors: [.white.opacity(GlassSurfaceStyle.highlightOpacity(dark: dark)),
+                     .white.opacity(dark ? 0.04 : 0.10),
+                     .white.opacity(dark ? 0.14 : 0.30)],
+            startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
+            .clipShape(shape)
         #endif
     }
 

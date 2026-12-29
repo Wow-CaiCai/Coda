@@ -42,17 +42,23 @@ enum LyricsMatching {
                                target: RecordingTarget(track: track), policy: .lyrics, instrumental: instrumental)
     }
 
-    /// Score real word coverage rather than trusting a provider's format label.
-    static func qualityScore(_ response: LyricResponse, duration: TimeInterval, track: Track? = nil) -> Double? {
-        let parsed = LyricsParser.parse(response, track: track)
-        if parsed.isInstrumental { return 0 }
+    struct ScoredCandidate {
+        let candidate: LyricsCandidate
+        let score: Double
+        let instrumental: Bool
+    }
+
+    private static func evaluateQuality(_ response: LyricResponse, duration: TimeInterval, track: Track? = nil) -> (quality: Double?, instrumental: Bool) {
+        let parsed = LyricsParser.parse(response, track: track, includeAnnotations: false)
+        let instrumental = response.pureMusic == true || parsed.isInstrumental
+        if parsed.isInstrumental { return (0, instrumental) }
         // Credit lines are already removed by the parser.
         let lines = parsed.lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !lines.isEmpty else { return nil }
+        guard !lines.isEmpty else { return (nil, instrumental) }
         var previous: TimeInterval = -1
         for line in lines {
             guard line.time.isFinite, line.time >= 0, line.time >= previous,
-                  duration <= 0 || line.time <= duration + 10 else { return nil }
+                  duration <= 0 || line.time <= duration + 10 else { return (nil, instrumental) }
             previous = line.time
         }
         let timed = lines.filter { line in
@@ -67,31 +73,45 @@ enum LyricsMatching {
         }.count
         let wordBonus = 24 * Double(timed) / Double(lines.count)
         let translated = lines.filter { $0.translation?.isEmpty == false }.count
-        return wordBonus + 2 * Double(translated) / Double(lines.count)
+        return (wordBonus + 2 * Double(translated) / Double(lines.count), instrumental)
+    }
+
+    /// Score real word coverage rather than trusting a provider's format label.
+    static func qualityScore(_ response: LyricResponse, duration: TimeInterval, track: Track? = nil) -> Double? {
+        evaluateQuality(response, duration: duration, track: track).quality
     }
 
     static func isInstrumental(_ candidate: LyricsCandidate) -> Bool {
-        candidate.response.pureMusic == true || LyricsParser.parse(candidate.response).isInstrumental
+        candidate.response.pureMusic == true || LyricsParser.parse(candidate.response, includeAnnotations: false).isInstrumental
     }
 
-    static func score(_ candidate: LyricsCandidate, for track: Track) -> Double? {
-        score(candidate, for: track, instrumental: { isInstrumental(candidate) })
-    }
-
-    /// `instrumental` is asked at most once; parsing a candidate is the
-    /// expensive part of matching.
-    private static func score(_ candidate: LyricsCandidate, for track: Track,
-                              instrumental: () -> Bool) -> Double? {
-        guard candidate.source != .automatic,
-              let quality = qualityScore(candidate.response, duration: track.duration, track: track) else { return nil }
+    static func evaluate(_ candidate: LyricsCandidate, for track: Track,
+                         preferredOrder: [LyricsSource]? = nil) -> ScoredCandidate? {
+        guard candidate.source != .automatic else { return nil }
+        let evaluated = evaluateQuality(candidate.response, duration: track.duration, track: track)
+        guard let quality = evaluated.quality else { return nil }
         // AMLL TTML is reviewed by hand and carries vocalists and background
         // vocals no other source has; it wins over equally matched platforms.
         let curated: Double = candidate.response.ttml != nil ? 4 : 0
-        if candidate.matchedByID { return 100 + quality + curated }
+        // Light user-order preference bonus (up to +6 for rank 0, 0 for last):
+        // large quality gaps (e.g. verbatim lyrics up to +24) still win, while
+        // closely matched sources consistently follow the user's ranking.
+        let orderBonus: Double = {
+            guard let order = preferredOrder, order.count > 1,
+                  let idx = order.firstIndex(of: candidate.source) else { return 0 }
+            return 6.0 * Double(order.count - 1 - idx) / Double(order.count - 1)
+        }()
+        if candidate.matchedByID {
+            return ScoredCandidate(candidate: candidate, score: 100 + quality + curated + orderBonus, instrumental: evaluated.instrumental)
+        }
         guard let metadata = metadataScore(title: candidate.title, artists: candidate.artists, album: candidate.album,
                                            duration: candidate.duration, track: track,
-                                           instrumental: instrumental()) else { return nil }
-        return metadata + quality + curated
+                                           instrumental: evaluated.instrumental) else { return nil }
+        return ScoredCandidate(candidate: candidate, score: metadata + quality + curated + orderBonus, instrumental: evaluated.instrumental)
+    }
+
+    static func score(_ candidate: LyricsCandidate, for track: Track) -> Double? {
+        evaluate(candidate, for: track)?.score
     }
 
     /// Each platform reports instrumentals its own way; providers translate
@@ -99,27 +119,24 @@ enum LyricsMatching {
     /// final word. Otherwise matched candidates vote: instrumental only when
     /// none of them has real lyrics, since an instrumental flag on a
     /// mismatched recording (an accompaniment upload) is the likelier error.
-    static func best(_ candidates: [LyricsCandidate], for track: Track) -> LyricsSelection? {
-        let scored = candidates.compactMap { candidate -> (candidate: LyricsCandidate, score: Double, instrumental: Bool)? in
-            // Parsed once for both the score and the vote below.
-            var known: Bool?
-            let instrumental = {
-                if let known { return known }
-                let value = isInstrumental(candidate)
-                known = value
-                return value
-            }
-            guard let score = score(candidate, for: track, instrumental: instrumental) else { return nil }
-            return (candidate, score, instrumental())
-        }
+    static func best(_ candidates: [LyricsCandidate], for track: Track,
+                     preferredOrder: [LyricsSource] = LyricsSource.providers) -> LyricsSelection? {
+        bestScored(candidates.compactMap { evaluate($0, for: track, preferredOrder: preferredOrder) },
+                   preferredOrder: preferredOrder)
+    }
+
+    static func bestScored(_ scored: [ScoredCandidate],
+                           preferredOrder: [LyricsSource] = LyricsSource.providers) -> LyricsSelection? {
         if let native = scored.first(where: { $0.candidate.matchedByID && $0.instrumental }) {
             return LyricsSelection(source: native.candidate.source, response: native.candidate.response)
         }
+        let fallbackOrder = LyricsSource.providers
         let ranked = scored.sorted { lhs, rhs in
             if lhs.score != rhs.score { return lhs.score > rhs.score }
-            let order = LyricsSource.providers
-            let left = order.firstIndex(of: lhs.candidate.source) ?? order.count
-            let right = order.firstIndex(of: rhs.candidate.source) ?? order.count
+            let left = preferredOrder.firstIndex(of: lhs.candidate.source)
+                ?? (preferredOrder.count + (fallbackOrder.firstIndex(of: lhs.candidate.source) ?? fallbackOrder.count))
+            let right = preferredOrder.firstIndex(of: rhs.candidate.source)
+                ?? (preferredOrder.count + (fallbackOrder.firstIndex(of: rhs.candidate.source) ?? fallbackOrder.count))
             if left != right { return left < right }
             return lhs.candidate.id < rhs.candidate.id
         }
@@ -128,26 +145,31 @@ enum LyricsMatching {
     }
 }
 
-/// Only successful automatic matches are cached, by full track metadata. Manual
-/// selection always makes a fresh request; errors never poison later retries.
+/// Only successful automatic matches are cached, by full track metadata and
+/// ordered provider list. Manual selection always makes a fresh request; errors
+/// never poison later retries.
 actor LyricsSelectionCache {
     static let shared = LyricsSelectionCache()
     typealias Entry = (selection: LyricsSelection, checks: [LyricsSource: Bool])
-    private var entries: [Track: (date: Date, entry: Entry)] = [:]
+    private var entries: [Track: (date: Date, providers: [LyricsSource]?, entry: Entry)] = [:]
 
-    func value(for track: Track) -> Entry? {
+    func value(for track: Track, providers: [LyricsSource]? = nil) -> Entry? {
         guard let cached = entries[track], Date().timeIntervalSince(cached.date) < 900 else {
             entries[track] = nil
+            return nil
+        }
+        if let providers, cached.providers != providers {
             return nil
         }
         return cached.entry
     }
 
-    func store(_ selection: LyricsSelection, checks: [LyricsSource: Bool] = [:], for track: Track) {
+    func store(_ selection: LyricsSelection, checks: [LyricsSource: Bool] = [:],
+               providers: [LyricsSource]? = nil, for track: Track) {
         if entries.count >= 40, let oldest = entries.min(by: { $0.value.date < $1.value.date })?.key {
             entries[oldest] = nil
         }
-        entries[track] = (Date(), (selection, checks))
+        entries[track] = (Date(), providers, (selection, checks))
     }
 
     func clear() {

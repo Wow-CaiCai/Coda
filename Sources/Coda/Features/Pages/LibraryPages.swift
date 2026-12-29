@@ -10,7 +10,7 @@ struct RecentsView: View {
     @ObservedObject private var mode = AggregateMode.shared
     @State private var selection: MusicProvider?
 
-    private var providers: [MusicProvider] { mode.providers.filter { $0.supports(.recentPlays) } }
+    private var providers: [MusicProvider] { mode.providers }
 
     var body: some View {
         // A platform switched off meanwhile falls back to this device's history.
@@ -29,9 +29,12 @@ private struct RecentsList: View {
     @Binding var selection: MusicProvider?
     @ObservedObject var resource: PanelResource<[RecentSongPlayRecord]>
     @ObservedObject private var local = LocalPlaybackHistory.shared
+    @ObservedObject private var downloads = DownloadManager.shared
     @State private var filter = ""
-    @State private var sort: MusicLibrarySort = .original
+    @State private var showSearch = false
+    @AppStorage("sort.recentSongs") private var sort: MusicLibrarySort = .original
     @State private var confirmsClear = false
+    @State private var isSavingCached = false
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 
@@ -44,9 +47,17 @@ private struct RecentsList: View {
         self.resource = resource
     }
 
-    private var records: [RecentSongPlayRecord] { provider == nil ? local.records : resource.value }
-    private var isLoading: Bool { provider == nil ? !local.isLoaded : resource.isLoading }
-    private var error: String? { provider == nil ? nil : resource.error }
+    private var usesCloudHistory: Bool { provider?.supports(.recentPlays) == true }
+    private var records: [RecentSongPlayRecord] {
+        guard let provider else {
+            // "本地" shows cached or downloaded songs played on this device.
+            return local.records.filter { downloads.isAvailableOffline(trackID: $0.song.id) }
+        }
+        if usesCloudHistory { return resource.value }
+        return local.records.filter { $0.song.provider == provider }
+    }
+    private var isLoading: Bool { usesCloudHistory ? resource.isLoading : !local.isLoaded }
+    private var error: String? { usesCloudHistory ? resource.error : nil }
 
     private var displayedRecords: [RecentSongPlayRecord] {
         let ids = Dictionary(sort.tracks(records.map(\.song), matching: filter).enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
@@ -61,18 +72,62 @@ private struct RecentsList: View {
     }
 
     var body: some View {
+        let allSongs = records.map(\.song)
         let displayed = displayedRecords
-        SongCollectionSplitPage {
+        let cachedUnsavedCount: Int = {
+            var seen = Set<Int>()
+            var count = 0
+            for song in allSongs where seen.insert(song.id).inserted {
+                if downloads.cachedTrackIDs.contains(song.id) && !downloads.downloadedTrackIDs.contains(song.id) {
+                    count += 1
+                }
+            }
+            return count
+        }()
+        let downloadConfig = MusicLibraryDownloadConfig(
+            owner: provider.map { "recents:\($0.rawValue)" } ?? "recents:local",
+            name: provider.map { String(localized: "最近播放 · \($0.name)") } ?? String(localized: "最近播放"),
+            enabled: !allSongs.isEmpty && !isLoading,
+            allowsRedownloadWhenComplete: true
+        )
+        let saveCachedAction: () -> Void = {
+            guard !isSavingCached else { return }
+            isSavingCached = true
+            let targets = allSongs
+            Task {
+                defer { isSavingCached = false }
+                await downloads.saveCachedTracksToDownloads(targets)
+            }
+        }
+        let clearAction: (() -> Void)? = !usesCloudHistory && !records.isEmpty ? { confirmsClear = true } : nil
+        let displayedSongs = displayed.map(\.song)
+        let displayedRowIDs = displayed.map(\.id)
+        let alphabetIndex = sort.alphabetIndexData(
+            for: displayedSongs,
+            filter: filter,
+            rowIDs: displayedRowIDs,
+            usesSectionHeaders: trackLayout.phoneLayout.isEnabled
+        )
+        SongCollectionSplitPage(alphabetIndex: alphabetIndex) {
             // A platform still loading keeps its header, so another can be chosen.
             if provider == nil && isLoading && records.isEmpty {
                 MusicLibraryHeaderSkeleton(showsSaveButton: false)
             } else {
                 MusicLibraryHeader(title: String(localized: "最近播放"), icon: "clock.fill",
-                                   tracks: records.map(\.song),
+                                   tracks: allSongs,
                                    subtitle: provider?.name ?? String(localized: "本地"),
                                    filter: $filter, sort: $sort,
+                                   downloadCollection: downloadConfig,
+                                   saveCached: saveCachedAction,
+                                   saveCachedCount: cachedUnsavedCount,
+                                   isSavingCached: isSavingCached,
                                    historySource: $selection, historyProviders: providers,
-                                   clear: provider == nil && !records.isEmpty ? { confirmsClear = true } : nil) {
+                                   movesMoreToTopBarOnPhone: true,
+                                   clear: clearAction,
+                                   showSearch: $showSearch,
+                                   onShufflePlay: {
+                                       player.playShuffled(tracks: displayed.map(\.song), source: .none, context: .recents)
+                                   }) {
                     player.play(tracks: displayed.map(\.song), source: .none, context: .recents)
                 }
             }
@@ -95,39 +150,89 @@ private struct RecentsList: View {
                     .frame(minHeight: 180)
             } else {
                 MusicTrackPanel(
-                    tracks: displayed.map(\.song),
-                    rowIDs: displayed.map(\.id),
+                    tracks: displayedSongs,
+                    rowIDs: displayedRowIDs,
                     context: .recents,
-                    showsLikeButton: false
+                    showsLikeButton: false,
+                    showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
+                    showsMoreMenu: true,
+                    alphabetSections: alphabetIndex?.usesSectionHeaders == true ? alphabetIndex?.sections : nil
                 )
             }
         }
         .environment(\.trackVersions, platforms)
-        .phoneCoverFlow(title: String(localized: "最近播放"), tracks: displayed.map(\.song), isLoading: isLoading && error == nil, cover: nil,
-                        source: .none, context: .recents)
-        .loadingCrossfade(isLoading && records.isEmpty)
-        .musicLibraryArtworkBackground(records.first?.song.album.picUrl)
-        .musicLibraryNavigationTitle(String(localized: "最近播放"), enabled: trackLayout.usesPanel)
+        .modifier(SongCollectionPageChrome(
+            title: String(localized: "最近播放"),
+            artworkURL: records.first?.song.album.picUrl,
+            usesPhoneHeader: trackLayout.phoneLayout.isEnabled,
+            isLoading: isLoading && records.isEmpty,
+            coverFlowTracks: displayed.map(\.song),
+            isCoverFlowLoading: isLoading && error == nil,
+            playContext: .recents,
+            navigationTitleEnabled: trackLayout.usesPanel,
+            showSearch: $showSearch,
+            filter: $filter
+        ))
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if trackLayout.phoneLayout.isEnabled && !(provider == nil && isLoading && records.isEmpty) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        MusicLibraryMoreMenuItems(
+                            tracks: allSongs,
+                            sort: $sort,
+                            downloadCollection: downloadConfig,
+                            saveCached: saveCachedAction,
+                            saveCachedCount: cachedUnsavedCount,
+                            isSavingCached: isSavingCached,
+                            clear: clearAction,
+                            showSearch: $showSearch
+                        )
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("recentsMoreActions")
+                }
+            }
+        }
         #endif
         .panelRefresh(key: "recents:\(provider?.rawValue ?? "local"):\(userID)") { await load(force: $0) }
-        .alert("清空本地播放记录？", isPresented: $confirmsClear) {
-            Button("清空", role: .destructive) { local.clear() }
+        .alert(provider.map { "清空\($0.name)本地播放记录？" } ?? "清空本地播放记录？", isPresented: $confirmsClear) {
+            Button("删除缓存并清空", role: .destructive) {
+                Task {
+                    try? await AudioCache.shared.clear()
+                    await downloads.refreshCachedTracks()
+                    local.clear(provider: provider)
+                    ToastCenter.shared.show(String(localized: "已删除缓存并清空播放记录"))
+                }
+            }
+            Button("仅清空未缓存记录") {
+                local.clearUncached(provider: provider, keeping: downloads.cachedTrackIDs.union(downloads.downloadedTrackIDs))
+                ToastCenter.shared.show(String(localized: "已保留已缓存和已下载歌曲的播放记录"))
+            }
             Button("取消", role: .cancel) {}
-        } message: { Text("各音乐平台账号中的播放记录不受影响。") }
+        } message: { Text("是否同时删除本地歌曲缓存？若不删除缓存，已缓存歌曲的播放记录将保留。") }
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: records.isEmpty ? nil : error) { Task { await load() } }
         }
     }
 
     private func load(force: Bool = true) async {
-        guard let provider else { return await local.load() }
+        guard let provider, usesCloudHistory else {
+            async let history: Void = local.load()
+            async let cache: Void = downloads.refreshCachedTracks()
+            _ = await (history, cache)
+            return
+        }
+        async let cache: Void = downloads.refreshCachedTracks()
         await resource.load(lifetime: 60, force: force) {
             try await MusicProviderContext.scope(provider) {
                 try await MusicLibrary.recentSongs(limit: provider.descriptor.recentPlaysLimit)
             }
         }
+        _ = await cache
     }
 }
 
@@ -176,7 +281,8 @@ private struct CloudList: View {
     @State private var deletingIDs: Set<Int> = []
     @State private var operationError: String?
     @State private var filter = ""
-    @State private var sort: MusicLibrarySort = .original
+    @State private var showSearch = false
+    @AppStorage("sort.cloudDrive") private var sort: MusicLibrarySort = .original
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 
@@ -218,75 +324,127 @@ private struct CloudList: View {
                           uniquingKeysWith: { first, _ in first })
     }
 
+    @ViewBuilder
+    private func cloudHeader(tracks: [Track], displayed: [Track]) -> some View {
+        // A drive still loading keeps its header, so another can be chosen.
+        if provider == nil && isLoading && isEmpty {
+            MusicLibraryHeaderSkeleton(showsSaveButton: false)
+        } else {
+            MusicLibraryHeader(title: String(localized: "音乐云盘"), icon: "icloud.fill",
+                               tracks: tracks, subtitle: subtitle, filter: $filter, sort: $sort,
+                               uploadTargets: uploadTargets, upload: { pickUploads(to: $0) },
+                               isUploading: isUploading,
+                               historySource: $selection, historyProviders: providers,
+                               historyAll: (String(localized: "全部云盘"), "icloud.fill",
+                                            String(localized: "云盘来源"), "cloudSourceMenu"),
+                               movesMoreToTopBarOnPhone: true,
+                               showSearch: $showSearch,
+                               onShufflePlay: {
+                                   player.playShuffled(tracks: displayed, source: .cloud, context: .cloud)
+                               }) {
+                player.play(tracks: displayed, source: .cloud, context: .cloud)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cloudContent(tracks: [Track], displayed: [Track], alphabetIndex: AlphabetIndexData?) -> some View {
+        if drives.isEmpty {
+            EmptyStateView(icon: "icloud", title: "暂无可用的云盘",
+                           subtitle: "登录网易云音乐、QQ音乐或酷狗音乐后，可在这里查看云盘")
+                .frame(minHeight: 300)
+        } else if isLoading && isEmpty {
+            MusicLibraryLoadingView()
+        } else if let error, isEmpty {
+            ErrorStateView(message: error) { Task { await load() } }
+        } else if isEmpty {
+            EmptyStateView(icon: "icloud", title: "云盘还没有歌曲",
+                           subtitle: uploadTargets.isEmpty ? "在音乐平台客户端上传后，可在这里刷新查看" : "在更多操作中上传，将本地音乐添加到云盘")
+                .frame(minHeight: 300)
+        } else if displayed.isEmpty && !tracks.isEmpty {
+            EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
+                           subtitle: "试试其他歌名、歌手或专辑")
+                .frame(minHeight: 180)
+        } else if !displayed.isEmpty {
+            MusicTrackPanel(
+                tracks: displayed,
+                source: .cloud,
+                context: .cloud,
+                showsLikeButton: false,
+                showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
+                showsMoreMenu: true,
+                onDeleteFromCloud: uploadTargets.isEmpty ? nil : { track in
+                    guard deletingIDs.isEmpty, track.provider.supports(.cloudChanges) else { return }
+                    pendingDeletion = track
+                    showsDeleteConfirmation = true
+                },
+                alphabetSections: alphabetIndex?.usesSectionHeaders == true ? alphabetIndex?.sections : nil
+            )
+        }
+        ForEach(drives.filter { $0.provider.descriptor.listsUnmatchedCloudFiles }, id: \.userID) { drive in
+            ForEach(drive.items.filter { $0.simpleSong == nil }) { item in
+                HStack {
+                    Label(item.songName ?? String(localized: "云盘文件"), systemImage: "doc")
+                    Spacer()
+                    Text("未匹配曲库").foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.vertical, Theme.Spacing.control)
+            }
+        }
+    }
+
     var body: some View {
         let _ = revision
         let tracks = tracks
         let displayed = sort.tracks(tracks, matching: filter)
-        SongCollectionSplitPage {
-            // A drive still loading keeps its header, so another can be chosen.
-            if provider == nil && isLoading && isEmpty {
-                MusicLibraryHeaderSkeleton(showsSaveButton: false)
-            } else {
-                MusicLibraryHeader(title: String(localized: "音乐云盘"), icon: "icloud.fill",
-                                   tracks: tracks, subtitle: subtitle, filter: $filter, sort: $sort,
-                                   uploadTargets: uploadTargets, upload: { pickUploads(to: $0) },
-                                   isUploading: isUploading,
-                                   historySource: $selection, historyProviders: providers,
-                                   historyAll: (String(localized: "全部云盘"), "icloud.fill",
-                                                String(localized: "云盘来源"), "cloudSourceMenu")) {
-                    player.play(tracks: displayed, source: .cloud, context: .cloud)
-                }
-            }
+        let alphabetIndex = sort.alphabetIndexData(
+            for: displayed,
+            filter: filter,
+            usesSectionHeaders: trackLayout.phoneLayout.isEnabled
+        )
+        SongCollectionSplitPage(alphabetIndex: alphabetIndex) {
+            cloudHeader(tracks: tracks, displayed: displayed)
         } content: {
-            if drives.isEmpty {
-                EmptyStateView(icon: "icloud", title: "暂无可用的云盘",
-                               subtitle: "登录网易云音乐、QQ音乐或酷狗音乐后，可在这里查看云盘")
-                    .frame(minHeight: 300)
-            } else if isLoading && isEmpty {
-                MusicLibraryLoadingView()
-            } else if let error, isEmpty {
-                ErrorStateView(message: error) { Task { await load() } }
-            } else if isEmpty {
-                EmptyStateView(icon: "icloud", title: "云盘还没有歌曲",
-                               subtitle: uploadTargets.isEmpty ? "在音乐平台客户端上传后，可在这里刷新查看" : "在更多操作中上传，将本地音乐添加到云盘")
-                    .frame(minHeight: 300)
-            } else if displayed.isEmpty && !tracks.isEmpty {
-                EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
-                               subtitle: "试试其他歌名、歌手或专辑")
-                    .frame(minHeight: 180)
-            } else if !displayed.isEmpty {
-                MusicTrackPanel(
-                    tracks: displayed,
-                    source: .cloud,
-                    context: .cloud,
-                    showsLikeButton: false,
-                    onDeleteFromCloud: uploadTargets.isEmpty ? nil : { track in
-                        guard deletingIDs.isEmpty, track.provider.supports(.cloudChanges) else { return }
-                        pendingDeletion = track
-                        showsDeleteConfirmation = true
-                    }
-                )
-            }
-            ForEach(drives.filter { $0.provider.descriptor.listsUnmatchedCloudFiles }, id: \.userID) { drive in
-                ForEach(drive.items.filter { $0.simpleSong == nil }) { item in
-                    HStack {
-                        Label(item.songName ?? String(localized: "云盘文件"), systemImage: "doc")
-                        Spacer()
-                        Text("未匹配曲库").foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, Theme.Layout.contentInset)
-                    .padding(.vertical, Theme.Spacing.control)
-                }
-            }
+            cloudContent(tracks: tracks, displayed: displayed, alphabetIndex: alphabetIndex)
         }
         .environment(\.trackVersions, platforms)
         .onReceive(Publishers.MergeMany(drives.map { $0.resource.objectWillChange })) { _ in revision &+= 1 }
-        .phoneCoverFlow(title: String(localized: "音乐云盘"), tracks: displayed, isLoading: isLoading, cover: nil, source: .cloud, context: .cloud)
-        .loadingCrossfade(isLoading && isEmpty)
-        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
-        .musicLibraryNavigationTitle(String(localized: "音乐云盘"), enabled: trackLayout.usesPanel)
+        .modifier(SongCollectionPageChrome(
+            title: String(localized: "音乐云盘"),
+            artworkURL: tracks.first?.album.picUrl,
+            usesPhoneHeader: trackLayout.phoneLayout.isEnabled,
+            isLoading: isLoading && isEmpty,
+            coverFlowTracks: displayed,
+            isCoverFlowLoading: isLoading,
+            playSource: .cloud,
+            playContext: .cloud,
+            navigationTitleEnabled: trackLayout.usesPanel,
+            showSearch: $showSearch,
+            filter: $filter
+        ))
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if trackLayout.phoneLayout.isEnabled && !(provider == nil && isLoading && isEmpty) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        MusicLibraryMoreMenuItems(
+                            tracks: tracks,
+                            sort: $sort,
+                            uploadTargets: uploadTargets,
+                            upload: { pickUploads(to: $0) },
+                            isUploading: isUploading,
+                            showSearch: $showSearch
+                        )
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("cloudMoreActions")
+                }
+            }
+        }
         #endif
         .filePickerHost(filePicker)
         .alert("从云盘中删除？", isPresented: $showsDeleteConfirmation, presenting: pendingDeletion) { track in

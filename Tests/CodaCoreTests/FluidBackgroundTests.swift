@@ -38,7 +38,7 @@ import Testing
         let gate = DispatchSemaphore(value: 0)
         defer { gate.signal() }
         let offMain = await withCheckedContinuation { continuation in
-            producer.submit {
+            producer.submit { () -> Void in
                 continuation.resume(returning: !Thread.isMainThread)
                 // Model nextDrawable waiting for the compositor during a slide.
                 gate.wait()
@@ -47,7 +47,7 @@ import Testing
         #expect(offMain)
         // The main actor reaches here even while the worker is still waiting.
         // Another frame must be dropped immediately, rather than accumulate.
-        #expect(!producer.submit { })
+        #expect(!producer.submit { () -> Void in })
     }
 
     @Test func repeatedArtworkRequestsReuseThePreparedTexture() async throws {

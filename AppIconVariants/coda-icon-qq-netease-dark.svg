@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg version="1.1" id="Artwork" xmlns="http://www.w3.org/2000/svg" width="1024px" height="1024px" viewBox="0 0 361 361">
+  <defs>
+    <linearGradient id="DarkBackdrop" gradientUnits="objectBoundingBox" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1B1B21"/>
+      <stop offset="1" stop-color="#0B0B0E"/>
+    </linearGradient>
+    <!-- QQ Music emerald green -> NetEase Cloud Music red -->
+    <linearGradient id="QQNetEaseGradient" gradientUnits="objectBoundingBox" x1="0.06" y1="0.96" x2="0.95" y2="0.02">
+      <stop offset="0.00" stop-color="#23D36E" style="stop-color:color(display-p3 0.1357 0.8256 0.4332);"/>
+      <stop offset="0.10" stop-color="#22D467" style="stop-color:color(display-p3 0.1352 0.8318 0.4021);"/>
+      <stop offset="0.20" stop-color="#24D65A" style="stop-color:color(display-p3 0.1417 0.8400 0.3514);"/>
+      <stop offset="0.30" stop-color="#58D939" style="stop-color:color(display-p3 0.3437 0.8492 0.2219);"/>
+      <stop offset="0.40" stop-color="#ACD512" style="stop-color:color(display-p3 0.6730 0.8362 0.0696);"/>
+      <stop offset="0.50" stop-color="#E3C200" style="stop-color:color(display-p3 0.8896 0.7606 0.0000);"/>
+      <stop offset="0.60" stop-color="#FA9500" style="stop-color:color(display-p3 0.9793 0.5859 0.0000);"/>
+      <stop offset="0.70" stop-color="#FD5922" style="stop-color:color(display-p3 0.9914 0.3494 0.1352);"/>
+      <stop offset="0.80" stop-color="#FB2F35" style="stop-color:color(display-p3 0.9845 0.1839 0.2070);"/>
+      <stop offset="0.90" stop-color="#F71D3B" style="stop-color:color(display-p3 0.9693 0.1152 0.2305);"/>
+      <stop offset="1.00" stop-color="#F11A42" style="stop-color:color(display-p3 0.9450 0.1037 0.2574);"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="361" height="361" fill="url(#DarkBackdrop)"/>
+  <g id="Glyph">
+    <path fill="url(#QQNetEaseGradient)" fill-rule="evenodd" clip-rule="evenodd" d="M254.5,55c-0.87,0.08-8.6,1.45-9.53,1.64l-107,21.59l-0.04,0.01c-2.79,0.59-4.98,1.58-6.67,3 c-2.04,1.71-3.17,4.13-3.6,6.95c-0.09,0.6-0.24,1.82-0.24,3.62c0,0,0,109.32,0,133.92c0,3.13-0.25,6.17-2.37,8.76 c-2.12,2.59-4.74,3.37-7.81,3.99c-2.33,0.47-4.66,0.94-6.99,1.41c-8.84,1.78-14.59,2.99-19.8,5.01 c-4.98,1.93-8.71,4.39-11.68,7.51c-5.89,6.17-8.28,14.54-7.46,22.38c0.7,6.69,3.71,13.09,8.88,17.82 c3.49,3.2,7.85,5.63,12.99,6.66c5.33,1.07,11.01,0.7,19.31-0.98c4.42-0.89,8.56-2.28,12.5-4.61c3.9-2.3,7.24-5.37,9.85-9.11 c2.62-3.75,4.31-7.92,5.24-12.35c0.96-4.57,1.19-8.7,1.19-13.26l0-116.15c0-6.22,1.76-7.86,6.78-9.08c0,0,88.94-17.94,93.09-18.75 c5.79-1.11,8.52,0.54,8.52,6.61l0,79.29c0,3.14-0.03,6.32-2.17,8.92c-2.12,2.59-4.74,3.37-7.81,3.99 c-2.33,0.47-4.66,0.94-6.99,1.41c-8.84,1.78-14.59,2.99-19.8,5.01c-4.98,1.93-8.71,4.39-11.68,7.51 c-5.89,6.17-8.49,14.54-7.67,22.38c0.7,6.69,3.92,13.09,9.09,17.82c3.49,3.2,7.85,5.56,12.99,6.6c5.33,1.07,11.01,0.69,19.31-0.98 c4.42-0.89,8.56-2.22,12.5-4.55c3.9-2.3,7.24-5.37,9.85-9.11c2.62-3.75,4.31-7.92,5.24-12.35c0.96-4.57,1-8.7,1-13.26V64.46 C263.54,58.3,260.29,54.5,254.5,55z"/>
+  </g>
+</svg>

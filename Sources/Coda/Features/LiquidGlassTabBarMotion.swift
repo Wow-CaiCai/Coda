@@ -1,6 +1,7 @@
 import MetalKit
 import QuartzCore
 import SwiftUI
+import os
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -544,6 +545,9 @@ struct LiquidGlassTabBarOverlay: PlatformViewRepresentable {
         view.layer?.backgroundColor = CGColor.clear
         #endif
         view.delegate = coordinator
+        #if os(macOS)
+        view.onResizeEnded = { [weak coordinator] in coordinator?.resumeAfterResize() }
+        #endif
         coordinator.attach(view: view)
         updateMetalView(view, coordinator: coordinator)
         return view
@@ -564,8 +568,65 @@ struct LiquidGlassTabBarOverlay: PlatformViewRepresentable {
 
 private final class PassthroughMTKView: MTKView {
     #if os(macOS)
+    var onResizeEnded: (() -> Void)?
+    private var resizeObservers: [NSObjectProtocol] = []
+
     override var isOpaque: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    deinit {
+        for observer in resizeObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        for observer in resizeObservers { NotificationCenter.default.removeObserver(observer) }
+        resizeObservers.removeAll()
+        guard let window else { return }
+        let center = NotificationCenter.default
+        resizeObservers.append(center.addObserver(
+            forName: .desktopWindowResizeDidStart,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pauseForResize() }
+        })
+        resizeObservers.append(center.addObserver(
+            forName: .desktopWindowResizeDidEnd,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resumeFromResize() }
+        })
+    }
+
+    override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        pauseForResize()
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        resumeFromResize()
+    }
+
+    private func pauseForResize() {
+        // Keep the previous drawable stretched on the GPU instead of clearing it
+        // on every intermediate resize step while paused.
+        autoResizeDrawable = false
+        isPaused = true
+    }
+
+    private func resumeFromResize() {
+        autoResizeDrawable = true
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let target = CGSize(width: max(1, (bounds.width * scale).rounded()),
+                            height: max(1, (bounds.height * scale).rounded()))
+        if drawableSize != target { drawableSize = target }
+        isPaused = false
+        needsDisplay = true
+        onResizeEnded?()
+    }
     #else
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
     #endif
@@ -796,11 +857,41 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         let scale: CGFloat
     }
 
+    private struct SharedMetal {
+        let device: MTLDevice
+        let pipeline: MTLRenderPipelineState?
+        let sampler: MTLSamplerState?
+    }
+
+    private static let sharedMetal: SharedMetal? = {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        let pipeline: MTLRenderPipelineState?
+        do {
+            let lib = try device.makeLibrary(source: liquidGlassTabBarShader, options: nil)
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = lib.makeFunction(name: "vmain")
+            desc.fragmentFunction = lib.makeFunction(name: "fmain")
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            pipeline = try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            pipeline = nil
+        }
+
+        let sd = MTLSamplerDescriptor()
+        sd.minFilter = .linear
+        sd.magFilter = .linear
+        sd.mipFilter = .linear
+        sd.sAddressMode = .clampToEdge
+        sd.tAddressMode = .clampToEdge
+        let sampler = device.makeSamplerState(descriptor: sd)
+        return SharedMetal(device: device, pipeline: pipeline, sampler: sampler)
+    }()
+
     let engine: LiquidGlassTabBarEngine
     let device: MTLDevice?
     private weak var view: MTKView?
     private static let maximumPendingFrames = 2
-    private var pendingFrames = 0
+    private let pendingFramesLock = OSAllocatedUnfairLock(initialState: 0)
     private var lastSubmitTime: CFTimeInterval = 0
     private var queue: MTLCommandQueue?
     private var pipeline: MTLRenderPipelineState?
@@ -823,9 +914,12 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
 
     init(engine: LiquidGlassTabBarEngine) {
         self.engine = engine
-        self.device = MTLCreateSystemDefaultDevice()
+        let metal = Self.sharedMetal
+        self.device = metal?.device
+        self.pipeline = metal?.pipeline
+        self.sampler = metal?.sampler
+        self.queue = metal?.device.makeCommandQueue()
         super.init()
-        setupMetal()
         engine.onWake = { [weak self] in
             self?.wake()
         }
@@ -834,6 +928,12 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
             self,
             selector: #selector(handleDidBecomeActive),
             name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.willResignActiveNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -884,7 +984,23 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    func resumeAfterResize() {
+        pendingFramesLock.withLock { $0 = 0 }
+        engine.wake()
+    }
+
     private func wake() {
+        #if os(iOS)
+        guard UIApplication.shared.applicationState == .active else {
+            view?.isPaused = true
+            return
+        }
+        #else
+        if let view, view.isInDesktopWindowResize {
+            view.isPaused = true
+            return
+        }
+        #endif
         guard let view else { return }
         if view.isPaused {
             let fps = max(60, view.preferredFramesPerSecond)
@@ -895,6 +1011,7 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
 
     #if os(iOS)
     @objc private func handleDidBecomeActive() {
+        pendingFramesLock.withLock { $0 = 0 }
         engine.wake()
     }
 
@@ -902,29 +1019,6 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         view?.isPaused = true
     }
     #endif
-
-    private func setupMetal() {
-        guard let dev = device else { return }
-        queue = dev.makeCommandQueue()
-        do {
-            let lib = try dev.makeLibrary(source: liquidGlassTabBarShader, options: nil)
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = lib.makeFunction(name: "vmain")
-            desc.fragmentFunction = lib.makeFunction(name: "fmain")
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pipeline = try dev.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            pipeline = nil
-        }
-
-        let sd = MTLSamplerDescriptor()
-        sd.minFilter = .linear
-        sd.magFilter = .linear
-        sd.mipFilter = .linear
-        sd.sAddressMode = .clampToEdge
-        sd.tAddressMode = .clampToEdge
-        sampler = dev.makeSamplerState(descriptor: sd)
-    }
 
     private func makeTexture(w: CGFloat, h: CGFloat, scale: CGFloat, draw: (CGContext) -> Void) -> MTLTexture? {
         guard let dev = device, w > 1, h > 1 else { return nil }
@@ -1014,8 +1108,11 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     }
 
     private func drawSymbol(_ name: String, cx: CGFloat, cy: CGFloat, pt: CGFloat) {
+        let isLinearDownload = name == "arrow.down"
         #if os(iOS)
-        let cfg = UIImage.SymbolConfiguration(pointSize: pt, weight: .semibold)
+        let effectivePt = isLinearDownload ? pt * 1.06 : pt
+        let weight: UIImage.SymbolWeight = isLinearDownload ? .heavy : .semibold
+        let cfg = UIImage.SymbolConfiguration(pointSize: effectivePt, weight: weight)
             .applying(UIImage.SymbolConfiguration.preferringMonochrome())
         let image = (UIImage(systemName: "\(name).fill", withConfiguration: cfg)
             ?? UIImage(systemName: name, withConfiguration: cfg))?
@@ -1023,7 +1120,9 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         guard let image else { return }
         image.draw(at: CGPoint(x: cx - image.size.width * 0.5, y: cy - image.size.height * 0.5))
         #else
-        let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: .semibold)
+        let effectivePt = isLinearDownload ? pt * 1.02 : pt
+        let weight: NSFont.Weight = isLinearDownload ? .bold : .semibold
+        let cfg = NSImage.SymbolConfiguration(pointSize: effectivePt, weight: weight)
             .applying(.preferringMonochrome())
         let base = NSImage(systemSymbolName: "\(name).fill", accessibilityDescription: nil)
             ?? NSImage(systemSymbolName: name, accessibilityDescription: nil)
@@ -1040,6 +1139,9 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        #if os(macOS)
+        if view.isInDesktopWindowResize { return }
+        #endif
         engine.wake()
     }
 
@@ -1056,22 +1158,35 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        #if os(iOS)
+        guard UIApplication.shared.applicationState == .active else {
+            view.isPaused = true
+            return
+        }
+        #else
+        if view.isInDesktopWindowResize {
+            view.isPaused = true
+            return
+        }
+        #endif
         let size = view.bounds.size
         guard size.width > 10, size.height > 10,
               barSize.width > 10, barSize.height > 10,
               let pipeline, let sampler, let queue else { return }
+        let now = CACurrentMediaTime()
         // `currentDrawable` blocks the main thread until the layer has a free
         // drawable, which stalls the page change running beside this animation.
-        // Skip the tick instead while earlier frames are still waiting to show.
-        // The timeout covers frames that are never reported as presented.
-        if pendingFrames >= Self.maximumPendingFrames,
-           CACurrentMediaTime() - lastSubmitTime < 0.25 { return }
+        // Skip the tick instead while earlier frames are still in flight.
+        // The timeout recovers pacing if completion is ever delayed.
+        if pendingFramesLock.withLock({ $0 }) >= Self.maximumPendingFrames {
+            if now - lastSubmitTime < 0.25 { return }
+            pendingFramesLock.withLock { $0 = 0 }
+        }
 
         let scale = max(1, view.drawableSize.width / size.width)
         rebuildTabTextureIfNeeded(scale: scale)
         guard let tabTex else { return }
 
-        let now = CACurrentMediaTime()
         engine.update(now)
         let dark = advanceDarkness(now)
 
@@ -1131,18 +1246,17 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         enc.setFragmentSamplerState(sampler, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
-        // The simulator SDK has no presented callback; leave pacing off there.
-        #if !targetEnvironment(simulator)
-        pendingFrames = min(pendingFrames, Self.maximumPendingFrames - 1) + 1
+        pendingFramesLock.withLock { count in
+            count = min(count, Self.maximumPendingFrames - 1) + 1
+        }
         lastSubmitTime = now
-        drawable.addPresentedHandler { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self, self.pendingFrames > 0 else { return }
-                self.pendingFrames -= 1
+        let pendingFramesLock = pendingFramesLock
+        cb.present(drawable)
+        cb.addCompletedHandler { _ in
+            pendingFramesLock.withLock { count in
+                if count > 0 { count -= 1 }
             }
         }
-        #endif
-        cb.present(drawable)
         cb.commit()
 
         engine.markDrawn()

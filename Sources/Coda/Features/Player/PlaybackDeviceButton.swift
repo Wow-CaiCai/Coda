@@ -6,6 +6,39 @@ import MediaPlayer
 import SwiftUI
 
 #if os(iOS)
+/// Centered output device name label displayed underneath the footer icon row.
+struct CurrentPlaybackDeviceNameLabel: View {
+    var tint: Color = .white.opacity(0.65)
+    @State private var deviceName = ""
+
+    var body: some View {
+        Text(deviceName)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .allowsHitTesting(false)
+            .onAppear(perform: updateDeviceName)
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification).receive(on: RunLoop.main)) { _ in
+                updateDeviceName()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                updateDeviceName()
+            }
+    }
+
+    private func updateDeviceName() {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        var seen = Set<String>()
+        let names = outputs.map { output in
+            output.portType == .builtInSpeaker || output.portType == .builtInReceiver
+                ? UIDevice.current.model : output.portName
+        }.filter { !$0.isEmpty && seen.insert($0).inserted }
+        deviceName = names.isEmpty ? UIDevice.current.model : names.joined(separator: "、")
+    }
+}
+
 /// The device label follows the audio session's actual output, including AirPods
 /// and AirPlay. The picker covers the full label's tap area.
 struct CurrentPlaybackDeviceButton: View {
@@ -505,6 +538,22 @@ enum SoundSettings {
 #endif
 
 #if os(macOS)
+/// Centered output device name label displayed underneath the footer icon row.
+struct CurrentPlaybackDeviceNameLabel: View {
+    var tint: Color = .white.opacity(0.65)
+    @ObservedObject private var controller = AudioOutputController.shared
+
+    var body: some View {
+        Text(controller.currentDisplayName)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .allowsHitTesting(false)
+    }
+}
+
 /// Same device-and-name utility row as iPad, backed by the Mac audio engine.
 struct CurrentPlaybackDeviceButton: View {
     var showsName = true

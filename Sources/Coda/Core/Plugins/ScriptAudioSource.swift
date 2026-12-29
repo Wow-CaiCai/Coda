@@ -45,7 +45,8 @@ struct ScriptAudioSource: AudioSource, @unchecked Sendable {
         }
         guard let stream = Self.stream(value) else { return nil }
         let served = value["quality"]?.string.flatMap(AudioQuality.init(rawValue:))
-        return AudioSourceStream(url: stream, quality: served, bitrate: value["bitrate"]?.int,
+        let bitrate = value["bitrate"]?.double.flatMap(AudioQualityCheck.bitrateBPS).map(Int.init)
+        return AudioSourceStream(url: stream, quality: served, bitrate: bitrate,
                                  title: value["title"]?.string ?? served.map { AudioQualityOption.unifiedTitle(quality: $0) })
     }
 
@@ -107,7 +108,14 @@ struct ScriptAudioSource: AudioSource, @unchecked Sendable {
     static func options(_ value: JSONValue) -> [AudioQualityOption] {
         PluginModels.items(value).compactMap { item in
             guard let quality = (item["quality"]?.string ?? item.string).flatMap(AudioQuality.init(rawValue:)) else { return nil }
-            var option = AudioQualityOption(quality: quality, title: item["title"]?.string ?? AudioQualityOption.unifiedTitle(quality: quality))
+            let size = (item["size"]?.int ?? item["byteCount"]?.int).flatMap { $0 > 0 ? Int64($0) : nil }
+            let bitrate = item["bitrate"]?.double.flatMap(AudioQualityCheck.bitrateBPS)
+            var option = AudioQualityOption(
+                quality: quality,
+                title: item["title"]?.string ?? AudioQualityOption.unifiedTitle(quality: quality),
+                byteCount: size,
+                bitrate: bitrate
+            )
             option.restriction = item["restriction"]?.string
             option.actual = item["actual"]?.string.flatMap(AudioQuality.init(rawValue:))
             return option

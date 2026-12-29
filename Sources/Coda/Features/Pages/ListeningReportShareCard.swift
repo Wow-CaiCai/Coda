@@ -197,7 +197,7 @@ struct ListeningReportShareCard: View {
                             .frame(width: 18)
                             .foregroundStyle(.white.opacity(0.7))
                         cover(image(song.track.album.picUrl), size: 34, radius: 7)
-                        VStack(alignment: .leading, spacing: 1) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                             Text(song.track.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                             Text(song.track.artistNames).font(.system(size: 11))
                                 .foregroundStyle(.white.opacity(0.65)).lineLimit(1)

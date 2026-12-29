@@ -37,12 +37,11 @@ struct OfflineLyrics: Codable, Sendable {
         self.savedAt = savedAt
     }
 
-    func isFresh(at now: Date = Date(), activeProviders current: [LyricsSource] = []) -> Bool {
+    func isFresh(at now: Date = Date(), activeProviders current: [LyricsSource]? = nil) -> Bool {
         guard version == Self.currentVersion else { return false }
         guard now.timeIntervalSince(savedAt) < (response == nil ? Self.missLifetime : Self.lifetime) else { return false }
-        if !current.isEmpty, requested == LyricsSource.automatic.rawValue {
-            let known = Set(activeProviders ?? [])
-            if current.contains(where: { !known.contains($0.rawValue) }) { return false }
+        if let current, requested == LyricsSource.automatic.rawValue {
+            if activeProviders != current.map(\.rawValue) { return false }
         }
         return true
     }
@@ -172,21 +171,29 @@ actor OfflineMetadataStore {
         await acquireLyricsSlot()
         defer { releaseLyricsSlot() }
         guard !Task.isCancelled, lyrics(trackID: track.id, scope: scope) == nil else { return }
+        await PluginManager.shared.bootstrap()
+        guard !Task.isCancelled, lyrics(trackID: track.id, scope: scope) == nil else { return }
         let requested = LyricsSource.saved(for: track.id)
+        let activeProviders = await MainActor.run { LyricsSource.autoProviders }
+        let effectiveSource: LyricsSource = await MainActor.run {
+            guard let provider = requested.provider,
+                  !PluginManager.shared.canFetchLyrics(provider: provider) else { return requested }
+            return .automatic
+        }
         await MainActor.run { PlatformCatalogStore.shared.restore(track) }
         let checks = LyricsSourceChecks()
         let selection: LyricsSelection?
         do {
-            selection = try await AlternativeLyricsAPI.resolve(track: track, source: requested,
+            selection = try await AlternativeLyricsAPI.resolve(track: track, source: effectiveSource,
                                                                onChecked: { await checks.record($0, $1) })
         } catch AlternativeLyricsAPI.Failure.noMatch {
+            guard !(effectiveSource == .automatic && activeProviders.isEmpty) else { return }
             selection = nil
         } catch {
             return
         }
         guard !Task.isCancelled else { return }
-        let activeProviders = await MainActor.run { LyricsSource.activeProviders }
-        try? saveLyrics(OfflineLyrics(requested: requested, selection: selection, checks: await checks.values,
+        try? saveLyrics(OfflineLyrics(requested: effectiveSource, selection: selection, checks: await checks.values,
                                       activeProviders: activeProviders),
                         trackID: track.id, scope: scope)
     }
@@ -260,7 +267,7 @@ actor OfflineMetadataStore {
 
     private func fetchArtwork(track: Track) async -> (URL, Data)? {
         guard let original = track.album.picUrl.flatMap(URL.init(string:)),
-              let url = track.album.picUrl?.resizedImageURL(640),
+              let url = track.album.picUrl?.resizedImageURL(800),
               let (data, response) = try? await URLSession.shared.data(from: url.imageSourceURL),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
         return (original, data)

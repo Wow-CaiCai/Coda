@@ -79,6 +79,7 @@ private struct QishuiSceneShelf: View {
                     }
                 }
             }
+            .compatScrollTargetLayout()
             .frame(height: height, alignment: .top)
         } placeholder: {
             EmptyView()

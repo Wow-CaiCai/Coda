@@ -47,6 +47,7 @@ struct CoverCard: View {
                             .font(Theme.Typography.secondary)
                             .lineLimit(1)
                             .foregroundStyle(.secondary)
+                            .detailVibrantSecondary()
                     }
                 }
             }
@@ -65,12 +66,13 @@ struct PlaylistCoverCard: View {
     var cornerRadius: CGFloat = Theme.Radius.cover
     var badge: MusicProvider?
     var badgeLabel: String?
+    var showsPlayCount = true
     var onPlay: (() -> Void)?
 
     var body: some View {
         CoverCardBody(coverURL: playlist.coverURL?.resizedImageURL(384),
                       playlistID: playlist.id, title: playlist.name, subtitle: subtitle,
-                      playCount: playlist.playCount, size: size, cornerRadius: cornerRadius,
+                      playCount: showsPlayCount ? playlist.playCount : 0, size: size, cornerRadius: cornerRadius,
                       reservesTitleSpace: true, badge: badge, badgeLabel: badgeLabel, onPlay: onPlay)
     }
 }
@@ -93,32 +95,57 @@ struct Shelf<Content: View>: View {
     var cardWidth: CGFloat = Theme.Layout.cardSize
     @ViewBuilder var content: (Int) -> Content
     @ScaledMetric(relativeTo: .body) private var textScale: CGFloat = 1
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var shelfWidth: CGFloat = 0
+    #endif
+
+    private var usesCompactCoverWidth: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact && cardWidth == Theme.Layout.cardSize
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
+        #if os(iOS)
+        let compactWidth = usesCompactCoverWidth ? Theme.Layout.compactShelfCardWidth(in: shelfWidth) : nil
+        #else
+        let compactWidth: CGFloat? = nil
+        #endif
+        let effectiveSpacing = usesCompactCoverWidth ? Theme.Layout.compactShelfCardSpacing : spacing
         VStack(alignment: .leading, spacing: Theme.Spacing.component) {
             SectionHeader(title: title, action: seeAll)
                 .padding(.horizontal, Theme.Layout.contentInset)
             HorizontalPagingScrollView(itemCount: itemCount, resetKey: resetKey,
-                                       spacing: spacing, loading: loading) { visibleCount in
-                cards(visibleCount)
+                                       spacing: effectiveSpacing, loading: loading) { visibleCount in
+                cards(visibleCount, spacing: effectiveSpacing)
+                    .environment(\.shelfCardWidth, compactWidth)
             } placeholder: {
-                HorizontalCardLoadingColumn(width: cardWidth, cornerRadius: cornerRadius)
+                HorizontalCardLoadingColumn(width: compactWidth ?? cardWidth,
+                                            cornerRadius: compactWidth != nil ? Theme.Radius.shelfCover : cornerRadius)
             }
             .compatScrollClipDisabled()
         }
+        #if os(iOS)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
+        #endif
     }
 
     @ViewBuilder
-    private func cards(_ visibleCount: Int) -> some View {
+    private func cards(_ visibleCount: Int, spacing: CGFloat) -> some View {
         if let rowHeight {
             LazyHStack(alignment: .top, spacing: spacing) {
                 content(visibleCount)
             }
+            .compatScrollTargetLayout()
             .frame(height: rowHeight + 96 * max(0, textScale - 1))
         } else {
             HStack(alignment: .top, spacing: spacing) {
                 content(visibleCount)
             }
+            .compatScrollTargetLayout()
         }
     }
 }
@@ -139,6 +166,7 @@ struct CardGrid<Content: View>: View {
     var minWidth: CGFloat = Theme.Layout.cardSize
     /// Cover grids keep every column at exactly the shared card size.
     var fixedColumnWidth = true
+    var compactColumns = 2
     @ViewBuilder var content: () -> Content
 
     #if os(iOS)
@@ -150,8 +178,8 @@ struct CardGrid<Content: View>: View {
 
     private var columns: [GridItem] {
         isCompact
-            ? [GridItem(.flexible(), spacing: Theme.Spacing.component, alignment: .top),
-               GridItem(.flexible(), spacing: Theme.Spacing.component, alignment: .top)]
+            ? Array(repeating: GridItem(.flexible(), spacing: Theme.Spacing.component, alignment: .top),
+                    count: max(1, compactColumns))
             : [GridItem(.adaptive(minimum: minWidth, maximum: fixedColumnWidth ? minWidth : minWidth + 40),
                         spacing: Theme.Spacing.component, alignment: .top)]
     }

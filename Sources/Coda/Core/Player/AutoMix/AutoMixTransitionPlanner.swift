@@ -17,6 +17,26 @@ struct AutoMixTransitionPlan: Equatable, Sendable {
     let incomingStartPlaybackRate: Double
     let fadeCurve: AutoMixFadeCurve
     let confidence: Double?
+    /// Pure gapless hand-over (no EQ, no tempo change, no AutoMix banner).
+    var isGapless: Bool = false
+
+    static func gapless(outgoingDuration: TimeInterval) -> AutoMixTransitionPlan {
+        // Wake up the standby AVAudioEngine slightly before the outgoing track's
+        // end to absorb CoreAudio startup latency and trailing encoder silence.
+        let lead: TimeInterval = 0.14
+        let overlap: TimeInterval = 0.08
+        return AutoMixTransitionPlan(
+            kind: .fixed,
+            outgoingStartTime: max(outgoingDuration - lead, 0),
+            duration: overlap,
+            incomingStartTime: 0,
+            outgoingEndPlaybackRate: 1,
+            incomingStartPlaybackRate: 1,
+            fadeCurve: .equalPower,
+            confidence: nil,
+            isGapless: true
+        )
+    }
 }
 
 enum AutoMixTransitionPlanner {

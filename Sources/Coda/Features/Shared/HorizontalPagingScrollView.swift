@@ -77,7 +77,17 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
     var body: some View {
         let visibleCount = paginatesLocally ? window.visibleCount(total: itemCount) : itemCount
         let needsPaging = visibleCount < itemCount || loading.hasMore
-        ScenePreservingScrollView(.horizontal, showsIndicators: false) {
+        let usesContentMarginSnap: Bool = {
+            #if os(iOS)
+            if #available(iOS 17.0, *) { return true }
+            return false
+            #else
+            return false
+            #endif
+        }()
+        ScenePreservingScrollView(.horizontal, showsIndicators: false,
+                                  snapsToItems: usesContentMarginSnap,
+                                  horizontalContentMargin: usesContentMarginSnap ? horizontalInset : nil) {
             HStack(alignment: .top, spacing: 0) {
                 content(visibleCount)
                 if needsPaging {
@@ -102,7 +112,7 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
                     .padding(.leading, spacing)
                 }
             }
-            .padding(.horizontal, horizontalInset)
+            .padding(.horizontal, usesContentMarginSnap ? 0 : horizontalInset)
         }
         .modifier(HorizontalPagingObserver(enabled: needsPaging, coordinateSpace: coordinateSpace, viewport: $viewport))
         .scrollIsolated()
@@ -126,6 +136,21 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
 
 /// Attaches viewport geometry tracking only while a shelf still has local or remote pages left,
 /// avoiding per-frame `onGeometryChange` evaluations during vertical scrolling on static shelves.
+extension View {
+    @ViewBuilder
+    func compatScrollTargetLayout() -> some View {
+        #if os(iOS)
+        if #available(iOS 17.0, *) {
+            self.scrollTargetLayout()
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+}
+
 private struct HorizontalPagingObserver: ViewModifier {
     let enabled: Bool
     let coordinateSpace: UUID

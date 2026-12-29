@@ -242,22 +242,56 @@ actor AutoMixAudioAnalyzer {
     private var cachedFullTrackOrder: [Int] = []
     private var stagedSourceURLs: [Int: URL] = [:]
     private var stagedSourceOrder: [Int] = []
+    private static let processStartDate = Date()
+
     private var model: MLModel?
     private var featureExtractor: BeatNetFeatureExtractor?
     private let stagingDirectory: URL
+    private var hasPreparedStagingDirectory = false
+    private var activeAnalysisCount = 0
 
     init() {
-        stagingDirectory =
-            FileManager.default.temporaryDirectory
-                .appending(
-                    path:
-                        "coda-beat-analysis-\(UUID().uuidString)",
-                    directoryHint: .isDirectory
-                )
-        try? FileManager.default.createDirectory(
-            at: stagingDirectory,
-            withIntermediateDirectories: true
+        stagingDirectory = FileManager.default.temporaryDirectory.appending(
+            path: "coda-beat-analysis-\(UUID().uuidString)",
+            directoryHint: .isDirectory
         )
+    }
+
+    private func ensureStagingDirectory() throws {
+        let fm = FileManager.default
+        if !hasPreparedStagingDirectory {
+            hasPreparedStagingDirectory = true
+            let tempDir = fm.temporaryDirectory
+            if let items = try? fm.contentsOfDirectory(
+                at: tempDir,
+                includingPropertiesForKeys: [.contentModificationDateKey]
+            ) {
+                for url in items where url.lastPathComponent.hasPrefix("coda-beat-analysis")
+                    && url != stagingDirectory {
+                    // Only remove leftovers from prior launches so concurrent analyzer
+                    // instances in this process never delete each other's staging folder.
+                    let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? .distantPast
+                    if modified < Self.processStartDate {
+                        try? fm.removeItem(at: url)
+                    }
+                }
+            }
+        }
+        try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+    }
+
+    /// Releases the CoreML BeatNet model, feature extractor, and staged temp audio
+    /// when AutoMix is disabled and no analysis is currently in flight.
+    func unloadResourcesIfIdle() {
+        guard activeAnalysisCount == 0 else { return }
+        model = nil
+        featureExtractor = nil
+        for url in stagedSourceURLs.values {
+            try? FileManager.default.removeItem(at: url)
+        }
+        stagedSourceURLs.removeAll()
+        stagedSourceOrder.removeAll()
     }
 
     private func loadFeatureExtractor() throws -> BeatNetFeatureExtractor {
@@ -290,6 +324,9 @@ actor AutoMixAudioAnalyzer {
     func analyzeFullTrack(
         _ request: AutoMixAnalysisRequest
     ) async throws -> AutoMixTrackAnalysis {
+        activeAnalysisCount += 1
+        defer { activeAnalysisCount -= 1 }
+
         let duration = max(request.duration, 0)
         if let cached = cachedFullTrackAnalyses[request.songID] {
             cachedFullTrackOrder.removeAll { $0 == request.songID }
@@ -355,22 +392,6 @@ actor AutoMixAudioAnalyzer {
         cachedAnalyses = cachedAnalyses.filter { $0.key.songID != request.songID }
         cachedAnalysisOrder.removeAll { $0.songID == request.songID }
         return analysis
-    }
-
-    func clearCache() {
-        cachedAnalyses.removeAll()
-        cachedAnalysisOrder.removeAll()
-        cachedFullTrackAnalyses.removeAll()
-        cachedFullTrackOrder.removeAll()
-        stagedSourceURLs.removeAll()
-        stagedSourceOrder.removeAll()
-        try? FileManager.default.removeItem(
-            at: stagingDirectory
-        )
-        try? FileManager.default.createDirectory(
-            at: stagingDirectory,
-            withIntermediateDirectories: true
-        )
     }
 
     private func analyze(
@@ -850,10 +871,7 @@ actor AutoMixAudioAnalyzer {
                 .invalidRemoteResponse
         }
 
-        try FileManager.default.createDirectory(
-            at: stagingDirectory,
-            withIntermediateDirectories: true
-        )
+        try ensureStagingDirectory()
         let baseURL = stagingDirectory.appending(
             path:
                 "\(request.songID)-\(UUID().uuidString)",

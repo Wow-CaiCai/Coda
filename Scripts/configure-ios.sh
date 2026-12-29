@@ -16,8 +16,10 @@
 # neither the entitlement nor the CarPlay scene declaration.
 #
 # Usage:
-#   Scripts/configure-ios.sh            # default build, CarPlay off
-#   Scripts/configure-ios.sh --carplay  # CarPlay overlay on
+#   Scripts/configure-ios.sh                  # default build (no restricted entitlements)
+#   Scripts/configure-ios.sh --siri           # enable Siri entitlement (Control Center media suggestions)
+#   Scripts/configure-ios.sh --carplay        # enable CarPlay overlay
+#   Scripts/configure-ios.sh --siri --carplay # enable both Siri and CarPlay
 #
 # Prefer the Makefile wrappers: `make configure` / `make configure-carplay`.
 
@@ -30,83 +32,89 @@ OVERLAY_XCCONFIG="$CONFIG_DIR/CarPlay.local.xcconfig"
 
 BASE_INFOPLIST="$CONFIG_DIR/Info.plist"
 BASE_ENTITLEMENTS="$CONFIG_DIR/CodaIOS.entitlements"
-CARPLAY_INFOPLIST="$GENERATED_DIR/Info-CarPlay.plist"
-CARPLAY_ENTITLEMENTS="$GENERATED_DIR/CodaIOS-CarPlay.entitlements"
+OVERLAY_INFOPLIST="$GENERATED_DIR/Info-Overlay.plist"
+OVERLAY_ENTITLEMENTS="$GENERATED_DIR/CodaIOS-Overlay.entitlements"
 
 PLISTBUDDY=/usr/libexec/PlistBuddy
 CARPLAY=0
+SIRI=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --carplay) CARPLAY=1 ;;
     --no-carplay) CARPLAY=0 ;;
-    -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    --siri) SIRI=1 ;;
+    --no-siri) SIRI=0 ;;
+    -h|--help) sed -n '2,24p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "error: unknown argument '$1'" >&2; exit 2 ;;
   esac
   shift
 done
 
 # The generated overlay is derived from the checked-in base files on every run, so the
-# two never drift apart: edit Config/Info.plist and the CarPlay copy picks the change up
-# at the next `make configure-carplay`.
-generate_carplay_overlay() {
+# two never drift apart: edit Config/Info.plist and the overlay copy picks the change up
+# on the next configure run.
+generate_overlay() {
   mkdir -p "$GENERATED_DIR"
 
-  # --- Info.plist: base + UISupportsCarPlay + the CarPlay template scene ---
-  cp "$BASE_INFOPLIST" "$CARPLAY_INFOPLIST"
+  # --- Info.plist ---
+  cp "$BASE_INFOPLIST" "$OVERLAY_INFOPLIST"
+  if [ "$CARPLAY" -eq 1 ]; then
+    # CarPlaySceneDelegate lives in the app target, so the delegate class name must be
+    # module-qualified; $(PRODUCT_MODULE_NAME) is expanded by the Info.plist preprocessor
+    # at build time.
+    "$PLISTBUDDY" \
+      -c "Add :UISupportsCarPlay bool true" \
+      -c "Add :UIApplicationSceneManifest dict" \
+      -c "Add :UIApplicationSceneManifest:UIApplicationSupportsMultipleScenes bool true" \
+      -c "Add :UIApplicationSceneManifest:UISceneConfigurations dict" \
+      -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication array" \
+      -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0 dict" \
+      -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0:UISceneConfigurationName string CarPlay" \
+      -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0:UISceneClassName string CPTemplateApplicationScene" \
+      -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0:UISceneDelegateClassName string \$(PRODUCT_MODULE_NAME).CarPlaySceneDelegate" \
+      "$OVERLAY_INFOPLIST" >/dev/null
+  fi
 
-  # CarPlaySceneDelegate lives in the app target, so the delegate class name must be
-  # module-qualified; $(PRODUCT_MODULE_NAME) is expanded by the Info.plist preprocessor
-  # at build time.
-  "$PLISTBUDDY" \
-    -c "Add :UISupportsCarPlay bool true" \
-    -c "Add :UIApplicationSceneManifest dict" \
-    -c "Add :UIApplicationSceneManifest:UIApplicationSupportsMultipleScenes bool true" \
-    -c "Add :UIApplicationSceneManifest:UISceneConfigurations dict" \
-    -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication array" \
-    -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0 dict" \
-    -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0:UISceneConfigurationName string CarPlay" \
-    -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0:UISceneClassName string CPTemplateApplicationScene" \
-    -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0:UISceneDelegateClassName string \$(PRODUCT_MODULE_NAME).CarPlaySceneDelegate" \
-    "$CARPLAY_INFOPLIST" >/dev/null
-
-  # --- Entitlements: base + the CarPlay audio entitlement ---
-  cp "$BASE_ENTITLEMENTS" "$CARPLAY_ENTITLEMENTS"
-  "$PLISTBUDDY" \
-    -c "Add :com.apple.developer.carplay-audio bool true" \
-    "$CARPLAY_ENTITLEMENTS" >/dev/null
+  # --- Entitlements ---
+  cp "$BASE_ENTITLEMENTS" "$OVERLAY_ENTITLEMENTS"
+  if [ "$CARPLAY" -eq 1 ]; then
+    "$PLISTBUDDY" \
+      -c "Add :com.apple.developer.carplay-audio bool true" \
+      "$OVERLAY_ENTITLEMENTS" >/dev/null
+  fi
+  if [ "$SIRI" -eq 1 ]; then
+    "$PLISTBUDDY" \
+      -c "Add :com.apple.developer.siri bool true" \
+      "$OVERLAY_ENTITLEMENTS" >/dev/null
+  fi
 
   # --- The xcconfig overlay that repoints the build at both generated files ---
   cat > "$OVERLAY_XCCONFIG" <<'EOF'
-// CarPlay.local.xcconfig — GENERATED by Scripts/configure-ios.sh --carplay.
-// Not tracked by git. Delete it (or run `make configure`) to return to a
-// default, CarPlay-free build.
-CODA_INFOPLIST_FILE = $(CODA_IOS_CONFIG_DIR)/Generated/Info-CarPlay.plist
-CODA_ENTITLEMENTS_FILE = $(CODA_IOS_CONFIG_DIR)/Generated/CodaIOS-CarPlay.entitlements
+// CarPlay.local.xcconfig — GENERATED by Scripts/configure-ios.sh.
+// Not tracked by git. Delete it (or run `Scripts/configure-ios.sh`) to return
+// to a default build without restricted entitlements.
+CODA_INFOPLIST_FILE = $(CODA_IOS_CONFIG_DIR)/Generated/Info-Overlay.plist
+CODA_ENTITLEMENTS_FILE = $(CODA_IOS_CONFIG_DIR)/Generated/CodaIOS-Overlay.entitlements
 EOF
 }
 
-if [ "$CARPLAY" -eq 1 ]; then
-  generate_carplay_overlay
+if [ "$CARPLAY" -eq 1 ] || [ "$SIRI" -eq 1 ]; then
+  generate_overlay
 else
   rm -f "$OVERLAY_XCCONFIG"
   rm -rf "$GENERATED_DIR"
 fi
 
-if [ "$CARPLAY" -eq 1 ]; then
-  cat <<'EOF'
-✅ Configured CodaIOS with CarPlay ENABLED.
-
-Signing this build needs the CarPlay (Audio) capability on your App ID:
-  1. Enable CarPlay (Audio) for the App ID at
-     https://developer.apple.com/account/resources/identifiers/list
-     (requires an approved CarPlay request: https://developer.apple.com/carplay/)
-  2. Regenerate / re-download the provisioning profile
-  3. Build and run on a device, then connect to CarPlay or the CarPlay Simulator
-     (Xcode ▸ Open Developer Tool ▸ Simulator, I/O ▸ External Displays ▸ CarPlay)
-
-Run `make configure` to switch back to a CarPlay-free build.
-EOF
+if [ "$CARPLAY" -eq 1 ] || [ "$SIRI" -eq 1 ]; then
+  echo "✅ Configured CodaIOS overlay: Siri=$( [ "$SIRI" -eq 1 ] && echo ON || echo OFF ), CarPlay=$( [ "$CARPLAY" -eq 1 ] && echo ON || echo OFF )."
+  if [ "$SIRI" -eq 1 ]; then
+    echo "   • Siri: requires an App ID / provisioning profile with Siri enabled (or TrollStore / ldid signing)."
+  fi
+  if [ "$CARPLAY" -eq 1 ]; then
+    echo "   • CarPlay: requires an approved CarPlay (Audio) entitlement on your App ID."
+  fi
+  echo "Run Scripts/configure-ios.sh to switch back to a default build."
 else
-  echo "✅ Configured CodaIOS (default: CarPlay disabled)."
+  echo "✅ Configured CodaIOS (default: Siri & CarPlay entitlements disabled)."
 fi

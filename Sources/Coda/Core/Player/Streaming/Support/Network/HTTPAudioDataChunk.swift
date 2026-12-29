@@ -57,8 +57,13 @@ struct HTTPAudioDataRange {
             return nil
         }
         contentType = type
-        validator = response.value(forHTTPHeaderField: "ETag")
+        let rawValidator = response.value(forHTTPHeaderField: "ETag")
             ?? response.value(forHTTPHeaderField: "Last-Modified")
+        if let rawValidator, rawValidator.hasPrefix("W/") {
+            validator = String(rawValidator.dropFirst(2))
+        } else {
+            validator = rawValidator
+        }
     }
 
     mutating func consume(_ data: Data) -> HTTPAudioDataChunk? {

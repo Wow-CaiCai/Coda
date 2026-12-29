@@ -30,6 +30,16 @@ enum AMLLLyricsAPI {
             let raw = song.reference.pluginData?["qqMid"]?.string ?? song.platformHandle
             return raw.isEmpty ? nil : raw
         }()
+        let appleMusicID: String? = {
+            guard track.provider.rawValue == "applemusic", let song = track.platformSong else { return nil }
+            let raw = song.reference.pluginData?["catalogId"]?.string ?? song.platformHandle
+            return raw.isEmpty ? nil : raw
+        }()
+        let spotifyID: String? = {
+            guard track.provider.rawValue == "spotify", let song = track.platformSong else { return nil }
+            let raw = song.platformHandle
+            return raw.isEmpty ? nil : raw
+        }()
 
         guard let index else {
             // Without the index only a NetEase id can be asked for directly.
@@ -40,10 +50,24 @@ enum AMLLLyricsAPI {
 
         // The track's own id in this database names its recording.
         if let own = index.first(where: { entry in
-            (neteaseID.map(entry.ncmMusicIDs.contains) ?? false) || (qqMid.map(entry.qqMusicIDs.contains) ?? false)
+            if let neteaseID, entry.ncmMusicIDs.contains(neteaseID) { return true }
+            if let qqMid, entry.qqMusicIDs.contains(qqMid) { return true }
+            if let appleMusicID, entry.appleMusicIDs.contains(appleMusicID) { return true }
+            if let spotifyID, entry.spotifyIDs.contains(spotifyID) { return true }
+            return false
         }) {
-            let path = neteaseID.flatMap { own.ncmMusicIDs.contains($0) ? Folder.ncm.rawValue + "/\($0).ttml" : nil }
-                ?? qqMid.map { Folder.qq.rawValue + "/\($0).ttml" } ?? own.path
+            let path: String
+            if let neteaseID, own.ncmMusicIDs.contains(neteaseID) {
+                path = Folder.ncm.rawValue + "/\(neteaseID).ttml"
+            } else if let qqMid, own.qqMusicIDs.contains(qqMid) {
+                path = Folder.qq.rawValue + "/\(qqMid).ttml"
+            } else if let appleMusicID, own.appleMusicIDs.contains(appleMusicID) {
+                path = Folder.appleMusic.rawValue + "/\(appleMusicID).ttml"
+            } else if let spotifyID, own.spotifyIDs.contains(spotifyID) {
+                path = Folder.spotify.rawValue + "/\(spotifyID).ttml"
+            } else {
+                path = own.path
+            }
             if let ttml = try await file(path: path),
                let candidate = candidate(ttml: ttml, id: own.key, track: track, matchedByID: true) {
                 return [candidate]
@@ -257,16 +281,78 @@ actor AMLLLyricsIndex {
         if cached == nil, let disk = readDisk() { cached = disk }
         if let cached, Date().timeIntervalSince(cached.date) < Self.maxAge { return cached.entries }
         if let lastFailure, Date().timeIntervalSince(lastFailure) < Self.retryDelay { return cached?.entries }
-        if loading == nil {
-            loading = Task { await Self.download() }
+        let task: Task<[AMLLLyricsIndexEntry]?, Never>
+        if let existing = loading {
+            task = existing
+        } else {
+            let newTask = Task<[AMLLLyricsIndexEntry]?, Never> {
+                let result = await Self.download()
+                await Self.shared.finishLoading(result: result)
+                return result
+            }
+            loading = newTask
+            task = newTask
         }
-        let downloaded = await loading?.value
+        let fallback = cached?.entries
+        let downloaded = await Self.waitCancelable(task, onCancelValue: fallback)
+        return downloaded ?? cached?.entries
+    }
+
+    private func finishLoading(result: [AMLLLyricsIndexEntry]?) {
         loading = nil
-        guard let downloaded else {
+        if result == nil {
             lastFailure = Date()
-            return cached?.entries
         }
-        return downloaded
+    }
+
+    private static func waitCancelable<T: Sendable>(
+        _ task: Task<T, Never>,
+        onCancelValue: T
+    ) async -> T {
+        let gate = CancelableGate<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.start(continuation)
+                Task {
+                    gate.finish(await task.value)
+                }
+            }
+        } onCancel: {
+            gate.finish(onCancelValue)
+        }
+    }
+
+    private final class CancelableGate<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Never>?
+        private var result: T?
+
+        func start(_ continuation: CheckedContinuation<T, Never>) {
+            let immediate: T?
+            lock.lock()
+            if let result {
+                immediate = result
+            } else {
+                self.continuation = continuation
+                immediate = nil
+            }
+            lock.unlock()
+            if let immediate { continuation.resume(returning: immediate) }
+        }
+
+        func finish(_ value: T) {
+            let continuation: CheckedContinuation<T, Never>?
+            lock.lock()
+            if result == nil {
+                result = value
+                continuation = self.continuation
+                self.continuation = nil
+            } else {
+                continuation = nil
+            }
+            lock.unlock()
+            continuation?.resume(returning: value)
+        }
     }
 
     private func store(_ text: String) -> [AMLLLyricsIndexEntry]? {

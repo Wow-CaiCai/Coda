@@ -12,6 +12,8 @@ final class CustomSourcesPresentation: ObservableObject {
         didSet { if let importError { RunLog.error(.source, "音源导入失败：\(importError)") } }
     }
     @Published var pendingDeletion: CustomSource?
+    @Published var pendingRename: CustomSource?
+    @Published var renameText = ""
 
     /// Every file stays pickable (`.item`): scripts arrive with any extension
     /// or type the providing app gave them, and the store checks the content.
@@ -195,6 +197,12 @@ struct CustomSourcesSection: View {
         }
         .contextMenu {
             Button {
+                presentation.renameText = source.name
+                presentation.pendingRename = source
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Button {
                 Task { await store.reload(source.id) }
             } label: {
                 Label("重新加载", systemImage: "arrow.clockwise")
@@ -220,6 +228,22 @@ struct CustomSourcesSection: View {
                 Label("删除", systemImage: "trash")
             }
         }
+        #if os(iOS)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                presentation.pendingDeletion = source
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                presentation.renameText = source.name
+                presentation.pendingRename = source
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            .tint(.blue)
+        }
+        #endif
     }
 
     /// Green when the script loaded and declared platforms, red when it failed,
@@ -354,6 +378,23 @@ struct CustomSourcesPresenter: ViewModifier {
                 Button("取消", role: .cancel) {}
             } message: { source in
                 Text("将删除「\(source.name)」，之后需要重新导入才能使用。")
+            }
+            .alert("重命名音源", isPresented: Binding(get: { presentation.pendingRename != nil },
+                                                  set: { if !$0 { presentation.pendingRename = nil } }),
+                   presenting: presentation.pendingRename) { source in
+                TextField("音源名称", text: $presentation.renameText)
+                Button("保存") {
+                    let trimmed = presentation.renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        CustomSourceStore.shared.rename(source.id, to: trimmed)
+                        ToastCenter.shared.show(String(localized: "已重命名为「\(String(trimmed.prefix(48)))」"))
+                    }
+                    presentation.pendingRename = nil
+                }
+                .disabled(presentation.renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("取消", role: .cancel) { presentation.pendingRename = nil }
+            } message: { source in
+                Text("为「\(source.name)」输入新的显示名称")
             }
     }
 }

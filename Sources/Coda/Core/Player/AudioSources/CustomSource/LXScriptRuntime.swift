@@ -346,7 +346,17 @@ final class LXScriptRuntime: @unchecked Sendable {
     static func aesEncrypt(data: String, key: String, iv: String, mode: String) -> String? {
         guard let input = Data(base64Encoded: data), let keyData = Data(base64Encoded: key) else { return nil }
         let isCBC = mode.lowercased().contains("cbc")
-        let ivData = isCBC ? (Data(base64Encoded: iv) ?? Data(count: kCCBlockSizeAES128)) : Data()
+        var ivData: Data
+        if isCBC {
+            let decoded = Data(base64Encoded: iv) ?? Data()
+            if decoded.count >= kCCBlockSizeAES128 {
+                ivData = decoded.prefix(kCCBlockSizeAES128)
+            } else {
+                ivData = decoded + Data(count: kCCBlockSizeAES128 - decoded.count)
+            }
+        } else {
+            ivData = Data()
+        }
         var output = Data(count: input.count + kCCBlockSizeAES128)
         let outputCapacity = output.count
         var written = 0
@@ -373,7 +383,7 @@ final class LXScriptRuntime: @unchecked Sendable {
             .replacingOccurrences(of: "-----END PUBLIC KEY-----", with: "")
             .components(separatedBy: .whitespacesAndNewlines).joined()
         guard let input = Data(base64Encoded: data), var der = Data(base64Encoded: body) else { return nil }
-        der = stripSubjectPublicKeyInfo(der)
+        der = PluginCrypto.stripSubjectPublicKeyInfo(der)
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
             kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
@@ -384,20 +394,5 @@ final class LXScriptRuntime: @unchecked Sendable {
         padded.append(input.suffix(blockSize))
         guard let encrypted = SecKeyCreateEncryptedData(key, .rsaEncryptionRaw, padded as CFData, nil) else { return nil }
         return (encrypted as Data).base64EncodedString()
-    }
-
-    /// SecKey wants PKCS#1; PEM public keys are usually X.509 SubjectPublicKeyInfo.
-    private static func stripSubjectPublicKeyInfo(_ der: Data) -> Data {
-        let bytes = [UInt8](der)
-        // The SPKI header for RSA ends with the BIT STRING tag 0x03, length, 0x00.
-        let rsaOID: [UInt8] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
-        guard let oidRange = bytes.firstRange(of: rsaOID) else { return der }
-        var index = oidRange.upperBound
-        while index < bytes.count, bytes[index] != 0x03 { index += 1 }
-        guard index + 1 < bytes.count else { return der }
-        index += 1
-        if bytes[index] & 0x80 != 0 { index += Int(bytes[index] & 0x7f) }
-        index += 2 // length byte and the unused-bits byte
-        return index < bytes.count ? Data(bytes[index...]) : der
     }
 }

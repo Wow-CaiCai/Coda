@@ -83,6 +83,20 @@ final class PlaybackClock: ObservableObject {
     @Published var progress: TimeInterval = 0
 }
 
+/// Isolated volume level so dragging or trackpad-scrolling volume only
+/// invalidates the volume slider leaf instead of every `PlayerService` observer.
+@MainActor
+final class PlayerVolumeState: ObservableObject {
+    @Published var level: Float = 1
+}
+
+/// Isolated streaming cache download progress (0...1) so chunk updates only
+/// invalidate the scrubber rail instead of the entire player tree.
+@MainActor
+final class StreamingCacheProgressState: ObservableObject {
+    @Published var progress: Double?
+}
+
 /// A running AutoMix hand-over, for the quality badge (MeloX's 混音中 pill).
 /// Isolated like `PlaybackClock`: the engine reports progress about every
 /// 80 ms, and only whole-percent changes are published, so the transition
@@ -165,7 +179,6 @@ final class PlayerService: ObservableObject {
             || (isPlaying && (trackResolution?.generation == resolveGeneration || isBuffering))
     }
     @Published private var trackResolution: (generation: Int, task: Task<Void, Never>)?
-    private var qishuiPrefetch: (trackID: String, quality: AudioQuality, task: Task<Void, Never>)?
     @Published private(set) var isPlaying = false {
         didSet {
             if oldValue != isPlaying {
@@ -187,6 +200,18 @@ final class PlayerService: ObservableObject {
     /// Keep the last resolved badge while the next stream is being resolved.
     @Published private(set) var audioQualityBadgeState: AudioQualityBadgeState?
     @Published private(set) var servedQishuiQualityOption: AudioQualityOption?
+    /// Non-nil when the active track is playing from a local download or audio cache file.
+    @Published private(set) var localAudioPlaybackKind: LocalAudioPlaybackKind?
+    /// Live streaming cache progress (0...1) for the current track while downloading to cache.
+    /// Stored on `cacheProgress` so chunk updates do not invalidate `PlayerService` observers.
+    var currentTrackCacheProgress: Double? {
+        get { cacheProgress.progress }
+        set {
+            if cacheProgress.progress != newValue {
+                cacheProgress.progress = newValue
+            }
+        }
+    }
     @Published private(set) var servedQuality: String? {
         didSet {
             // A third-party stream keeps its "external source" badge; the
@@ -198,10 +223,14 @@ final class PlayerService: ObservableObject {
     }
     @Published private(set) var isSwitchingAudioQuality = false
     private var isReplacingQualityStream = false
+    /// Per-track quality explicitly picked for the active song without modifying
+    /// global settings (e.g. from the Now Playing quality capsule), so playback
+    /// retries or interruption recoveries do not silently revert to a cached higher tier.
+    private var trackQualityOverride: (trackID: Int, quality: AudioQuality)?
     /// The quality title of the third-party stream, with its bitrate.
     @Published private(set) var externalQualityTitle: String?
     /// Bits per second the third-party source reported, kept with its cached copy.
-    private var externalBitrate: Int?
+    private(set) var externalBitrate: Int?
     @Published private(set) var externalSource: String? {
         didSet {
             if externalSource == nil { externalQualityTitle = nil; externalBitrate = nil }
@@ -214,6 +243,8 @@ final class PlayerService: ObservableObject {
     }
     @Published private(set) var isTrial = false
     let clock = PlaybackClock()
+    let volumeState = PlayerVolumeState()
+    let cacheProgress = StreamingCacheProgressState()
     let lyricsCursor = LyricsCursor()
     let sleepTimer = SleepTimer()
     /// Passthrough to the clock so existing `progress` reads/writes keep working.
@@ -237,11 +268,47 @@ final class PlayerService: ObservableObject {
         guard (order == .shuffled) != shuffleEnabled else { return }
         toggleShuffle()
     }
-    @Published var volume: Float = 1 {
-        didSet {
-            engine.volume = volume
-            UserDefaults.standard.set(volume, forKey: "player.volume")
+    private var volumePersistTask: Task<Void, Never>?
+    private var hasPendingVolumePersist = false
+
+    var volume: Float {
+        get { volumeState.level }
+        set { setVolume(newValue, persist: true) }
+    }
+
+    /// Updates output volume immediately without firing `PlayerService.objectWillChange`.
+    /// Pass `persist: false` during high-frequency drags/trackpad scrolls to avoid
+    /// hammering `UserDefaults` on the main thread; persistence is debounced automatically.
+    func setVolume(_ value: Float, persist: Bool = true) {
+        let clamped = value.isFinite ? min(1, max(0, value)) : volumeState.level
+        let changed = abs(clamped - volumeState.level) > 0.0001
+            || (clamped == 0 && volumeState.level != 0)
+            || (clamped == 1 && volumeState.level != 1)
+        if changed {
+            volumeState.level = clamped
+            engine.volume = clamped
         }
+        if persist {
+            volumePersistTask?.cancel()
+            volumePersistTask = nil
+            hasPendingVolumePersist = false
+            UserDefaults.standard.set(clamped, forKey: "player.volume")
+        } else if changed {
+            hasPendingVolumePersist = true
+            volumePersistTask?.cancel()
+            volumePersistTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                self?.flushPendingVolumePersistence()
+            }
+        }
+    }
+
+    func flushPendingVolumePersistence() {
+        volumePersistTask?.cancel()
+        volumePersistTask = nil
+        guard hasPendingVolumePersist else { return }
+        hasPendingVolumePersist = false
+        UserDefaults.standard.set(volumeState.level, forKey: "player.volume")
     }
 
     @Published private(set) var isFMMode = false
@@ -262,6 +329,8 @@ final class PlayerService: ObservableObject {
     private var lyricsRevision: UInt = 0
     private var lyricsHaveWordTiming = false
     private var lyricsSettingsObservation: AnyCancellable?
+    private var lyricsSourcePreferencesObservation: AnyCancellable?
+    private var pluginLyricProvidersObservation: AnyCancellable?
     @Published private(set) var lyricsLoadFailed = false
     @Published private(set) var lyricsSource: LyricsSource = .automatic
     @Published private(set) var resolvedLyricsSource: LyricsSource?
@@ -314,9 +383,44 @@ final class PlayerService: ObservableObject {
 
     /// Live playback position straight from the player, for smooth per-frame
     /// karaoke highlighting (the published `progress` is intentionally coarse).
+    /// When real-time vocal separation is actively rendering, compensates for
+    /// hardware/Bluetooth output latency so word-by-word lyrics stay tightly aligned.
     var livePlaybackTime: TimeInterval {
         if let pendingSeek, engine.itemID == pendingSeek.itemID { return pendingSeek.target }
-        return engine.currentPlaybackTime ?? progress
+        let raw = engine.currentPlaybackTime ?? progress
+        if engine.isVocalSeparationActivelyRendering {
+            return max(0, raw - AudioOutputLatency.currentSeconds())
+        }
+        return raw
+    }
+
+    // MARK: - Vocal Separation Bridge
+
+    /// Complete local audio file URL for the current track (downloaded, cached, or local import),
+    /// or `nil` while still streaming.
+    var currentCompleteLocalAudioURL: URL? {
+        if let url = currentAudioURL, url.isFileURL { return url }
+        return streamCache?.completedFileURL
+    }
+
+    /// True while the current track is actively streaming into the local audio cache.
+    var isCurrentTrackCachingToDisk: Bool {
+        streamCache != nil && streamCache?.completedFileURL == nil
+    }
+
+    var activeOutputSampleRate: Double { engine.outputSampleRate }
+    var activePlayedFrames: Int64 { engine.currentPlayedFrames }
+
+    func attachVocalRingBuffer(_ pointer: OpaquePointer?) {
+        engine.attachVocalRingBuffer(pointer)
+    }
+
+    func detachVocalRingBuffer() {
+        engine.attachVocalRingBuffer(nil)
+    }
+
+    func cancelAutoMixForVocalSeparation() {
+        cancelAutoMix()
     }
     private var pendingSeek: (target: TimeInterval, itemID: UUID)?
     private var seekCompletion: (@MainActor () -> Void)?
@@ -337,6 +441,8 @@ final class PlayerService: ObservableObject {
     @Published private(set) var currentExternalSourceID: AudioSourceID?
     /// The custom source the user picked for the current song, if any.
     @Published private(set) var pinnedSource: PinnedPlaybackSource?
+    /// Official tiers explicitly refused or downgraded for a specific track and source.
+    @Published private(set) var unpermittedOfficialQualities: [String: Set<AudioQuality>] = [:]
     /// Where the stream being loaded came from, for the song cache to record.
     private var streamOrigin = AudioCacheOrigin()
     /// The resolve generation that already spent its one reload after a
@@ -384,7 +490,9 @@ final class PlayerService: ObservableObject {
     // MARK: - Queue prefetch (song cache)
 
     /// Fills the cache with the next few songs while the network is free.
-    private let queuePrefetcher = QueuePrefetcher()
+    private let queuePrefetcher = QueuePrefetcher(
+        isTrackDownloaded: { DownloadManager.shared.isDownloaded(track: $0) }
+    )
     private var prefetchObservations: Set<AnyCancellable> = []
     private var prefetchUpdateScheduled = false
 
@@ -407,12 +515,14 @@ final class PlayerService: ObservableObject {
         // The iPad uses the system volume control; avoid a second persisted
         // gain underneath it. Other layouts retain their in-app volume control.
         #if os(iOS)
-        volume = UIDevice.current.userInterfaceIdiom == .pad
+        let initialVolume: Float = UIDevice.current.userInterfaceIdiom == .pad
             ? 1 : (UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8)
         #else
-        volume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
+        let initialVolume: Float = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
         #endif
-        engine.volume = volume
+        let clampedInitialVolume = initialVolume.isFinite ? min(1, max(0, initialVolume)) : 0.8
+        volumeState.level = clampedInitialVolume
+        engine.volume = clampedInitialVolume
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
 
@@ -421,7 +531,9 @@ final class PlayerService: ObservableObject {
             try setSessionCategory(mixing: sessionMixesWithOthers)
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
+            #if DEBUG
             print("Failed to activate audio session: \(error)")
+            #endif
         }
         // @Published delivers before the setting is stored; apply afterwards.
         mixSettingObservation = SettingsManager.shared.$mixWithOtherApps
@@ -430,23 +542,26 @@ final class PlayerService: ObservableObject {
             }
 
         // Resume after interruptions (phone calls, WeChat voice messages, …).
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
         ) { [weak self] note in
             MainActor.assumeIsolated {
                 self?.handleAudioInterruption(note)
             }
-        }
-        // Pause when the output route disappears (headphones unplugged).
-        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+        })
+        // Flush playback reporters before termination.
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let position = self.engine.currentPlaybackTime ?? self.progress
                 for reporter in self.platformReporters { reporter.flush(position: position) }
             }
-        }
-        NotificationCenter.default.addObserver(
+        })
+        // Pause when the output route disappears (headphones unplugged).
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
         ) { [weak self] note in
@@ -454,32 +569,49 @@ final class PlayerService: ObservableObject {
                 guard let self,
                       let reasonValue = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
-                let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
-                PlaybackDiagnostics.note("route change reason=\(reasonValue) outputs=\(outputs) playing=\(self.isPlaying)")
-                guard reason == .oldDeviceUnavailable, self.isPlaying else { return }
+                let playingNow = self.isPlaying
+                DispatchQueue.global(qos: .utility).async {
+                    let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
+                    PlaybackDiagnostics.note("route change reason=\(reasonValue) outputs=\(outputs) playing=\(playingNow)")
+                }
+                AudioOutputLatency.refreshAsync()
+                guard reason == .oldDeviceUnavailable, playingNow else { return }
                 self.pause()
             }
-        }
+        })
         // The media server restarted: every audio object is gone, ours too.
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: AVAudioSession.mediaServicesWereResetNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleMediaServicesReset() }
-        }
+        })
         for (name, label) in [(UIApplication.didEnterBackgroundNotification, "background"),
                               (UIApplication.willEnterForegroundNotification, "foreground")] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            notificationObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     PlaybackDiagnostics.note("app \(label) playing=\(self.isPlaying) engine=\(self.engine.state) "
                         + "resolving=\(self.trackResolution != nil) at=\(Int(self.progress))")
                 }
-            }
+            })
         }
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.resumeAfterInterruptionOnForegroundIfNeeded()
+            }
+        })
         #endif
 
         startClockSampling()
+        AudioOutputLatency.refreshAsync()
+        SingModeController.shared.bind(playerService: self)
+        Task.detached(priority: .utility) {
+            VocalStemCache.pruneCache()
+        }
 
         lyricsSettingsObservation = SettingsManager.shared.$verbatimLyrics
             .removeDuplicates().dropFirst().sink { [weak self] enabled in
@@ -489,6 +621,49 @@ final class PlayerService: ObservableObject {
                 // the setting is stored, so use its incoming value explicitly.
                 self.updateLyricsCursor(at: self.livePlaybackTime, wordByWord: enabled)
                 self.lyricsCursor.seekRevision &+= 1
+            }
+
+        lyricsSourcePreferencesObservation = Publishers.Merge(
+            SettingsManager.shared.$lyricsSourceOrder.dropFirst().map { _ in () },
+            SettingsManager.shared.$disabledLyricsSources.dropFirst().map { _ in () }
+        )
+        .debounce(for: .milliseconds(250), scheduler: RunLoop.main)
+        .sink { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let track = self.currentTrack,
+                      self.lyricsSource == .automatic, !self.usesOfflineQueue else { return }
+                self.lyricsLoad?.task.cancel()
+                self.lyricsLoad = nil
+                self.lyricsSourcesWithoutLyrics = []
+                let generation = self.resolveGeneration
+                await self.loadLyrics(for: track, generation: generation)
+            }
+        }
+
+        pluginLyricProvidersObservation = PluginManager.shared.$lyricProviders
+            .removeDuplicates()
+            .dropFirst()
+            .debounce(for: .milliseconds(250), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, PluginManager.shared.isBootstrapped,
+                          let track = self.currentTrack, !self.usesOfflineQueue else { return }
+                    if self.lyricsSource == .automatic {
+                        self.lyricsLoad?.task.cancel()
+                        self.lyricsLoad = nil
+                        self.lyricsSourcesWithoutLyrics = []
+                        let generation = self.resolveGeneration
+                        await self.loadLyrics(for: track, generation: generation)
+                    } else if self.lyrics == nil,
+                              let provider = self.lyricsSource.provider,
+                              PluginManager.shared.canFetchLyrics(provider: provider) {
+                        self.lyricsLoad?.task.cancel()
+                        self.lyricsLoad = nil
+                        self.lyricsSourcesWithoutLyrics.remove(self.lyricsSource)
+                        let generation = self.resolveGeneration
+                        await self.loadLyrics(for: track, generation: generation)
+                    }
+                }
             }
 
         NowPlayingManager.shared.attach(to: self)
@@ -509,6 +684,14 @@ final class PlayerService: ObservableObject {
         Task { await loadCurrentLyricsIfNeeded() }
     }
 
+    #if os(iOS)
+    deinit {
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+    #endif
+
     /// Set while the user drags the seek bar so the time observer doesn't fight the thumb.
     var isScrubbing = false
 
@@ -527,8 +710,10 @@ final class PlayerService: ObservableObject {
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
+    private var resumeOnForegroundAfterInterruption = false
     private var sessionMixesWithOthers = SettingsManager.shared.mixWithOtherApps
     private var mixSettingObservation: AnyCancellable?
+    private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
 
     /// The long-form policy and `mixWithOthers` cannot be combined.
     private func setSessionCategory(mixing: Bool) throws {
@@ -556,6 +741,7 @@ final class PlayerService: ObservableObject {
         guard resumes else { return }
         engine.play()
         isPlaying = engine.state == .playing || engine.state == .loading
+        progress = livePlaybackTime
         NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
     }
 
@@ -565,7 +751,7 @@ final class PlayerService: ObservableObject {
         try? setSessionCategory(mixing: sessionMixesWithOthers)
         try? AVAudioSession.sharedInstance().setActive(true)
         guard isPlaying, let track = currentTrack else { return }
-        startPlaying(track, resumeAt: progress)
+        startPlaying(track, resumeAt: livePlaybackTime)
     }
 
     private func handleAudioInterruption(_ note: Notification) {
@@ -590,11 +776,13 @@ final class PlayerService: ObservableObject {
             }
         case .began:
             wasPlayingBeforeInterruption = isPlaying
+            resumeOnForegroundAfterInterruption = isPlaying
             if isPlaying {
                 // Freeze decoding too, so resume can restart the hardware after
                 // the system releases our audio session.
                 engine.pause()
                 isPlaying = false
+                progress = livePlaybackTime
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
                 persistState()
             }
@@ -604,11 +792,43 @@ final class PlayerService: ObservableObject {
             let shouldResume = wasPlayingBeforeInterruption && options.contains(.shouldResume)
             wasPlayingBeforeInterruption = false
             guard shouldResume else { return }
-            engine.play()
-            isPlaying = engine.state == .playing || engine.state == .loading
-            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+            resumeOnForegroundAfterInterruption = false
+            resumeAfterInterruption()
         @unknown default:
             break
+        }
+    }
+
+    /// Many third-party apps (e.g. short-video / social apps) interrupt playback
+    /// without notifying `.shouldResume` on deactivation. When the user returns to
+    /// Coda and nothing else is playing audio, resume automatically; if another app
+    /// or the system still holds audio, inform the user that playback stays paused.
+    private func resumeAfterInterruptionOnForegroundIfNeeded() {
+        guard resumeOnForegroundAfterInterruption else { return }
+        resumeOnForegroundAfterInterruption = false
+        guard !isPlaying, currentTrack != nil else { return }
+        if AVAudioSession.sharedInstance().isOtherAudioPlaying {
+            ToastCenter.shared.show(String(localized: "音频被其他软件或系统打断，已暂停播放"))
+            return
+        }
+        wasPlayingBeforeInterruption = false
+        PlaybackDiagnostics.note("resuming on foreground after interruption at=\(Int(progress))")
+        resumeAfterInterruption(notifyIfBlocked: true)
+    }
+
+    private func resumeAfterInterruption(notifyIfBlocked: Bool = false) {
+        if engine.hasCurrentItem {
+            engine.play()
+            isPlaying = engine.state == .playing || engine.state == .loading
+            if isPlaying {
+                scrobbleStartIfNeeded()
+            } else if notifyIfBlocked {
+                ToastCenter.shared.show(String(localized: "音频被其他软件或系统打断，已暂停播放"))
+            }
+            progress = livePlaybackTime
+            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+        } else if let track = currentTrack {
+            startPlaying(track, resumeAt: progress)
         }
     }
     #endif
@@ -637,6 +857,16 @@ final class PlayerService: ObservableObject {
         }
         startPlaying(activeQueue[currentIndex])
         qishuiContinuation.reset()
+    }
+
+    func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
+        guard !tracks.isEmpty else { return }
+        if !shuffleEnabled {
+            shuffleEnabled = true
+            RunLog.info(.playback, "随机播放：开")
+        }
+        let startTrack = tracks.randomElement() ?? tracks[0]
+        play(tracks: tracks, source: source, startAt: startTrack, context: context)
     }
 
     func playQishuiScene(_ scene: QishuiListeningScene) {
@@ -691,6 +921,10 @@ final class PlayerService: ObservableObject {
     }
 
     func togglePlayPause() {
+        #if os(iOS)
+        wasPlayingBeforeInterruption = false
+        resumeOnForegroundAfterInterruption = false
+        #endif
         RunLog.info(.playback, isPlaying ? "点击暂停" : "点击播放 \(currentTrack.map(PlaybackDiagnostics.name) ?? "（无歌曲）")")
         if isLoadingQishuiFeed || fmLoadID != nil {
             pause()
@@ -705,21 +939,24 @@ final class PlayerService: ObservableObject {
             pause()
             return
         } else if !engine.hasCurrentItem {
-            zzTrace("toggle restart resumeAt=\(progress)")
             // Restored session: re-resolve the source.
             startPlaying(track, resumeAt: progress)
             return
         } else {
             engine.play()
-            zzTrace("toggle engine.play state=\(engine.state) t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
             isPlaying = engine.state == .playing || engine.state == .loading
             if isPlaying { scrobbleStartIfNeeded() }
         }
+        progress = livePlaybackTime
         NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
     }
 
     func pause() {
-        if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
+        #if os(iOS)
+        wasPlayingBeforeInterruption = false
+        resumeOnForegroundAfterInterruption = false
+        #endif
+        if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(livePlaybackTime))") }
         fmLoadID = nil
         cancelQishuiFeedLoad()
         if let resolution = trackResolution, resolution.generation == resolveGeneration {
@@ -732,8 +969,9 @@ final class PlayerService: ObservableObject {
         engine.pause()
         isPlaying = false
         AudioSpectrum.shared.reset()
+        progress = livePlaybackTime
         NowPlayingManager.shared.updateElapsed(progress, rate: 0)
-        persistState()
+        persistPositionCheckpoint()
     }
 
     func next() {
@@ -747,7 +985,11 @@ final class PlayerService: ObservableObject {
             queueCount: activeQueue.count, currentIndex: currentIndex,
             isFM: isFMMode, repeatMode: repeatMode) else { return }
         currentIndex = idx
-        startPlaying(activeQueue[idx])
+        if isPlaying {
+            startPlaying(activeQueue[idx])
+        } else {
+            selectPausedTrack(activeQueue[idx])
+        }
     }
 
     /// Recomputes the current lyric line, publishing only on a change.
@@ -788,7 +1030,6 @@ final class PlayerService: ObservableObject {
         progress = seconds
         updateLyricsCursor(at: seconds)
         if force || drift > 0.12 {
-            zzTrace("lyricsResync t=\(seconds) drift=\(drift) force=\(force)")
             lyricsCursor.seekRevision &+= 1
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
@@ -804,12 +1045,11 @@ final class PlayerService: ObservableObject {
         localHistory.discontinuity()
         for reporter in platformReporters { reporter.willSeek(position: engine.currentPlaybackTime ?? progress) }
         let target = min(max(0, seconds), duration > 0 ? duration : max(0, seconds))
-        zzTrace("seek target=\(target) item=\(engine.itemID != nil) state=\(engine.state) progress=\(progress)")
         progress = target
         guard let itemID = engine.itemID else {
             updateLyricsCursor(at: target)
             lyricsCursor.seekRevision &+= 1
-            persistState()
+            persistPositionCheckpoint()
             completion?()
             return
         }
@@ -817,25 +1057,53 @@ final class PlayerService: ObservableObject {
         cancelAutoMix()
         pendingSeek = (target, itemID)
         seekCompletion = completion
+        SingModeController.shared.handleSeekStarted()
         engine.seek(to: target)
         updateLyricsCursor(at: target)
         lyricsCursor.seekRevision &+= 1
         NowPlayingManager.shared.updateElapsed(target, rate: 0)
-        persistState()
+        persistPositionCheckpoint()
     }
 
     /// Resolve first while the old stream keeps playing. Only swap after a
     /// usable URL arrives; the queue, lyrics and current play/pause state stay put.
-    func switchAudioQuality(to quality: AudioQuality?, alwaysHighest: Bool) async {
-        await switchStream(to: quality, alwaysHighest: alwaysHighest, choice: nil)
+    /// Pass `persistPreference: false` when switching quality for the current track
+    /// only (e.g. from the Now Playing quality capsule) so global Wi-Fi/cellular
+    /// quality preferences in Settings are not overwritten.
+    func switchAudioQuality(to quality: AudioQuality?, alwaysHighest: Bool, persistPreference: Bool = true) async {
+        await switchStream(to: quality, alwaysHighest: alwaysHighest, choice: nil, persistPreference: persistPreference)
     }
 
     /// Plays the current song from one source the user picked, without
     /// touching the quality preference.
-    func switchSource(to choice: PlaybackSourceChoice) async {
+    func switchSource(
+        to choice: PlaybackSourceChoice,
+        prefetchedStream: AudioSourceStream? = nil,
+        prefetchedOfficial: SongURLData? = nil
+    ) async {
         switch choice {
         case .downloaded, .cached: await switchToLocalCopy(choice)
-        default: await switchStream(to: nil, alwaysHighest: true, choice: choice)
+        default:
+            await switchStream(
+                to: nil, alwaysHighest: true, choice: choice,
+                prefetchedStream: prefetchedStream, prefetchedOfficial: prefetchedOfficial
+            )
+        }
+    }
+
+    func isOfficialQualityUnpermitted(_ quality: AudioQuality, for trackID: Int, sourceID: AudioSourceID?) -> Bool {
+        unpermittedOfficialQualities[officialQualityCapKey(trackID: trackID, sourceID: sourceID)]?.contains(quality) == true
+    }
+
+    private func officialQualityCapKey(trackID: Int, sourceID: AudioSourceID?) -> String {
+        "\(offlineAccountScope ?? "anon"):\(trackID):\(sourceID?.rawValue ?? "own")"
+    }
+
+    func recordOfficialQualityUnpermitted(_ quality: AudioQuality, for trackID: Int, sourceID: AudioSourceID?) {
+        let key = officialQualityCapKey(trackID: trackID, sourceID: sourceID)
+        var set = unpermittedOfficialQualities[key] ?? []
+        if set.insert(quality).inserted {
+            unpermittedOfficialQualities[key] = set
         }
     }
 
@@ -844,7 +1112,7 @@ final class PlayerService: ObservableObject {
     /// ordinary failure path, which loads the song again without local copies.
     private func switchToLocalCopy(_ choice: PlaybackSourceChoice) async {
         guard !isSwitchingAudioQuality, let track = currentTrack else { return }
-        var generation = resolveGeneration
+        let generation = resolveGeneration
         isSwitchingAudioQuality = true
         defer { isSwitchingAudioQuality = false }
         var offlineLease: OfflinePlaybackLease?
@@ -853,7 +1121,7 @@ final class PlayerService: ObservableObject {
         case .downloaded(let id):
             offlineLease = try? await OfflineStore.shared.acquire(id: id)
         case .cached:
-            if let entry = try? await AudioCache.shared.fallbackEntry(for: track.id) {
+            if let entry = try? await AudioCache.shared.fallbackEntry(for: track) {
                 cached = (entry, await AudioCache.shared.retain(entry))
             }
         default:
@@ -868,6 +1136,75 @@ final class PlayerService: ObservableObject {
             }
             return
         }
+        let reported = offlineLease?.descriptor.identity.quality ?? cached?.entry.metadata.servedQuality
+        await installLocalPlaybackCopy(
+            url: url,
+            reported: reported,
+            fallbackQuality: nil,
+            offlineLease: offlineLease,
+            cached: cached,
+            for: track,
+            generation: generation
+        )
+    }
+
+    /// Moves the current song onto a specific locally downloaded or cached quality
+    /// copy without touching global quality preferences. Returns true if switched.
+    private func switchToLocalQualityIfAvailable(_ quality: AudioQuality, for track: Track) async -> Bool {
+        var offlineLease: OfflinePlaybackLease?
+        var cached: (entry: AudioCacheEntry, lease: UUID)?
+        for candidateID in DownloadManager.shared.matchingOfflineTrackIDs(for: track) {
+            if let lease = try? await OfflineStore.shared.acquire(
+                accountScope: DownloadManager.scope,
+                trackID: candidateID,
+                preferredQuality: quality.rawValue,
+                accepts: { $0 == quality.rawValue }
+            ) {
+                offlineLease = lease
+                break
+            }
+        }
+        if offlineLease == nil, SettingsManager.shared.enableAudioCache,
+           let entry = try? await AudioCache.shared.entry(for: track, quality: quality),
+           (entry.metadata.servedQuality ?? entry.metadata.requestedQuality) == quality.rawValue {
+            cached = (entry, await AudioCache.shared.retain(entry))
+        }
+        guard let url = offlineLease?.url ?? cached?.entry.fileURL else { return false }
+        let generation = resolveGeneration
+        guard currentTrack?.id == track.id else {
+            if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+            if let cached { releaseAudioCacheLease(cached.lease) }
+            return true
+        }
+        let reported = offlineLease?.descriptor.identity.quality ?? cached?.entry.metadata.servedQuality
+        await installLocalPlaybackCopy(
+            url: url,
+            reported: reported,
+            fallbackQuality: quality,
+            offlineLease: offlineLease,
+            cached: cached,
+            for: track,
+            generation: generation
+        )
+        return true
+    }
+
+    private func installLocalPlaybackCopy(
+        url: URL,
+        reported: String?,
+        fallbackQuality: AudioQuality?,
+        offlineLease: OfflinePlaybackLease?,
+        cached: (entry: AudioCacheEntry, lease: UUID)?,
+        for track: Track,
+        generation initialGeneration: Int
+    ) async {
+        var generation = initialGeneration
+        let verifiedLevel = await AudioQualityCheck.localLevelAsync(url: url, reported: reported)
+        guard generation == resolveGeneration, currentTrack?.id == track.id else {
+            if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+            if let cached { releaseAudioCacheLease(cached.lease) }
+            return
+        }
         // The load still in flight is superseded by the chosen file.
         if !engine.hasCurrentItem || isBuffering {
             resolveGeneration &+= 1
@@ -875,19 +1212,17 @@ final class PlayerService: ObservableObject {
         }
         let position = livePlaybackTime
         progress = position
-        pinnedSource = nil
-        currentExternalSourceID = nil
         servedQishuiQualityOption = nil
         isTrial = false
-        let reported = offlineLease?.descriptor.identity.quality ?? cached?.entry.metadata.servedQuality
-        servedQuality = AudioQualityCheck.localLevel(url: url, reported: reported)
-        if let cached, case .external(let name) = cached.entry.metadata.source {
-            externalSource = name
-            externalQualityTitle = cachedQualityTitle(cached.entry, track: track)
-            externalBitrate = cached.entry.metadata.servedBitrate
-            reportingBitrate = externalBitrate.map { $0 / 1000 }
+        servedQuality = verifiedLevel
+        if let cached {
+            applyCachedSourceMetadata(cached.entry, for: track)
         } else {
+            pinnedSource = nil
+            currentExternalSourceID = nil
             externalSource = nil
+            externalQualityTitle = nil
+            externalBitrate = nil
             reportingBitrate = nil
         }
         AudioSpectrum.shared.beginPreparing()
@@ -896,46 +1231,71 @@ final class PlayerService: ObservableObject {
                                                 cacheLease: cached?.lease, offlineLease: offlineLease,
                                                 resumeAt: position)
         guard generation == resolveGeneration, currentTrack?.id == track.id, case .loaded = loaded else { return }
+        if let resolved = servedQuality.flatMap(AudioQuality.init(rawValue:)) ?? fallbackQuality {
+            trackQualityOverride = (track.id, resolved)
+        }
         scheduleLyricsResync()
         persistState()
-        let quality = servedQuality.flatMap(AudioQuality.init(rawValue:))
-            .map { AudioQualityOption.unifiedTitle(quality: $0) } ?? String(localized: "未知音质")
+        let qualityName = servedQuality.flatMap(AudioQuality.init(rawValue:))
+            .map { AudioQualityOption.unifiedTitle(quality: $0) }
+            ?? fallbackQuality?.displayName
+            ?? String(localized: "未知音质")
         ToastCenter.shared.show(offlineLease != nil
-            ? String(localized: "已切换到已下载的文件（\(quality)）")
-            : String(localized: "已切换到已缓存的文件（\(quality)）"))
+            ? String(localized: "已切换到已下载的文件（\(qualityName)）")
+            : String(localized: "已切换到已缓存的文件（\(qualityName)）"))
     }
 
     /// The source and tier a switch asks, when it is not the platform's own
     /// stream: a chosen platform, or the source serving a gray track.
-    private func replacementTarget(_ choice: PlaybackSourceChoice?) -> (AudioSourceID, AudioQuality)? {
+    private func replacementTarget(_ choice: PlaybackSourceChoice?, quality: AudioQuality? = nil) -> (AudioSourceID, AudioQuality)? {
         let settings = SettingsManager.shared
         switch choice {
         case .platform(let id, let quality)?: return (id, quality)
         case nil:
             guard let id = currentExternalSourceID ?? (settings.playbackSourceMode == .custom ? .custom : nil) else { return nil }
-            return (id, settings.preferredPlaybackQuality)
+            return (id, quality ?? settings.preferredPlaybackQuality)
         default: return nil
         }
     }
 
-    private func switchStream(to quality: AudioQuality?, alwaysHighest: Bool, choice: PlaybackSourceChoice?) async {
+    private func switchStream(to quality: AudioQuality?, alwaysHighest: Bool, choice: PlaybackSourceChoice?,
+                              persistPreference: Bool = true,
+                              prefetchedStream: AudioSourceStream? = nil,
+                              prefetchedOfficial: SongURLData? = nil) async {
         guard !isSwitchingAudioQuality else { return }
         let settings = SettingsManager.shared
-        if choice == nil {
+        if choice == nil, persistPreference {
             settings.alwaysHighestAudioQuality = alwaysHighest
             if let quality { settings.audioQuality = quality }
+            trackQualityOverride = nil
         }
         guard let track = currentTrack else { return }
+        if choice == nil, !persistPreference, let quality {
+            isSwitchingAudioQuality = true
+            let switchedLocally = await switchToLocalQualityIfAvailable(quality, for: track)
+            isSwitchingAudioQuality = false
+            if switchedLocally { return }
+            guard currentTrack?.id == track.id else { return }
+        }
         guard networkState.connected else {
-            ToastCenter.shared.show(choice == nil ? String(localized: "音质偏好已保存，联网播放时生效") : String(localized: "联网后才能切换音源"))
+            if choice != nil {
+                ToastCenter.shared.show(String(localized: "联网后才能切换音源"))
+            } else if persistPreference {
+                ToastCenter.shared.show(String(localized: "音质偏好已保存，联网播放时生效"))
+            } else {
+                ToastCenter.shared.show(String(localized: "联网后才能切换音质"))
+            }
             return
         }
         // A chosen source may replace a song that is still loading or stuck
         // buffering, which is when it is needed most; a preference change
-        // waits for the next load.
+        // waits for an active load, while a paused restored track can switch directly.
+        let isActivelyLoading = isBuffering || trackResolution != nil
         let replacesLoading = !engine.hasCurrentItem || isBuffering
-        guard choice != nil || !replacesLoading else {
-            ToastCenter.shared.show(String(localized: "音质偏好已保存，下次载入时生效"))
+        guard choice != nil || !isActivelyLoading else {
+            ToastCenter.shared.show(persistPreference
+                ? String(localized: "音质偏好已保存，下次载入时生效")
+                : String(localized: "正在加载中，请稍后再切换音质"))
             return
         }
         var generation = resolveGeneration
@@ -944,13 +1304,15 @@ final class PlayerService: ObservableObject {
         defer { isSwitchingAudioQuality = false }
         do {
             var url: URL
-            let served: String?
+            var served: String?
             var qishuiOption: AudioQualityOption?
             var bitrate: Int?
             var durationMS: Int?
             var trial = false
             var external: ResolvedAudioSource?
+            var reusedCachedCustomURL = false
             if case .custom(let pin)? = choice {
+                reusedCachedCustomURL = CustomSourceResults.shared.found(AudioSourceQuery(track: track), pin)?.reached == true
                 let resolved: ResolvedAudioSource
                 do {
                     resolved = try await CustomAudioSource.resolve(track: track, pin: pin)
@@ -966,42 +1328,65 @@ final class PlayerService: ObservableObject {
                 url = resolved.url
                 served = resolved.quality?.rawValue
                 external = resolved
-            } else if let (sourceID, wanted) = replacementTarget(choice) {
-                // A gray track switches tiers on the source that is serving
-                // it; a chosen platform is asked for the chosen tier.
-                let resolution = await AudioSourceResolver.resolve(track, source: sourceID, quality: wanted)
-                guard !Task.isCancelled, generation == resolveGeneration,
-                      currentTrack?.id == track.id, scope == offlineAccountScope else { return }
-                guard let resolved = resolution.source else {
-                    if choice != nil {
-                        let reason = resolution.failures.first?.reason ?? String(localized: "没有找到这首歌")
-                        ToastCenter.shared.show(String(localized: "该音源暂时无法播放：\(reason)"))
-                    } else {
-                        ToastCenter.shared.show("当前音源暂不支持此音质，继续原音质播放")
+            } else if let (sourceID, wanted) = replacementTarget(choice, quality: quality) {
+                // Reuse the stream already resolved by the source-switcher probe
+                // so switching to another official platform doesn't re-search from scratch.
+                if case .platform = choice, let prefetchedStream {
+                    let resolved = ResolvedAudioSource(id: sourceID, stream: prefetchedStream)
+                    url = resolved.url
+                    served = resolved.quality?.rawValue
+                    external = resolved
+                } else {
+                    // A gray track switches tiers on the source that is serving
+                    // it; a chosen platform is asked for the chosen tier.
+                    let explicitGoal: QualityRace.Goal? = (choice == nil && quality != nil && sourceID == .custom)
+                        ? QualityRace.Goal(wanted: wanted, strict: true, spatial: wanted == .sky)
+                        : nil
+                    let resolution = await AudioSourceResolver.resolve(track, source: sourceID, quality: wanted, goal: explicitGoal)
+                    guard !Task.isCancelled, generation == resolveGeneration,
+                          currentTrack?.id == track.id, scope == offlineAccountScope else { return }
+                    guard let resolved = resolution.source else {
+                        if choice != nil {
+                            let reason = resolution.failures.first?.reason ?? String(localized: "没有找到这首歌")
+                            ToastCenter.shared.show(String(localized: "该音源暂时无法播放：\(reason)"))
+                        } else {
+                            ToastCenter.shared.show("当前音源暂不支持此音质，继续原音质播放")
+                        }
+                        return
                     }
-                    return
+                    url = resolved.url
+                    served = resolved.quality?.rawValue
+                    external = resolved
                 }
-                url = resolved.url
-                served = resolved.quality?.rawValue
-                external = resolved
             } else {
                 let result: SongURLData?
+                let requestedQuality = quality ?? settings.audioQuality
                 if case .official(let level)? = choice {
-                    result = try await MusicLibrary.songURL(ids: [track.id], level: level.rawValue).first
+                    if let prefetchedOfficial, prefetchedOfficial.url?.isEmpty == false {
+                        result = prefetchedOfficial
+                    } else {
+                        result = try await MusicLibrary.songURL(ids: [track.id], level: level.rawValue).first
+                    }
                 } else if alwaysHighest {
                     result = try await MusicLibrary.preferredSongURL(id: track.id,
                         quality: settings.preferredPlaybackQuality, alwaysHighest: true)
                 } else {
-                    result = try await MusicLibrary.songURL(ids: [track.id], level: settings.audioQuality.rawValue).first
+                    result = try await MusicLibrary.songURL(ids: [track.id], level: requestedQuality.rawValue).first
                 }
                 guard !Task.isCancelled, generation == resolveGeneration,
                       currentTrack?.id == track.id, scope == offlineAccountScope else { return }
                 guard let data = result, let address = data.url,
                       let platformURL = track.playbackURL(address) else {
+                    if !alwaysHighest, quality != nil {
+                        recordOfficialQualityUnpermitted(requestedQuality, for: track.id, sourceID: nil)
+                    }
                     ToastCenter.shared.show("当前歌曲或账号暂不支持此音质，继续原音质播放")
                     return
                 }
                 guard data.freeTrialInfo == nil || isTrial else {
+                    if !alwaysHighest, quality != nil {
+                        recordOfficialQualityUnpermitted(requestedQuality, for: track.id, sourceID: nil)
+                    }
                     ToastCenter.shared.show("此音质仅可试听，继续原音质完整播放")
                     return
                 }
@@ -1013,8 +1398,15 @@ final class PlayerService: ObservableObject {
                 trial = data.freeTrialInfo != nil
             }
             let actual = served.flatMap(AudioQuality.init(rawValue:))
-            if choice == nil || external == nil, let served, served == servedQuality,
-               external?.id == currentExternalSourceID, trial == isTrial {
+            if let actual, !alwaysHighest, let requested = quality,
+               actual != requested,
+               DownloadSourceSearch.rank(actual) < DownloadSourceSearch.rank(requested),
+               external == nil || external?.id != .custom {
+                recordOfficialQualityUnpermitted(requested, for: track.id, sourceID: external?.id)
+            }
+            if (choice == nil || external == nil), engine.hasCurrentItem, let served, served == servedQuality,
+               external?.id == currentExternalSourceID, trial == isTrial,
+               !(choice != nil && playsDownloadedCopy) {
                 if choice != nil { pinnedSource = nil; return }
                 if let actual, !alwaysHighest, actual != quality {
                     ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
@@ -1054,6 +1446,7 @@ final class PlayerService: ObservableObject {
             let previousExternalTitle = externalQualityTitle
             let previousExternalBitrate = externalBitrate
             let previousSourceID = currentExternalSourceID
+            let previousOrigin = streamOrigin
             // Hold a file lease until the replacement succeeds, so a cache trim
             // cannot remove the rollback file while the new stream is buffering.
             let previousCacheLease = audioCacheLease
@@ -1083,10 +1476,93 @@ final class PlayerService: ObservableObject {
             currentExternalSourceID = external?.id
             streamOrigin = AudioCacheOrigin(sourceID: external?.id, pin: external?.pin)
             AudioSpectrum.shared.beginPreparing()
-            let loaded = await loadResolvedURL(track, url: url, durationMS: durationMS,
-                generation: generation, resumeAt: position)
+            var loaded: ResolvedURLLoadResult
+            if url.isFileURL {
+                let cached = await cacheDownloadedFileIfPossible(url, for: track, allowLowerQuality: true)
+                guard generation == resolveGeneration, currentTrack?.id == track.id else {
+                    if let cached { releaseAudioCacheLease(cached.lease) }
+                    return
+                }
+                loaded = await installResolvedAsset(
+                    AVURLAsset(url: cached?.entry.fileURL ?? url), for: track, generation: generation,
+                    durationMS: durationMS, cacheLease: cached?.lease, resumeAt: position
+                )
+            } else {
+                loaded = await loadResolvedURL(track, url: url, durationMS: durationMS,
+                    generation: generation, resumeAt: position)
+            }
             guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+            if case .failed = loaded, !url.isFileURL, StreamAttempts.playsAsWholeFile(engine.error) {
+                PlaybackDiagnostics.note("switch \(track.id) downloading whole file after: \(engine.error.map(PlaybackFailure.describe) ?? "?")")
+                isBuffering = true
+                if let file = try? await WholeFileDownload.fetch(url),
+                   generation == resolveGeneration, currentTrack?.id == track.id {
+                    let cached = await cacheDownloadedFileIfPossible(file, for: track, allowLowerQuality: true)
+                    guard generation == resolveGeneration, currentTrack?.id == track.id else {
+                        if let cached { releaseAudioCacheLease(cached.lease) }
+                        return
+                    }
+                    loaded = await installResolvedAsset(
+                        AVURLAsset(url: cached?.entry.fileURL ?? file), for: track, generation: generation,
+                        durationMS: durationMS, cacheLease: cached?.lease, resumeAt: position
+                    )
+                }
+                guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+            }
+            if case .failed = loaded, case .custom(let pin)? = choice, reusedCachedCustomURL {
+                PlaybackDiagnostics.note("switch \(track.id) refreshing cached custom url for \(pin.sourceName)/\(pin.platform)/\(pin.token)")
+                CustomSourceResults.shared.invalidate(AudioSourceQuery(track: track), pin)
+                if let refreshed = try? await CustomAudioSource.resolve(track: track, pin: pin),
+                   !Task.isCancelled, generation == resolveGeneration,
+                   currentTrack?.id == track.id, scope == offlineAccountScope {
+                    url = refreshed.url
+                    served = refreshed.quality?.rawValue
+                    external = refreshed
+                    servedQuality = served
+                    externalSource = refreshed.displayName
+                    externalQualityTitle = refreshed.title
+                    externalBitrate = refreshed.bitrate
+                    reportingBitrate = refreshed.bitrate.map { $0 / 1000 }
+                    currentExternalSourceID = refreshed.id
+                    streamOrigin = AudioCacheOrigin(sourceID: refreshed.id, pin: refreshed.pin)
+                    if url.isFileURL {
+                        let cached = await cacheDownloadedFileIfPossible(url, for: track, allowLowerQuality: true)
+                        guard generation == resolveGeneration, currentTrack?.id == track.id else {
+                            if let cached { releaseAudioCacheLease(cached.lease) }
+                            return
+                        }
+                        loaded = await installResolvedAsset(
+                            AVURLAsset(url: cached?.entry.fileURL ?? url), for: track, generation: generation,
+                            durationMS: durationMS, cacheLease: cached?.lease, resumeAt: position
+                        )
+                    } else {
+                        loaded = await loadResolvedURL(track, url: url, durationMS: durationMS,
+                            generation: generation, resumeAt: position)
+                    }
+                    guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+                    if case .failed = loaded, !url.isFileURL, StreamAttempts.playsAsWholeFile(engine.error) {
+                        isBuffering = true
+                        if let file = try? await WholeFileDownload.fetch(url),
+                           generation == resolveGeneration, currentTrack?.id == track.id {
+                            let cached = await cacheDownloadedFileIfPossible(file, for: track, allowLowerQuality: true)
+                            guard generation == resolveGeneration, currentTrack?.id == track.id else {
+                                if let cached { releaseAudioCacheLease(cached.lease) }
+                                return
+                            }
+                            loaded = await installResolvedAsset(
+                                AVURLAsset(url: cached?.entry.fileURL ?? file), for: track, generation: generation,
+                                durationMS: durationMS, cacheLease: cached?.lease, resumeAt: position
+                            )
+                        }
+                        guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+                    }
+                }
+            }
+            let finalActual = served.flatMap(AudioQuality.init(rawValue:))
             if case .loaded = loaded {
+                if !persistPreference || choice != nil, let overrideQuality = finalActual ?? quality {
+                    trackQualityOverride = (track.id, overrideQuality)
+                }
                 scheduleLyricsResync()
                 persistState()
                 if case .custom(let pin)? = choice {
@@ -1094,9 +1570,9 @@ final class PlayerService: ObservableObject {
                 } else {
                     pinnedSource = external?.pin.map { PinnedPlaybackSource(trackID: track.id, pin: $0) }
                 }
-                if choice != nil { ToastCenter.shared.show(PlaybackSourceChoice.switchedMessage(external: external, served: actual)) }
-                if let actual, !alwaysHighest, actual != quality {
-                    ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
+                if choice != nil { ToastCenter.shared.show(PlaybackSourceChoice.switchedMessage(external: external, served: finalActual)) }
+                if let finalActual, !alwaysHighest, finalActual != quality {
+                    ToastCenter.shared.show("当前可播放音质为\(finalActual.displayName)")
                 }
             } else if let previousURL {
                 servedQuality = previousQuality
@@ -1109,6 +1585,7 @@ final class PlayerService: ObservableObject {
                 externalQualityTitle = previousExternalTitle
                 externalBitrate = previousExternalBitrate
                 currentExternalSourceID = previousSourceID
+                streamOrigin = previousOrigin
                 transferredPreviousLeases = true
                 let restored = await installResolvedAsset(AVURLAsset(url: previousURL), for: track,
                     generation: generation, durationMS: nil,
@@ -1138,22 +1615,26 @@ final class PlayerService: ObservableObject {
         guard let pendingSeek, engine.itemID == pendingSeek.itemID else { return }
         self.pendingSeek = nil
         progress = livePlaybackTime
-        zzTrace("finishSeek progress=\(progress)")
+        SingModeController.shared.handleSeekCompleted()
         updateLyricsCursor(at: progress)
         lyricsCursor.seekRevision &+= 1
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
         let completion = seekCompletion
         seekCompletion = nil
         completion?()
-        persistState()
+        persistPositionCheckpoint()
     }
 
     private func clearEngine() {
+        SingModeController.shared.handlePlaybackStoppedOrCleared()
         cancelAutoMix()
+        currentTrackCacheProgress = nil
+        localAudioPlaybackKind = nil
         engineInstallationID = UUID()
         engine.onStateChanged = nil
         engine.onSeekCompleted = nil
         engine.onEnded = nil
+        engine.onBufferingFinished = nil
         engine.onFailure = nil
         pendingSeek = nil
         let completion = seekCompletion
@@ -1202,11 +1683,14 @@ final class PlayerService: ObservableObject {
         guard clockIsActive else { return .seconds(1) }
         #if os(iOS)
         if UIApplication.shared.applicationState == .background {
-            return .milliseconds(500)
+            return .seconds(1)
         }
         let showsLyrics = showNowPlaying || activePanel == .lyrics
         #else
-        let showsLyrics = showNowPlaying || activePanel == .lyrics || SettingsManager.shared.showDesktopLyrics
+        let showsLyrics = showNowPlaying
+            || DesktopFullScreenPlayerWindowController.shared.isOpen
+            || activePanel == .lyrics
+            || SettingsManager.shared.showDesktopLyrics
         if !MainWindowVisibility.shared.isVisible && !SettingsManager.shared.showDesktopLyrics {
             return .milliseconds(500)
         }
@@ -1223,6 +1707,7 @@ final class PlayerService: ObservableObject {
         if AudioSpectrum.isSamplingEnabled != visible {
             AudioSpectrum.isSamplingEnabled = visible
         }
+        engine.setSpectrumTapEnabled(visible && AudioSpectrum.hasActiveConsumers)
     }
 
     private func superviseSoundGap() {
@@ -1247,7 +1732,7 @@ final class PlayerService: ObservableObject {
         guard stall.began.duration(to: now) >= .seconds(90), stall.awake >= .seconds(8) else { return }
         playbackStall = nil
         let count = stallRecoveries?.trackID == track.id ? stallRecoveries!.count : 0
-        let resumeAt = progress
+        let resumeAt = livePlaybackTime
         PlaybackDiagnostics.note("stall \(track.id) for \(Int(stall.began.duration(to: now).components.seconds))s "
             + "awake=\(Int(stall.awake.components.seconds))s engine=\(engine.state) resolving=\(trackResolution != nil) "
             + "recoveries=\(count) -> \(count < 2 ? "restart at \(Int(resumeAt))" : "pause")")
@@ -1270,11 +1755,16 @@ final class PlayerService: ObservableObject {
             duration = actualDuration
             if let track = currentTrack { NowPlayingManager.shared.updateMetadata(for: track, duration: duration) }
         }
-        if abs(seconds - progress) > 0.45 {
+        #if os(iOS)
+        let isBackground = UIApplication.shared.applicationState == .background
+        #else
+        let isBackground = false
+        #endif
+        if !isBackground, abs(seconds - progress) > 0.45 {
             progress = seconds
-            NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
-        if isPlaying, lastPlaybackCheckpoint.duration(to: .now) >= .seconds(20) { persistState() }
+        NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
+        if isPlaying, lastPlaybackCheckpoint.duration(to: .now) >= .seconds(20) { persistPositionCheckpoint() }
         if lastAutoMixCheck.duration(to: .now) >= .milliseconds(250) {
             lastAutoMixCheck = .now
             prepareAutoMixIfNeeded()
@@ -1469,8 +1959,17 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Advancing
 
+    private var isManualGaplessPromote = false
+
     private func advanceToNext(userInitiated: Bool) {
         if pendingQishuiScene != nil { cancelQishuiFeedLoad() }
+        if userInitiated, isPlaying, !SettingsManager.shared.automixEnabled,
+           let target = autoMixTarget() {
+            isManualGaplessPromote = true
+            let promoted = autoMix.promotePreparedIfReady(for: target.id, wantsPlayback: true)
+            isManualGaplessPromote = false
+            if promoted { return }
+        }
         let step = PlaybackAdvancePlan.next(
             queueCount: activeQueue.count, currentIndex: currentIndex,
             hasPlayNext: !playNextList.isEmpty, isFM: isFMMode,
@@ -1486,11 +1985,19 @@ final class PlayerService: ObservableObject {
         case .playNext:
             let track = playNextList.removeFirst()
             pendingAutoAdvance = !userInitiated
-            startPlaying(track)
+            if userInitiated && !isPlaying {
+                selectPausedTrack(track)
+            } else {
+                startPlaying(track)
+            }
         case .queue(let idx):
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
-            startPlaying(activeQueue[idx])
+            if userInitiated && !isPlaying {
+                selectPausedTrack(activeQueue[idx])
+            } else {
+                startPlaying(activeQueue[idx])
+            }
         case .loadMoreQishui(let feed):
             loadMoreQishui(feed, userInitiated: userInitiated)
         case .endOfQueue:
@@ -1537,7 +2044,7 @@ final class PlayerService: ObservableObject {
 
     private func handleItemEnded() {
         PlaybackDiagnostics.note("ended \(currentTrack?.id ?? 0) at=\(Int(progress)) playing=\(isPlaying) app=\(Self.appStateName)")
-        scrobbleIfNeeded(completed: true)
+        scrobbleIfNeeded(completed: !isManualGaplessPromote)
 
         if sleepTimer.consumeEndOfCurrentTrack() {
             progress = duration
@@ -1563,6 +2070,54 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Source resolution
 
+    /// Switches the active track while paused without starting audio playback.
+    private func selectPausedTrack(_ track: Track) {
+        fmLoadID = nil
+        cancelQishuiFeedLoad()
+        qishuiFeedDrained = false
+        PlatformCatalogStore.shared.restore(track)
+        offlineScan?.cancel()
+        offlineScan = nil
+        offlineScanID = UUID()
+        offlineIssue = nil
+        pendingAutoAdvance = false
+        scrobbleIfNeeded(completed: false)
+        trackResolution?.task.cancel()
+        trackResolution = nil
+        clearEngine()
+        releaseCurrentPlaybackResources()
+        if trackQualityOverride?.trackID != track.id { trackQualityOverride = nil }
+        currentTrack = track
+        playbackAccountID = AccountStore.shared.profile?.userId
+        progress = 0
+        duration = track.duration
+        reportingBitrate = nil
+        servedQishuiQualityOption = nil
+        servedQuality = nil
+        externalSource = nil
+        currentExternalSourceID = nil
+        pinnedSource = nil
+        attempts.reset()
+        playbackFailure = nil
+        isTrial = false
+        lyrics = nil
+        resolvedLyricsSource = nil
+        lyricsSourcesWithoutLyrics = []
+        lyricsLoadFailed = false
+        for reporter in platformReporters { reporter.restart() }
+        isPlaying = false
+        lyricsCursor.activeIndex = nil
+        AudioSpectrum.shared.reset()
+        resolveGeneration += 1
+        let generation = resolveGeneration
+        NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
+        NowPlayingManager.shared.updateElapsed(0, rate: 0)
+        persistState()
+        Task {
+            await loadLyrics(for: track, generation: generation)
+        }
+    }
+
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
         PlaybackDiagnostics.note("play \(PlaybackDiagnostics.name(track)) platform=\(track.provider.rawValue) "
@@ -1580,6 +2135,7 @@ final class PlayerService: ObservableObject {
         scrobbleIfNeeded(completed: false)
         clearEngine()
         releaseCurrentPlaybackResources()
+        if trackQualityOverride?.trackID != track.id { trackQualityOverride = nil }
         currentTrack = track
         playbackAccountID = AccountStore.shared.profile?.userId
         progress = resumeAt
@@ -1589,6 +2145,7 @@ final class PlayerService: ObservableObject {
         servedQuality = nil
         externalSource = nil
         currentExternalSourceID = nil
+        pinnedSource = nil
         attempts.reset()
         playbackFailure = nil
         isTrial = false
@@ -1638,24 +2195,41 @@ final class PlayerService: ObservableObject {
     /// - Parameter skipsLocalCopies: set when the downloaded or cached copy
     ///   just failed to play, so the reload fetches the song again instead
     ///   of the same file.
+    private func activePlaybackGoal(for track: Track) -> QualityRace.Goal {
+        if let override = trackQualityOverride, override.trackID == track.id {
+            return QualityRace.Goal(wanted: override.quality, strict: true, spatial: override.quality == .sky)
+        }
+        return QualityRace.Goal.current
+    }
+
     private func resolveAndLoad(_ track: Track, generation: Int,
                                 localLease: OfflinePlaybackLease? = nil,
                                 skipsLocalCopies: Bool = false,
                                 resumeAt: TimeInterval = 0) async {
-        let goal = QualityRace.Goal.current
+        let manualOverride = trackQualityOverride?.trackID == track.id ? trackQualityOverride?.quality : nil
+        let goal = activePlaybackGoal(for: track)
         let cacheEnabled = SettingsManager.shared.enableAudioCache && !skipsLocalCopies
         // A stream found by a fresh resolution is the best the sources had
         // for the goal; one found after a source failed may not be.
-        streamOrigin = AudioCacheOrigin(bestFor: attempts.excluded.isEmpty ? goal : nil)
+        streamOrigin = AudioCacheOrigin(bestFor: (attempts.excluded.isEmpty && manualOverride == nil) ? goal : nil)
+
+        if let localURL = LocalImportedMusic.shared.fileURL(for: track.id) {
+            await playLocalImportedFile(localURL, for: track, generation: generation, resumeAt: resumeAt)
+            return
+        }
 
         // A downloaded copy beats the network, and is all there is without one.
-        if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease, goal: goal) {
+        if !skipsLocalCopies, let lease = await acquireOfflineLease(
+            for: track, generation: generation, reusing: localLease, goal: goal,
+            exactQuality: manualOverride
+        ) {
             await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
             return
         }
         guard generation == resolveGeneration else { return }
 
-        if cacheEnabled, !usesOfflineQueue, let cached = await goodCachedCopy(of: track, goal: goal) {
+        if cacheEnabled, !usesOfflineQueue,
+           let cached = await goodCachedCopy(of: track, goal: goal, exactQuality: manualOverride) {
             guard generation == resolveGeneration else { return }
             await playCachedCopy(cached, for: track, generation: generation, resumeAt: resumeAt)
             return
@@ -1688,6 +2262,21 @@ final class PlayerService: ObservableObject {
             handleUnplayable(track)
             return
         }
+        await loadOfficialResolution(resolution, for: track, generation: generation,
+                                     skipsLocalCopies: skipsLocalCopies,
+                                     allowLowerCache: manualOverride != nil,
+                                     resumeAt: resumeAt)
+    }
+
+    private func loadOfficialResolution(
+        _ resolution: PlaybackSourceResolver.Resolution,
+        for track: Track,
+        generation: Int,
+        skipsLocalCopies: Bool,
+        allowLowerCache: Bool,
+        resumeAt: TimeInterval
+    ) async {
+        guard let url = resolution.url else { return }
         let data = resolution.data
         streamOrigin = AudioCacheOrigin(bestFor: streamOrigin.bestFor)
         if !skipsLocalCopies, !resolution.isTrial,
@@ -1701,32 +2290,82 @@ final class PlayerService: ObservableObject {
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
+        if url.isFileURL {
+            let cached = await cacheDownloadedFileIfPossible(url, for: track, allowLowerQuality: allowLowerCache)
+            guard generation == resolveGeneration else {
+                if let cached { releaseAudioCacheLease(cached.lease) }
+                return
+            }
+            _ = await installResolvedAsset(
+                AVURLAsset(url: cached?.entry.fileURL ?? url),
+                for: track,
+                generation: generation,
+                durationMS: data?.time,
+                cacheLease: cached?.lease,
+                resumeAt: resumeAt
+            )
+            return
+        }
         _ = await loadResolvedURL(track, url: url, durationMS: data?.time, generation: generation, resumeAt: resumeAt)
     }
 
     /// The song's cached copy when it is good enough for `goal`: it serves the
     /// tier, it was the best on offer when cached, or the sources lately had
-    /// nothing better.
-    private func goodCachedCopy(of track: Track, goal: QualityRace.Goal) async -> AudioCacheEntry? {
-        if let entry = try? await AudioCache.shared.entry(for: track.id, goal: goal) { return entry }
+    /// nothing better. When `exactQuality` is set (manual per-track override),
+    /// only a cached copy serving that exact tier matches.
+    private func goodCachedCopy(of track: Track, goal: QualityRace.Goal,
+                                exactQuality: AudioQuality? = nil) async -> AudioCacheEntry? {
+        if let exactQuality {
+            guard let entry = try? await AudioCache.shared.entry(for: track, quality: exactQuality),
+                  (entry.metadata.servedQuality ?? entry.metadata.requestedQuality) == exactQuality.rawValue else {
+                return nil
+            }
+            return entry
+        }
+        if let entry = try? await AudioCache.shared.entry(for: track, goal: goal) { return entry }
         guard let floor = await BestOfferMemory.shared.floor(trackID: track.id, goal: goal),
-              let entry = try? await AudioCache.shared.storedEntry(for: track.id),
+              let entry = try? await AudioCache.shared.storedEntry(for: track),
               AudioCache.rank(entry.metadata.servedQuality) >= floor else { return nil }
         return entry
+    }
+
+    private func applyCachedSourceMetadata(_ cached: AudioCacheEntry, for track: Track) {
+        if case .external(let source) = cached.metadata.source {
+            externalSource = source
+            externalQualityTitle = cachedQualityTitle(cached, track: track)
+            externalBitrate = cached.metadata.servedBitrate
+            reportingBitrate = externalBitrate.map { $0 / 1000 }
+            currentExternalSourceID = inferredExternalSourceID(from: cached.metadata, name: source)
+            pinnedSource = cached.metadata.pin.map { PinnedPlaybackSource(trackID: track.id, pin: $0) }
+        } else if cached.metadata.trackID != track.id,
+                  let raw = cached.metadata.recording?.provider,
+                  let originProvider = MusicProvider(rawValue: raw),
+                  originProvider != track.provider {
+            externalSource = originProvider.name
+            externalQualityTitle = cachedQualityTitle(cached, track: track)
+            externalBitrate = cached.metadata.servedBitrate
+            reportingBitrate = externalBitrate.map { $0 / 1000 }
+            currentExternalSourceID = AudioSourceID(platform: originProvider)
+            pinnedSource = nil
+        } else {
+            externalSource = nil
+            externalQualityTitle = nil
+            externalBitrate = nil
+            currentExternalSourceID = nil
+            pinnedSource = nil
+        }
     }
 
     private func playCachedCopy(_ cached: AudioCacheEntry, for track: Track, generation: Int,
                                 resumeAt: TimeInterval) async {
         let lease = await AudioCache.shared.retain(cached)
+        let verifiedLevel = await AudioQualityCheck.localLevelAsync(url: cached.fileURL, reported: cached.metadata.servedQuality)
         guard generation == resolveGeneration else {
             releaseAudioCacheLease(lease)
             return
         }
-        servedQuality = AudioQualityCheck.localLevel(url: cached.fileURL, reported: cached.metadata.servedQuality)
-        if case .external(let source) = cached.metadata.source {
-            externalSource = source
-            externalQualityTitle = cachedQualityTitle(cached, track: track)
-        }
+        servedQuality = verifiedLevel
+        applyCachedSourceMetadata(cached, for: track)
         _ = await installResolvedAsset(
             AVURLAsset(url: cached.fileURL),
             for: track,
@@ -1756,7 +2395,8 @@ final class PlayerService: ObservableObject {
             if pass > 0 { streamOrigin.bestFor = nil }
             pass += 1
             let fresh = official == nil ? streamOrigin.bestFor : nil
-            let resolution = await PlaybackSourceResolver.resolve(track, official: official, excluding: attempts.excluded)
+            let activeGoal = activePlaybackGoal(for: track)
+            let resolution = await PlaybackSourceResolver.resolve(track, official: official, excluding: attempts.excluded, goal: activeGoal)
             guard generation == resolveGeneration, !requiresActivePlayback || isPlaying else { return nil }
             attempts.resolved(resolution.attemptedSources)
             official = official ?? resolution.official
@@ -1766,6 +2406,22 @@ final class PlayerService: ObservableObject {
                 let data = resolution.data
                 let best = resolution.external.map { $0.quality?.rawValue } ?? (data?.resolvedAudioQuality?.rawValue ?? data?.level)
                 await BestOfferMemory.shared.record(trackID: track.id, goal: goal, best: best)
+                if goal.strict,
+                   let officialData = resolution.official?.data,
+                   officialData.url?.isEmpty == false,
+                   officialData.freeTrialInfo == nil,
+                   let officialServed = (officialData.resolvedAudioQuality?.rawValue ?? officialData.level).flatMap(AudioQuality.init(rawValue:)),
+                   officialServed != goal.wanted,
+                   DownloadSourceSearch.rank(officialServed) < DownloadSourceSearch.rank(goal.wanted) {
+                    recordOfficialQualityUnpermitted(goal.wanted, for: track.id, sourceID: nil)
+                }
+                if goal.strict,
+                   let external = resolution.external, external.id != .custom,
+                   let externalServed = external.quality,
+                   externalServed != goal.wanted,
+                   DownloadSourceSearch.rank(externalServed) < DownloadSourceSearch.rank(goal.wanted) {
+                    recordOfficialQualityUnpermitted(goal.wanted, for: track.id, sourceID: external.id)
+                }
             }
             guard let external = resolution.external else { return resolution }
             if pass == 1, prefersLocalCopy,
@@ -1784,8 +2440,22 @@ final class PlayerService: ObservableObject {
             servedQuality = external.quality?.rawValue
             isTrial = false
             openingExternalGeneration = generation
-            let result = await loadResolvedURL(track, url: external.url, durationMS: nil,
+            let result: ResolvedURLLoadResult
+            if external.url.isFileURL {
+                let allowLower = trackQualityOverride?.trackID == track.id
+                let cached = await cacheDownloadedFileIfPossible(external.url, for: track, allowLowerQuality: allowLower)
+                guard generation == resolveGeneration else {
+                    if let cached { releaseAudioCacheLease(cached.lease) }
+                    return nil
+                }
+                result = await installResolvedAsset(
+                    AVURLAsset(url: cached?.entry.fileURL ?? external.url), for: track, generation: generation,
+                    durationMS: nil, cacheLease: cached?.lease, resumeAt: resumeAt
+                )
+            } else {
+                result = await loadResolvedURL(track, url: external.url, durationMS: nil,
                                                generation: generation, resumeAt: resumeAt)
+            }
             if openingExternalGeneration == generation { openingExternalGeneration = nil }
             guard case .failed = result else { return nil }
             let loadError = engine.error
@@ -1802,9 +2472,17 @@ final class PlayerService: ObservableObject {
                     PlaybackDiagnostics.note("load \(track.id) whole file failed: \(PlaybackFailure.describe(error))")
                 }
                 if let file, generation == resolveGeneration, !requiresActivePlayback || isPlaying {
+                    let allowLower = trackQualityOverride?.trackID == track.id
+                    let cached = await cacheDownloadedFileIfPossible(file, for: track, allowLowerQuality: allowLower)
+                    guard generation == resolveGeneration, !requiresActivePlayback || isPlaying else {
+                        if let cached { releaseAudioCacheLease(cached.lease) }
+                        return nil
+                    }
                     openingExternalGeneration = generation
-                    let fileResult = await installResolvedAsset(AVURLAsset(url: file), for: track, generation: generation,
-                                                                durationMS: nil, resumeAt: resumeAt)
+                    let fileResult = await installResolvedAsset(
+                        AVURLAsset(url: cached?.entry.fileURL ?? file), for: track, generation: generation,
+                        durationMS: nil, cacheLease: cached?.lease, resumeAt: resumeAt
+                    )
                     if openingExternalGeneration == generation { openingExternalGeneration = nil }
                     guard case .failed = fileResult else { return nil }
                 }
@@ -1815,6 +2493,7 @@ final class PlayerService: ObservableObject {
             await attempts.streamFailed(external.id, pin: external.pin, track: track, error: loadError)
             currentExternalSourceID = nil
             externalSource = nil
+            pinnedSource = nil
             externalQualityTitle = nil
             externalBitrate = nil
             reportingBitrate = nil
@@ -1883,26 +2562,52 @@ final class PlayerService: ObservableObject {
     /// The sources were asked and their best is no better than a local copy
     /// of the song: the copy plays instead, a download first. A cached copy is
     /// kept as the best there is for the goal.
+    private func localQualityBeats(_ localQuality: String?, served: String?) -> Bool {
+        guard let local = localQuality.flatMap(AudioQuality.init(rawValue:)) else { return false }
+        guard let remote = served.flatMap(AudioQuality.init(rawValue:)) else { return true }
+        if [.jyeffect, .sky, .jymaster].contains(remote) {
+            return local == remote
+        }
+        return DownloadSourceSearch.rank(local) >= DownloadSourceSearch.rank(remote)
+    }
+
     private func playBetterLocalCopy(_ track: Track, than served: String?, generation: Int,
                                      resumeAt: TimeInterval) async -> Bool {
-        if let copy = try? await OfflineStore.shared.playableCopies(accountScope: DownloadManager.scope, trackID: track.id).first,
-           AudioCache.rank(copy.descriptor.identity.quality) >= AudioCache.rank(served),
-           let lease = try? await OfflineStore.shared.acquire(id: copy.descriptor.identity.id) {
-            guard generation == resolveGeneration else {
-                try? await OfflineStore.shared.release(lease)
+        let manualOverride = trackQualityOverride?.trackID == track.id ? trackQualityOverride?.quality : nil
+        func matchesLocal(_ localQuality: String?) -> Bool {
+            if let manualOverride {
+                return localQuality == manualOverride.rawValue
+            }
+            return localQualityBeats(localQuality, served: served)
+        }
+        for candidateID in DownloadManager.shared.matchingOfflineTrackIDs(for: track) {
+            if let copies = try? await OfflineStore.shared.playableCopies(accountScope: DownloadManager.scope, trackID: candidateID),
+               let copy = copies.first(where: { matchesLocal($0.descriptor.identity.quality) }),
+               let lease = try? await OfflineStore.shared.acquire(id: copy.descriptor.identity.id) {
+                guard generation == resolveGeneration else {
+                    try? await OfflineStore.shared.release(lease)
+                    return true
+                }
+                PlaybackDiagnostics.note("download \(candidateID) \(copy.descriptor.identity.quality) beats \(served ?? "?")")
+                await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
                 return true
             }
-            PlaybackDiagnostics.note("download \(track.id) \(copy.descriptor.identity.quality) beats \(served ?? "?")")
-            await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
-            return true
         }
         guard generation == resolveGeneration, SettingsManager.shared.enableAudioCache,
-              let cached = try? await AudioCache.shared.storedEntry(for: track.id),
-              AudioCache.rank(cached.metadata.servedQuality) >= AudioCache.rank(served),
-              generation == resolveGeneration else { return false }
-        PlaybackDiagnostics.note("cache \(track.id) \(cached.metadata.servedQuality ?? "?") beats \(served ?? "?")")
-        if let goal = streamOrigin.bestFor { try? await AudioCache.shared.confirmBest(trackID: track.id, for: goal) }
-        return await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt)
+              let entries = try? await AudioCache.shared.cachedEntries(for: track) else { return false }
+        let eligible = entries.filter { matchesLocal($0.metadata.servedQuality) }
+        let cached = eligible.first(where: { $0.metadata.servedQuality == served })
+            ?? eligible.max { lhs, rhs in
+                let lRank = AudioCache.rank(lhs.metadata.servedQuality)
+                let rRank = AudioCache.rank(rhs.metadata.servedQuality)
+                if lRank != rRank { return lRank < rRank }
+                return lhs.metadata.completedAt < rhs.metadata.completedAt
+            }
+        guard let cached, generation == resolveGeneration else { return false }
+        PlaybackDiagnostics.note("cache \(cached.metadata.trackID) \(cached.metadata.servedQuality ?? "?") beats \(served ?? "?")")
+        if let goal = streamOrigin.bestFor { try? await AudioCache.shared.confirmBest(cached, for: goal) }
+        await playCachedCopy(cached, for: track, generation: generation, resumeAt: resumeAt)
+        return true
     }
 
     private func loadFallbackCache(
@@ -1911,19 +2616,17 @@ final class PlayerService: ObservableObject {
         resumeAt: TimeInterval = 0
     ) async -> Bool {
         do {
-            guard let cached = try await AudioCache.shared.fallbackEntry(for: track.id) else { return false }
+            guard let cached = try await AudioCache.shared.fallbackEntry(for: track) else { return false }
             guard generation == resolveGeneration else { return true }
             let lease = await AudioCache.shared.retain(cached)
+            let verifiedLevel = await AudioQualityCheck.localLevelAsync(url: cached.fileURL, reported: cached.metadata.servedQuality)
             guard generation == resolveGeneration else {
                 releaseAudioCacheLease(lease)
                 return true
             }
-            servedQuality = AudioQualityCheck.localLevel(url: cached.fileURL, reported: cached.metadata.servedQuality)
+            servedQuality = verifiedLevel
             servedQishuiQualityOption = nil
-            if case .external(let source) = cached.metadata.source {
-                externalSource = source
-                externalQualityTitle = cachedQualityTitle(cached, track: track)
-            }
+            applyCachedSourceMetadata(cached, for: track)
             _ = await installResolvedAsset(
                 AVURLAsset(url: cached.fileURL),
                 for: track,
@@ -1934,9 +2637,31 @@ final class PlayerService: ObservableObject {
             )
             return true
         } catch {
+            #if DEBUG
             print("Audio cache fallback lookup failed: \(error)")
+            #endif
             return false
         }
+    }
+
+    /// Restores the external source identifier for a cached entry, falling back
+    /// to matching its display name for entries cached before `sourceID` existed.
+    private func inferredExternalSourceID(from metadata: AudioCacheMetadata, name: String) -> AudioSourceID? {
+        if let raw = metadata.sourceID, !raw.isEmpty {
+            return AudioSourceID(rawValue: raw)
+        }
+        if metadata.pin != nil {
+            return .custom
+        }
+        if let platformSource = MusicProvider.allCases
+            .compactMap(AudioSourceID.init(platform:))
+            .first(where: { $0.displayName == name }) {
+            return platformSource
+        }
+        if CustomSourceStore.shared.sources.contains(where: { $0.name == name }) {
+            return .custom
+        }
+        return nil
     }
 
     /// The bitrate the source reported when the file was cached; only older
@@ -1948,6 +2673,65 @@ final class PlayerService: ObservableObject {
             }
             return AudioQualityOption.unifiedLocal(url: cached.fileURL, quality: quality, duration: track.duration).title
         }
+    }
+
+    /// Commits a complete local audio file (e.g. from `WholeFileDownload.fetch`
+    /// or non-fast-start decrypted Qishui playback) directly into `AudioCache`
+    /// so it immediately appears as a cached quality and survives future replays.
+    private func cacheDownloadedFileIfPossible(
+        _ fileURL: URL,
+        for track: Track,
+        allowLowerQuality: Bool
+    ) async -> (entry: AudioCacheEntry, lease: UUID)? {
+        let settings = SettingsManager.shared
+        let limit = await settings.effectiveAudioCacheSizeMB()
+        guard settings.enableAudioCache, limit > 0, !isTrial else { return nil }
+        guard let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init),
+              size > 0, size <= Int64(limit) * 1_000_000 else { return nil }
+        let ext = fileURL.pathExtension.isEmpty
+            ? ((try? WholeFileDownload.audioHeader(of: fileURL)).flatMap(WholeFileDownload.fileExtension(header:)) ?? "audio")
+            : fileURL.pathExtension.lowercased()
+        let requested = (allowLowerQuality || settings.alwaysHighestAudioQuality)
+            ? (servedQuality ?? settings.preferredPlaybackQuality.rawValue)
+            : settings.preferredPlaybackQuality.rawValue
+        let source: AudioCacheSource = externalSource.map(AudioCacheSource.external) ?? .netease
+        do {
+            let session = try await AudioCache.shared.beginWrite(
+                trackID: track.id,
+                requestedQuality: requested,
+                servedQuality: servedQuality,
+                source: source,
+                servedBitrate: externalSource == nil ? nil : externalBitrate,
+                origin: streamOrigin,
+                recording: AudioCacheRecording(track: track),
+                fileExtension: ext,
+                maximumSizeMB: limit,
+                allowLowerQuality: allowLowerQuality
+            )
+            do {
+                let partialURL = session.partialFileURL
+                try await Task.detached(priority: .userInitiated) {
+                    try? FileManager.default.removeItem(at: partialURL)
+                    try FileManager.default.copyItem(at: fileURL, to: partialURL)
+                }.value
+                let result = try await AudioCache.shared.commitAndRetain(
+                    session,
+                    byteCount: size,
+                    contentType: nil,
+                    fileExtension: ext
+                )
+                if case .retained(let entry, let lease) = result {
+                    await DownloadManager.shared.refreshCachedTracks()
+                    return (entry, lease)
+                }
+                try? await AudioCache.shared.discard(session)
+            } catch {
+                try? await AudioCache.shared.discard(session)
+            }
+        } catch {
+            return nil
+        }
+        return nil
     }
 
     private func installResolvedAsset(
@@ -1970,24 +2754,63 @@ final class PlayerService: ObservableObject {
         releaseCurrentPlaybackResources()
         audioCacheLease = cacheLease
         offlinePlaybackLease = offlineLease
+        if offlineLease != nil {
+            localAudioPlaybackKind = .downloaded
+        } else if cacheLease != nil {
+            localAudioPlaybackKind = .cached
+        } else {
+            localAudioPlaybackKind = nil
+        }
         let installationID = engineInstallationID
         let sourceID = currentExternalSourceID
-        if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial, !ContentDecryption.isEncrypted(remoteURL) {
+        let allowLowerQualityCache = isReplacingQualityStream || trackQualityOverride?.trackID == track.id
+        if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial {
             let writer = await StreamingAudioCacheWriter.make(
                 url: remoteURL, track: track,
-                requestedQuality: SettingsManager.shared.alwaysHighestAudioQuality
+                requestedQuality: (allowLowerQualityCache || SettingsManager.shared.alwaysHighestAudioQuality)
                     ? (servedQuality ?? SettingsManager.shared.preferredPlaybackQuality.rawValue)
                     : SettingsManager.shared.preferredPlaybackQuality.rawValue,
                 servedQuality: servedQuality,
                 source: externalSource.map(AudioCacheSource.external) ?? .netease,
                 servedBitrate: externalSource == nil ? nil : externalBitrate,
-                origin: streamOrigin)
+                origin: streamOrigin,
+                allowLowerQuality: allowLowerQualityCache,
+                onProgress: { [weak self] progress in
+                    guard let self, self.currentTrack?.id == track.id,
+                          self.engineInstallationID == installationID else { return }
+                    self.currentTrackCacheProgress = progress
+                },
+                onCompleted: { [weak self] in
+                    guard let self, self.currentTrack?.id == track.id,
+                          self.engineInstallationID == installationID else { return }
+                    self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
+                    if self.localAudioPlaybackKind == nil {
+                        self.localAudioPlaybackKind = .cached
+                    }
+                    if let localURL = self.currentCompleteLocalAudioURL {
+                        SingModeController.shared.handleLocalCacheCompleted(fileURL: localURL)
+                    }
+                },
+                onFailed: { [weak self] in
+                    guard let self, self.currentTrack?.id == track.id,
+                          self.engineInstallationID == installationID else { return }
+                    self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
+                })
             guard generation == resolveGeneration, installationID == engineInstallationID else {
                 writer?.cancel()
                 return .superseded
             }
             streamCache = writer
             engine.httpDataSink = writer.map { writer in { chunk in writer.receive(chunk) } }
+            engine.cachedChunkReader = ContentDecryption.isEncrypted(remoteURL)
+                ? nil
+                : writer.map { writer in
+                    { offset, maxLength in writer.readCached(from: offset, maxLength: maxLength) }
+                }
+        } else {
+            engine.cachedChunkReader = nil
         }
         engine.sampleSink = AudioSpectrum.shared.makeStreamingSink()
         bindEngineCallbacks(track: track, generation: generation, installationID: installationID,
@@ -1998,7 +2821,6 @@ final class PlayerService: ObservableObject {
         }
         let length = durationMS.map { TimeInterval($0) / 1000 } ?? duration
         let initialPosition = max(0, length > 0.1 ? min(resumeAt, length - 0.1) : resumeAt)
-        zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
         let loadStart = Date()
@@ -2012,6 +2834,9 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
         if loaded {
             itemBecameReady(generation: generation)
+            if initialPosition > 0 || (remoteURL.map(ContentDecryption.scheme(of:)) == .qishui) {
+                streamCache?.fillLeadingMissingRangesIfNeeded()
+            }
             if track.platformSong?.source == .qishui, asset.url.isFileURL,
                let option = AudioQualityOption.qishuiLocal(url: asset.url, level: servedQuality, duration: duration) {
                 servedQishuiQualityOption = option
@@ -2019,8 +2844,8 @@ final class PlayerService: ObservableObject {
             progress = livePlaybackTime
             updateLyricsCursor(at: progress)
             lyricsCursor.seekRevision &+= 1
+            SingModeController.shared.handleTrackChanged()
             if isPlaying { scrobbleStartIfNeeded() }
-            zzTrace("install loaded t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
         }
         return loaded ? .loaded : .failed
     }
@@ -2042,11 +2867,16 @@ final class PlayerService: ObservableObject {
         engine.onSeekCompleted = { [weak self] in
             guard let self, installationID == self.engineInstallationID else { return }
             self.finishSeek()
+            self.streamCache?.fillLeadingMissingRangesIfNeeded()
         }
         engine.onEnded = { [weak self] in
             guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
             self.progress = self.engine.currentPlaybackTime ?? self.duration
             self.handleItemEnded()
+        }
+        engine.onBufferingFinished = { [weak self] in
+            guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
+            self.streamCache?.fillMissingRangesIfNeeded()
         }
         engine.onFailure = { [weak self] error in
             guard let self else { return }
@@ -2088,6 +2918,7 @@ final class PlayerService: ObservableObject {
         let pin = pinnedSource.flatMap { $0.trackID == track.id ? $0.pin : nil }
         currentExternalSourceID = nil
         externalSource = nil
+        pinnedSource = nil
         clearEngine()
         releaseCurrentPlaybackResources()
         AudioSpectrum.shared.beginPreparing()
@@ -2098,13 +2929,15 @@ final class PlayerService: ObservableObject {
         Task {
             await attempts.streamFailed(sourceID, pin: pin, track: track, error: error)
             guard generation == resolveGeneration else { return }
-            openAnotherSource(track, generation: generation, reason: nil, requiresActivePlayback: true, resumeAt: resumeAt)
+            openAnotherSource(track, generation: generation, reason: nil, officialFailed: false,
+                              requiresActivePlayback: true, resumeAt: resumeAt)
         }
     }
 
     /// The stream that was playing is beyond saving: try every source not yet
     /// tried, or say why nothing plays.
     private func openAnotherSource(_ track: Track, generation: Int, reason: Error?,
+                                   officialFailed: Bool = true,
                                    requiresActivePlayback: Bool, resumeAt: TimeInterval) {
         Task {
             if let reason, ConnectivityFailure.matches(reason),
@@ -2113,11 +2946,18 @@ final class PlayerService: ObservableObject {
                 return
             }
             guard generation == resolveGeneration else { return }
-            let official = PlaybackSourceResolver.Official(error: reason)
+            let official = officialFailed ? PlaybackSourceResolver.Official(error: reason) : nil
             guard let rest = await openResolvedSource(track, official: official, generation: generation,
                                                       requiresActivePlayback: requiresActivePlayback,
                                                       resumeAt: resumeAt) else { return }
-            guard generation == resolveGeneration, rest.url == nil else { return }
+            guard generation == resolveGeneration else { return }
+            if rest.url != nil {
+                let allowLower = trackQualityOverride?.trackID == track.id
+                await loadOfficialResolution(rest, for: track, generation: generation,
+                                             skipsLocalCopies: true, allowLowerCache: allowLower,
+                                             resumeAt: resumeAt)
+                return
+            }
             handleUnplayable(track)
         }
     }
@@ -2173,7 +3013,6 @@ final class PlayerService: ObservableObject {
         }
         AudioSpectrum.shared.beginPreparing()
         let resumeAt = progress > 1 ? progress : 0
-        zzTrace("itemFailure resumeAt=\(resumeAt) error=\(String(describing: error))")
         Task {
             if let twin {
                 _ = await loadResolvedURL(track, url: twin, durationMS: durationMS, generation: generation, resumeAt: resumeAt)
@@ -2188,7 +3027,9 @@ final class PlayerService: ObservableObject {
             do {
                 try await AudioCache.shared.release(leaseID)
             } catch {
+                #if DEBUG
                 print("Audio cache could not release its playback lease: \(error)")
+                #endif
             }
         }
     }
@@ -2204,14 +3045,19 @@ final class PlayerService: ObservableObject {
         releaseOfflineLease()
     }
 
-    private func displayLyrics(_ response: LyricResponse) {
-        lyrics = LyricsParser.parse(response, track: currentTrack)
+    private func parseLyricsInBackground(_ response: LyricResponse, track: Track?) async -> ParsedLyrics {
+        await Task.detached(priority: .userInitiated) {
+            LyricsParser.parse(response, track: track)
+        }.value
     }
 
     func selectLyricsSource(_ source: LyricsSource) async {
         guard let track = currentTrack else { return }
         lyricsLoad?.task.cancel()
         lyricsLoad = nil
+        if source == .automatic {
+            lyricsSourcesWithoutLyrics = []
+        }
         source.save(for: track.id)
         await loadLyrics(for: track, generation: resolveGeneration, userInitiated: true)
         scheduleLyricsResync()
@@ -2255,24 +3101,67 @@ final class PlayerService: ObservableObject {
         // the listener just picked is asked even when a copy is kept.
         let scope = DownloadManager.scope
         let offline = usesOfflineQueue
-        let activeProviders = LyricsSource.activeProviders
         var showedStored = false
-        if offline || !userInitiated, let stored = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
-           offline || stored.requested == source.rawValue {
+        if source == .automatic, let localLRC = await LocalImportedMusic.shared.localLyrics(for: track.id) {
             guard !Task.isCancelled, isCurrent() else { return }
-            showStoredLyrics(stored, source: source)
-            showedStored = stored.response != nil
-            if offline || stored.isFresh(activeProviders: activeProviders) { return }
+            let response = LyricResponse(
+                lrc: .init(lyric: localLRC),
+                tlyric: nil, romalrc: nil, yrc: nil, ytlrc: nil, yromalrc: nil,
+                lyricUser: nil, transUser: nil, nolyric: nil, uncollected: nil
+            )
+            let parsed = await parseLyricsInBackground(response, track: track)
+            guard !Task.isCancelled, isCurrent() else { return }
+            lyrics = parsed
+            lyricsSource = .automatic
+            resolvedLyricsSource = .local
+            updateLyricsCursor(at: livePlaybackTime)
+            return
+        }
+        // On cold start, plugins finish bootstrapping asynchronously after
+        // PlayerService restores the last session. Wait for them before
+        // evaluating active providers, cache freshness, or online lyrics lookup.
+        if !offline {
+            await PluginManager.shared.bootstrap()
+            guard !Task.isCancelled, isCurrent() else { return }
+        }
+        let effectiveSource: LyricsSource = {
+            guard !offline, !userInitiated, let provider = source.provider,
+                  !PluginManager.shared.canFetchLyrics(provider: provider) else { return source }
+            return .automatic
+        }()
+        if lyrics == nil { lyricsSource = effectiveSource }
+        let activeProviders = LyricsSource.autoProviders
+        if offline || !userInitiated, let stored = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
+           offline || stored.requested == effectiveSource.rawValue {
+            guard !Task.isCancelled, isCurrent() else { return }
+            let fresh = stored.isFresh(activeProviders: activeProviders)
+            let storedSourceAllowed: Bool = {
+                guard effectiveSource == .automatic, let raw = stored.source, let storedSrc = LyricsSource(rawValue: raw) else { return true }
+                return activeProviders.contains(storedSrc)
+            }()
+            if offline || fresh || storedSourceAllowed {
+                await showStoredLyrics(stored, for: track, source: effectiveSource, isCurrent: isCurrent)
+                guard !Task.isCancelled, isCurrent() else { return }
+                showedStored = stored.response != nil
+            }
+            if offline || fresh { return }
         }
         let checks = LyricsSourceChecks()
         do {
             guard !offline else { throw URLError(.notConnectedToInternet) }
-            let selection = try await AlternativeLyricsAPI.resolve(track: track, source: source, onUpdate: { [weak self] interim in
+            let selection = try await AlternativeLyricsAPI.resolve(
+                track: track,
+                source: effectiveSource,
+                ignoreCache: userInitiated,
+                onUpdate: { [weak self] interim in
+                let parsed = await Task.detached(priority: .userInitiated) {
+                    LyricsParser.parse(interim.response, track: track)
+                }.value
                 await MainActor.run {
                     guard let self, self.lyricsRequestID == requestID,
                           self.resolveGeneration == generation, self.currentTrack?.id == track.id else { return }
-                    self.displayLyrics(interim.response)
-                    self.lyricsSource = source
+                    self.lyrics = parsed
+                    self.lyricsSource = effectiveSource
                     self.resolvedLyricsSource = interim.source
                     self.updateLyricsCursor(at: self.livePlaybackTime)
                 }
@@ -2289,18 +3178,22 @@ final class PlayerService: ObservableObject {
                 }
             })
             guard !Task.isCancelled, isCurrent() else { return }
-            displayLyrics(selection.response)
-            lyricsSource = source
+            let parsed = await parseLyricsInBackground(selection.response, track: track)
+            guard !Task.isCancelled, isCurrent() else { return }
+            lyrics = parsed
+            lyricsSource = effectiveSource
             resolvedLyricsSource = selection.source
             updateLyricsCursor(at: livePlaybackTime)
-            await keepLyrics(OfflineLyrics(requested: source, selection: selection, checks: await checks.values,
-                                           activeProviders: LyricsSource.activeProviders), for: track)
+            await keepLyrics(OfflineLyrics(requested: effectiveSource, selection: selection, checks: await checks.values,
+                                           activeProviders: activeProviders), for: track)
         } catch {
             guard !Task.isCancelled, isCurrent() else { return }
-            if (error as? AlternativeLyricsAPI.Failure) == .noMatch {
-                // "None found" is worth keeping too, so the song does not search again.
-                await keepLyrics(OfflineLyrics(requested: source, selection: nil, checks: await checks.values,
-                                               activeProviders: LyricsSource.activeProviders), for: track)
+            if (error as? AlternativeLyricsAPI.Failure) == .noMatch, lyrics == nil,
+               !(effectiveSource == .automatic && activeProviders.isEmpty) {
+                // Only persist "none found" when there are no working lyrics to keep;
+                // a failed manual replacement must never erase cached offline lyrics.
+                await keepLyrics(OfflineLyrics(requested: effectiveSource, selection: nil, checks: await checks.values,
+                                               activeProviders: activeProviders), for: track)
                 guard isCurrent() else { return }
             }
             lyricsLoadFailed = lyrics == nil
@@ -2308,14 +3201,15 @@ final class PlayerService: ObservableObject {
             if lyrics != nil { lyricsSource.save(for: track.id) }
             // A refresh of kept lyrics fails quietly: they are still showing.
             guard !(showedStored && !userInitiated) else { return }
-            if let message = source.failureToast(for: error, userInitiated: userInitiated, keptLyrics: !(lyrics?.isEmpty ?? true)) {
+            if let message = effectiveSource.failureToast(for: error, userInitiated: userInitiated, keptLyrics: !(lyrics?.isEmpty ?? true)) {
                 ToastCenter.shared.show(message)
             }
         }
     }
 
     /// Shows lyrics kept on disk, as a finished load would.
-    private func showStoredLyrics(_ stored: OfflineLyrics, source: LyricsSource) {
+    private func showStoredLyrics(_ stored: OfflineLyrics, for track: Track, source: LyricsSource,
+                                  isCurrent: () -> Bool) async {
         for (raw, hasLyrics) in stored.checks {
             guard let checked = LyricsSource(rawValue: raw) else { continue }
             if hasLyrics { lyricsSourcesWithoutLyrics.remove(checked) } else { lyricsSourcesWithoutLyrics.insert(checked) }
@@ -2324,7 +3218,9 @@ final class PlayerService: ObservableObject {
             lyricsLoadFailed = lyrics == nil
             return
         }
-        displayLyrics(response)
+        let parsed = await parseLyricsInBackground(response, track: track)
+        guard !Task.isCancelled, isCurrent() else { return }
+        lyrics = parsed
         lyricsSource = LyricsSource(rawValue: stored.requested) ?? source
         resolvedLyricsSource = stored.source.flatMap(LyricsSource.init(rawValue:))
         lyricsLoadFailed = false
@@ -2334,7 +3230,7 @@ final class PlayerService: ObservableObject {
     /// Keeps a song's lyrics with its download or cached copy, and its record
     /// and artwork with them. Only for songs that can play offline.
     private func keepLyrics(_ lyrics: OfflineLyrics, for track: Track) async {
-        guard SettingsManager.shared.enableAudioCache || DownloadManager.shared.isDownloaded(trackID: track.id) else { return }
+        guard SettingsManager.shared.enableAudioCache || DownloadManager.shared.isDownloaded(track: track) else { return }
         let scope = DownloadManager.scope
         try? await OfflineMetadataStore.shared.saveLyrics(lyrics, trackID: track.id, scope: scope)
         await QueuePrefetcher.keepPlaybackData(track: track)
@@ -2378,8 +3274,19 @@ final class PlayerService: ObservableObject {
             self.releaseOutgoingResources()
         }
         autoMixSettingObservation = SettingsManager.shared.$automixEnabled
-            .removeDuplicates().dropFirst().sink { [weak self] enabled in
-                if !enabled { self?.cancelAutoMixPreparation() }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                self.cancelAutoMixPreparation()
+                if !enabled {
+                    let analyzer = self.autoMixAnalyzer
+                    Task { @MainActor in
+                        guard !SettingsManager.shared.automixEnabled else { return }
+                        await analyzer.unloadResourcesIfIdle()
+                    }
+                }
+                self.prepareAutoMixIfNeeded()
             }
     }
 
@@ -2398,7 +3305,17 @@ final class PlayerService: ObservableObject {
 
     private func prepareAutoMixIfNeeded() {
         guard let track = currentTrack, let url = currentAudioURL else { return }
-        let enabled = SettingsManager.shared.automixEnabled && !isSwitchingAudioQuality && pendingSeek == nil
+        guard !SingModeController.shared.isSingModeEnabled else {
+            if autoMixStatus.isActive {
+                cancelAutoMix()
+            } else {
+                cancelAutoMixPreparation()
+            }
+            return
+        }
+        let automixOn = SettingsManager.shared.automixEnabled
+        let gaplessOn = !automixOn
+        let enabled = !isSwitchingAudioQuality && pendingSeek == nil
         let target = enabled ? autoMixTarget() : nil
         guard let target else {
             cancelAutoMixPreparation()
@@ -2414,7 +3331,8 @@ final class PlayerService: ObservableObject {
             outgoingDuration: duration,
             outgoingProgress: livePlaybackTime,
             incoming: target,
-            configuration: AutoMixPreferences.shared.configuration)
+            configuration: AutoMixPreferences.shared.configuration,
+            gaplessOnly: gaplessOn)
     }
 
     /// Drops a preparation that has not started; a running hand-over goes on.
@@ -2451,28 +3369,46 @@ final class PlayerService: ObservableObject {
         let settings = SettingsManager.shared
         let wanted = settings.preferredPlaybackQuality.rawValue
         let goal = QualityRace.Goal.current
-        if let lease = try? await OfflineStore.shared.acquire(
-            accountScope: DownloadManager.scope, trackID: track.id, preferredQuality: wanted,
-            accepts: await downloadFilter(for: track, goal: goal)) {
-            return AutoMixIncomingSource(
-                source: PlaybackSource(url: lease.url, format: lease.url.pathExtension),
-                isLocal: true,
-                servedQuality: AudioQualityCheck.localLevel(url: lease.url, reported: lease.descriptor.identity.quality),
-                durationMS: Int(lease.descriptor.duration * 1000),
-                offlineLease: lease)
+        let accepts = await downloadFilter(for: track, goal: goal)
+        for candidateID in DownloadManager.shared.matchingOfflineTrackIDs(for: track) {
+            if let lease = try? await OfflineStore.shared.acquire(
+                accountScope: DownloadManager.scope, trackID: candidateID, preferredQuality: wanted,
+                accepts: accepts) {
+                let level = await AudioQualityCheck.localLevelAsync(url: lease.url, reported: lease.descriptor.identity.quality)
+                return AutoMixIncomingSource(
+                    source: PlaybackSource(url: lease.url, format: lease.url.pathExtension),
+                    isLocal: true,
+                    servedQuality: level,
+                    durationMS: Int(lease.descriptor.duration * 1000),
+                    offlineLease: lease)
+            }
         }
         try Task.checkCancellation()
         if settings.enableAudioCache, let cached = await goodCachedCopy(of: track, goal: goal) {
             let lease = await AudioCache.shared.retain(cached)
+            let level = await AudioQualityCheck.localLevelAsync(url: cached.fileURL, reported: cached.metadata.servedQuality)
             var name: String?
-            if case .external(let source) = cached.metadata.source { name = source }
+            var sourceID: AudioSourceID?
+            if case .external(let source) = cached.metadata.source {
+                name = source
+                sourceID = inferredExternalSourceID(from: cached.metadata, name: source)
+            } else if cached.metadata.trackID != track.id,
+                      let raw = cached.metadata.recording?.provider,
+                      let originProvider = MusicProvider(rawValue: raw),
+                      originProvider != track.provider {
+                name = originProvider.name
+                sourceID = AudioSourceID(platform: originProvider)
+            }
             return AutoMixIncomingSource(
                 source: PlaybackSource(url: cached.fileURL, format: cached.fileURL.pathExtension),
                 isLocal: true,
-                servedQuality: AudioQualityCheck.localLevel(url: cached.fileURL, reported: cached.metadata.servedQuality),
+                servedQuality: level,
                 durationMS: nil,
+                externalSourceID: sourceID,
                 externalSourceName: name,
                 externalQualityTitle: name == nil ? nil : cachedQualityTitle(cached, track: track),
+                externalBitrate: cached.metadata.servedBitrate,
+                externalPin: cached.metadata.pin,
                 cacheLease: lease)
         }
         try Task.checkCancellation()
@@ -2495,15 +3431,43 @@ final class PlayerService: ObservableObject {
             externalSourceID: external?.id,
             externalSourceName: external?.displayName,
             externalQualityTitle: external?.title,
-            externalBitrate: external?.bitrate)
-        if !remote.isFileURL, settings.enableAudioCache, !ContentDecryption.isEncrypted(remote) {
-            incoming.streamCache = await StreamingAudioCacheWriter.make(
+            externalBitrate: external?.bitrate,
+            externalPin: external?.pin)
+        if !remote.isFileURL, settings.enableAudioCache {
+            final class WriterBox: @unchecked Sendable { weak var writer: StreamingAudioCacheWriter? }
+            let writerBox = WriterBox()
+            let writer = await StreamingAudioCacheWriter.make(
                 url: remote, track: track,
                 requestedQuality: settings.alwaysHighestAudioQuality ? (served ?? wanted) : wanted,
                 servedQuality: served,
                 source: external.map { AudioCacheSource.external($0.displayName) } ?? .netease,
                 servedBitrate: external?.bitrate,
-                origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current))
+                origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current),
+                onProgress: { [weak self] progress in
+                    guard let self, let w = writerBox.writer, self.streamCache === w,
+                          self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = progress
+                },
+                onCompleted: { [weak self] in
+                    guard let self, let w = writerBox.writer, self.streamCache === w,
+                          self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
+                    if self.localAudioPlaybackKind == nil {
+                        self.localAudioPlaybackKind = .cached
+                    }
+                    if let localURL = self.currentCompleteLocalAudioURL {
+                        SingModeController.shared.handleLocalCacheCompleted(fileURL: localURL)
+                    }
+                },
+                onFailed: { [weak self] in
+                    guard let self, let w = writerBox.writer, self.streamCache === w,
+                          self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
+                })
+            writerBox.writer = writer
+            incoming.streamCache = writer
         }
         return incoming
     }
@@ -2546,13 +3510,24 @@ final class PlayerService: ObservableObject {
         }
         PlaybackDiagnostics.note("automix handoff \(context.outgoingTrackID)->\(track.id) "
             + "source=\(incoming.externalSourceID?.rawValue ?? "official") local=\(incoming.isLocal)")
-        scrobbleIfNeeded(completed: true)
+        scrobbleIfNeeded(completed: !isManualGaplessPromote)
 
         releaseOutgoingResources()
         outgoingResources = (audioCacheLease, offlinePlaybackLease, streamCache)
         audioCacheLease = incoming.cacheLease
         offlinePlaybackLease = incoming.offlineLease
         streamCache = incoming.streamCache
+        if offlinePlaybackLease != nil {
+            localAudioPlaybackKind = .downloaded
+        } else if audioCacheLease != nil || streamCache?.completedFileURL != nil {
+            localAudioPlaybackKind = .cached
+        } else {
+            localAudioPlaybackKind = nil
+        }
+        if let completedURL = streamCache?.completedFileURL {
+            SingModeController.shared.handleLocalCacheCompleted(fileURL: completedURL)
+        }
+        currentTrackCacheProgress = nil
         if let spectrumChannel = incoming.spectrumChannel {
             AudioSpectrum.shared.activate(spectrumChannel)
         }
@@ -2572,6 +3547,7 @@ final class PlayerService: ObservableObject {
         offlineIssue = nil
         currentWasAdvanced = true
         pendingAutoAdvance = false
+        if trackQualityOverride?.trackID != track.id { trackQualityOverride = nil }
         currentTrack = track
         playbackAccountID = AccountStore.shared.profile?.userId
         resolveGeneration += 1
@@ -2588,7 +3564,7 @@ final class PlayerService: ObservableObject {
         servedQuality = incoming.servedQuality
         reportingBitrate = incoming.externalBitrate.map { $0 / 1000 }
         currentExternalSourceID = incoming.externalSourceID
-        pinnedSource = nil
+        pinnedSource = incoming.externalPin.map { PinnedPlaybackSource(trackID: track.id, pin: $0) }
         attempts.reset()
         playbackFailure = nil
         itemRetryGeneration = nil
@@ -2610,6 +3586,7 @@ final class PlayerService: ObservableObject {
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
         updateLyricsCursor(at: progress)
         lyricsCursor.seekRevision &+= 1
+        SingModeController.shared.handleTrackChanged()
         if isPlaying { scrobbleStartIfNeeded() }
         persistState()
         Task { await loadLyrics(for: track, generation: generation) }
@@ -2642,8 +3619,17 @@ final class PlayerService: ObservableObject {
             DownloadManager.shared.$network.map { _ in }.eraseToAnyPublisher(),
             DownloadManager.shared.$jobs.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$enableAudioCache.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$wifiPrefetchCount.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$cellularPrefetchCount.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$audioQuality.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$wifiPlaybackQuality.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$cellularPlaybackQuality.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$alwaysHighestAudioQuality.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$preferSpatialAudio.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$playbackSourceMode.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$disabledAudioPlatforms.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$audioSourceOrder.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$preferTrackOwnPlatform.map { _ in }.eraseToAnyPublisher(),
             NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(player + environment)
@@ -2666,29 +3652,28 @@ final class PlayerService: ObservableObject {
     /// sources' answers (several scripts and platforms each) only to ask
     /// for the same songs again a moment later.
     private func updatePrefetch() {
+        let prefetchCount = SettingsManager.shared.preferredPrefetchCount(expensiveNetwork: networkState.expensive)
+        let allowsExpensive = SettingsManager.shared.cellularPrefetchCount > 0
         guard isPlaying, SettingsManager.shared.enableAudioCache,
+              prefetchCount > 0,
               let current = currentTrack,
-              QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
-        else { cancelQishuiPrefetch(); queuePrefetcher.update(nil); return }
+              QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                                      allowsExpensive: allowsExpensive)
+        else { queuePrefetcher.update(nil); return }
         if current.platformSong?.source == .qishui {
             queuePrefetcher.update(nil)
-            cancelQishuiPrefetch()
             return
         }
-        cancelQishuiPrefetch()
         guard !SettingsManager.shared.alwaysHighestAudioQuality else { queuePrefetcher.update(nil); return }
-        let upcoming = PrefetchLimits().window(nextCandidates().map(\.track))
+        let upcoming = PrefetchLimits(tracks: prefetchCount).window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let pending = Set(DownloadManager.shared.pendingJobs.map(\.track.id))
         queuePrefetcher.update(.init(currentTrackID: current.id, tracks: upcoming,
                                      quality: SettingsManager.shared.preferredPlaybackQuality.rawValue,
-                                     pendingDownloadTrackIDs: pending),
+                                     pendingDownloadTrackIDs: pending,
+                                     maxTracks: prefetchCount,
+                                     allowsExpensiveNetwork: networkState.expensive && allowsExpensive),
                               held: isBuffering)
-    }
-
-    private func cancelQishuiPrefetch() {
-        qishuiPrefetch?.task.cancel()
-        qishuiPrefetch = nil
     }
 
     /// A downloaded copy of the track. Online it must match the chosen quality
@@ -2700,7 +3685,7 @@ final class PlayerService: ObservableObject {
         guard networkState.connected else { return nil }
         let floor = await BestOfferMemory.shared.floor(trackID: track.id, goal: goal)
         return { quality in
-            goal.meetsTier(AudioQuality(rawValue: quality)) || floor.map { AudioCache.rank(quality) >= $0 } == true
+            goal.meets(AudioQuality(rawValue: quality)) || floor.map { AudioCache.rank(quality) >= $0 } == true
         }
     }
 
@@ -2710,14 +3695,27 @@ final class PlayerService: ObservableObject {
     /// Otherwise any tier, the best first.
     private func acquireOfflineLease(for track: Track, generation: Int, reusing lease: OfflinePlaybackLease? = nil,
                                      goal: QualityRace.Goal? = nil,
-                                     anyQuality: Bool = false) async -> OfflinePlaybackLease? {
+                                     anyQuality: Bool = false,
+                                     exactQuality: AudioQuality? = nil) async -> OfflinePlaybackLease? {
         var lease = lease
         if lease == nil {
             var accepts: (@Sendable (String) -> Bool)?
-            if !anyQuality, let goal { accepts = await downloadFilter(for: track, goal: goal) }
-            lease = try? await OfflineStore.shared.acquire(accountScope: DownloadManager.scope, trackID: track.id,
-                preferredQuality: (goal?.wanted ?? SettingsManager.shared.preferredPlaybackQuality).rawValue,
-                accepts: accepts)
+            if !anyQuality, let exactQuality {
+                let targetRaw = exactQuality.rawValue
+                accepts = { $0 == targetRaw }
+            } else if !anyQuality, let goal {
+                accepts = await downloadFilter(for: track, goal: goal)
+            }
+            let preferred = (exactQuality ?? goal?.wanted ?? SettingsManager.shared.preferredPlaybackQuality).rawValue
+            for candidateID in DownloadManager.shared.matchingOfflineTrackIDs(for: track) {
+                if let matched = try? await OfflineStore.shared.acquire(
+                    accountScope: DownloadManager.scope, trackID: candidateID,
+                    preferredQuality: preferred, accepts: accepts
+                ) {
+                    lease = matched
+                    break
+                }
+            }
         }
         guard let lease else { return nil }
         guard generation == resolveGeneration else {
@@ -2727,10 +3725,109 @@ final class PlayerService: ObservableObject {
         return lease
     }
 
+    /// Plays an audio file imported directly into the local music folder.
+    private func playLocalImportedFile(_ url: URL, for track: Track, generation: Int, resumeAt: TimeInterval) async {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            handleUnplayable(track)
+            return
+        }
+        let ext = url.pathExtension.lowercased()
+        let bitrate = await AudioQualityCheck.localBitrateAsync(url: url)
+        let quality: AudioQuality
+        if ["flac", "wav", "alac", "aif", "aiff"].contains(ext) {
+            let level = await AudioQualityCheck.localLevelAsync(url: url, reported: AudioQuality.lossless.rawValue)
+            quality = level.flatMap(AudioQuality.init(rawValue:)) ?? .lossless
+        } else {
+            quality = AudioQualityCheck.lossyTier(bitrate: bitrate.map(Double.init), fallback: .exhigh) ?? .exhigh
+        }
+        guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+        currentExternalSourceID = nil
+        externalSource = String(localized: "本地导入")
+        externalQualityTitle = AudioQualityOption.unifiedLocal(url: url, quality: quality, duration: track.duration).title
+        externalBitrate = bitrate
+        reportingBitrate = bitrate.map { $0 / 1000 }
+        servedQishuiQualityOption = nil
+        servedQuality = quality.rawValue
+        isTrial = false
+        _ = await installResolvedAsset(
+            AVURLAsset(url: url),
+            for: track,
+            generation: generation,
+            durationMS: track.durationMS > 0 ? track.durationMS : nil,
+            resumeAt: resumeAt
+        )
+        if generation == resolveGeneration {
+            LocalImportedMusic.shared.matchMetadataOnPlayIfNeeded(for: track.id)
+        }
+    }
+
+    /// Refreshes in-memory queue and Now Playing metadata when a local imported file's
+    /// tags, cover art, or filename (which changes its track ID) are updated.
+    func refreshLocalImportedTrack(_ updated: Track, previousID: Int? = nil) {
+        let matchID = previousID ?? updated.id
+        var changed = false
+        for index in queue.indices where queue[index].id == matchID {
+            queue[index] = updated
+            changed = true
+        }
+        for index in shuffledQueue.indices where shuffledQueue[index].id == matchID {
+            shuffledQueue[index] = updated
+            changed = true
+        }
+        for index in playNextList.indices where playNextList[index].id == matchID {
+            playNextList[index] = updated
+            changed = true
+        }
+        if currentTrack?.id == matchID {
+            currentTrack = updated
+            changed = true
+            NowPlayingManager.shared.updateMetadata(for: updated, duration: duration > 0 ? duration : updated.duration)
+            if lyrics == nil {
+                lyricsLoad?.task.cancel()
+                lyricsLoad = nil
+                let gen = resolveGeneration
+                Task { await loadLyrics(for: updated, generation: gen) }
+            }
+        }
+        if changed {
+            persistState()
+        }
+    }
+
+    /// Re-hydrates restored local imported tracks from `LocalImportedMusic`'s index
+    /// so freshly matched metadata/covers (and updated sandbox container `file://` URLs)
+    /// are always present immediately on relaunch.
+    private func rehydrateRestoredLocalImportedTracks() {
+        LocalImportedMusic.shared.restoreCachedIfPresent()
+        let local = LocalImportedMusic.shared
+        for index in queue.indices where queue[index].id < 0 {
+            if let fresh = local.track(for: queue[index].id) { queue[index] = fresh }
+        }
+        for index in shuffledQueue.indices where shuffledQueue[index].id < 0 {
+            if let fresh = local.track(for: shuffledQueue[index].id) { shuffledQueue[index] = fresh }
+        }
+        for index in playNextList.indices where playNextList[index].id < 0 {
+            if let fresh = local.track(for: playNextList[index].id) { playNextList[index] = fresh }
+        }
+        if let current = currentTrack, current.id < 0, let fresh = local.track(for: current.id) {
+            currentTrack = fresh
+        }
+    }
+
     private func playOfflineFile(_ lease: OfflinePlaybackLease, for track: Track, generation: Int,
                                  resumeAt: TimeInterval = 0) async {
+        let verifiedLevel = await AudioQualityCheck.localLevelAsync(url: lease.url, reported: lease.descriptor.identity.quality)
+        guard generation == resolveGeneration else {
+            try? await OfflineStore.shared.release(lease)
+            return
+        }
         servedQishuiQualityOption = nil
-        servedQuality = AudioQualityCheck.localLevel(url: lease.url, reported: lease.descriptor.identity.quality)
+        servedQuality = verifiedLevel
+        externalSource = nil
+        externalQualityTitle = nil
+        externalBitrate = nil
+        currentExternalSourceID = nil
+        pinnedSource = nil
         _ = await installResolvedAsset(AVURLAsset(url: lease.url), for: track, generation: generation,
                                        durationMS: Int(lease.descriptor.duration * 1000),
                                        offlineLease: lease, resumeAt: resumeAt)
@@ -2796,7 +3893,8 @@ final class PlayerService: ObservableObject {
             guard let self, !Task.isCancelled, self.offlineScanID == requestID else { return }
             let selected = try? await OfflineQueueSelector.firstAvailable(candidates,
                 quality: SettingsManager.shared.preferredPlaybackQuality.rawValue, store: .shared,
-                isCached: { await self.isCachedForOffline($0) })
+                matchingTrackIDs: { DownloadManager.shared.matchingOfflineTrackIDs(for: $0) },
+                isCachedTrack: { await self.isCachedForOffline($0) })
             guard !Task.isCancelled, self.offlineScanID == requestID, self.resolveGeneration == generation else {
                 if let lease = selected?.lease { try? await OfflineStore.shared.release(lease) }
                 return
@@ -2830,9 +3928,9 @@ final class PlayerService: ObservableObject {
     }
 
     /// Whether the song cache can play the track without the network.
-    private func isCachedForOffline(_ trackID: Int) async -> Bool {
+    private func isCachedForOffline(_ track: Track) async -> Bool {
         guard SettingsManager.shared.enableAudioCache else { return false }
-        return (try? await AudioCache.shared.fallbackEntry(for: trackID)) != nil
+        return (try? await AudioCache.shared.fallbackEntry(for: track)) != nil
     }
 
     private func stillHolds(_ candidate: PlaybackQueueCandidate) -> Bool {
@@ -2896,6 +3994,19 @@ final class PlayerService: ObservableObject {
         if recentContexts.count > Self.recentContextsLimit {
             recentContexts.removeLast(recentContexts.count - Self.recentContextsLimit)
         }
+        let sample = currentTrack ?? queue.first
+        let fallbackAlbumCover: String? = {
+            guard context.kind == .album else { return nil }
+            if let current = currentTrack, current.album.id == context.id, current.album.picUrl?.isEmpty == false {
+                return current.album.picUrl
+            }
+            return queue.first(where: { $0.album.id == context.id && $0.album.picUrl?.isEmpty == false })?.album.picUrl
+        }()
+        RecentCollectionHistory.shared.record(
+            context: context,
+            coverURL: fallbackAlbumCover,
+            provider: PlatformCatalogStore.shared.provider(ofID: context.id) ?? sample?.provider
+        )
     }
 
     /// Reloads a place from the recents list and starts playing it again.
@@ -2966,7 +4077,7 @@ final class PlayerService: ObservableObject {
         return PlaybackSession(accountID: playbackAccountID, queue: queue, orderedQueue: activeQueue,
                                currentIndex: currentIndex, currentTrack: currentTrack, playNext: playNextList,
                                source: source, repeatMode: repeatMode.rawValue, shuffled: shuffleEnabled,
-                               automaticOrder: false, isFM: isFMMode, progress: progress)
+                               automaticOrder: false, isFM: isFMMode, progress: livePlaybackTime)
     }
 
     func resume(_ session: PlaybackSession) throws {
@@ -2977,6 +4088,50 @@ final class PlayerService: ObservableObject {
         applyPlaybackSession(session)
         startPlaying(session.currentTrack, resumeAt: session.progress)
     }
+
+    #if os(iOS)
+    /// Activates the audio session and resumes the restored playback session
+    /// without requiring any foreground UI. Used by `INPlayMediaIntent` handling.
+    @discardableResult
+    func resumeRestoredSessionForBackgroundIntent() -> Bool {
+        guard let track = currentTrack else { return false }
+        wasPlayingBeforeInterruption = false
+        resumeOnForegroundAfterInterruption = false
+        do {
+            try setSessionCategory(mixing: sessionMixesWithOthers)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            RunLog.warning(.playback, "后台续播激活音频会话失败：\(error.localizedDescription)")
+        }
+        if isPlaying {
+            progress = livePlaybackTime
+            NowPlayingManager.shared.updateElapsed(progress, rate: 1)
+            return true
+        }
+        if !engine.hasCurrentItem {
+            startPlaying(track, resumeAt: progress)
+        } else {
+            engine.play()
+            isPlaying = engine.state == .playing || engine.state == .loading
+            if isPlaying { scrobbleStartIfNeeded() }
+            progress = livePlaybackTime
+            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+        }
+        return true
+    }
+
+    /// Prepares the audio session before starting a background intent playlist.
+    func activateAudioSessionForBackgroundIntent() {
+        wasPlayingBeforeInterruption = false
+        resumeOnForegroundAfterInterruption = false
+        do {
+            try setSessionCategory(mixing: sessionMixesWithOthers)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            RunLog.warning(.playback, "后台播放激活音频会话失败：\(error.localizedDescription)")
+        }
+    }
+    #endif
 
     private func applyPlaybackSession(_ session: PlaybackSession) {
         // Older Mac builds could reorder the queue for AutoMix; keep that order as listed.
@@ -2998,7 +4153,7 @@ final class PlayerService: ObservableObject {
         for reporter in platformReporters { reporter.skipCurrent() }
     }
 
-    func checkpointPlayback() { samplePlaybackReporting(); localHistory.checkpoint(); persistState() }
+    func checkpointPlayback() { flushPendingVolumePersistence(); samplePlaybackReporting(); localHistory.checkpoint(); persistState() }
 
     func finishPlaybackReporting() async {
         pause()
@@ -3012,7 +4167,6 @@ final class PlayerService: ObservableObject {
         resolveGeneration += 1
         trackResolution?.task.cancel()
         trackResolution = nil
-        cancelQishuiPrefetch()
         for reporter in platformReporters { reporter.skipCurrent() }
         pause()
         clearEngine()
@@ -3024,6 +4178,7 @@ final class PlayerService: ObservableObject {
         qishuiContinuation.reset()
         qishuiFeedDrained = false
         queue = []; shuffledQueue = []; playNextList = []
+        trackQualityOverride = nil
         currentTrack = nil; currentIndex = -1
         recentContexts = []; source = .none; fmUpcoming = []
         progress = 0; duration = 0
@@ -3040,24 +4195,41 @@ final class PlayerService: ObservableObject {
 
     private func persistState() {
         lastPlaybackCheckpoint = .now
+        let currentProgress = livePlaybackTime
         let state = PlaybackState(session: playbackSession, recentContexts: recentContexts, audioQualityBadge: audioQualityBadgeState)
         PlaybackStateStorage.save(state, to: Self.stateFileURL)
+        let checkpoint = currentTrack.map {
+            PlaybackPositionCheckpoint(trackID: $0.id, currentIndex: currentIndex, progress: currentProgress)
+        }
+        PlaybackStateStorage.save(checkpoint, to: Self.positionFileURL)
+    }
+
+    private func persistPositionCheckpoint() {
+        lastPlaybackCheckpoint = .now
+        let checkpoint = currentTrack.map {
+            PlaybackPositionCheckpoint(trackID: $0.id, currentIndex: currentIndex, progress: livePlaybackTime)
+        }
+        PlaybackStateStorage.save(checkpoint, to: Self.positionFileURL)
     }
 
     private func restoreState() {
         guard let data = try? Data(contentsOf: Self.stateFileURL),
               let state = try? JSONDecoder().decode(PlaybackState.self, from: data)
         else { return }
+        let positionCheckpoint = (try? Data(contentsOf: Self.positionFileURL))
+            .flatMap { try? JSONDecoder().decode(PlaybackPositionCheckpoint?.self, from: $0) }
         // Recents outlive the queue: restore them before bailing out on an
         // empty queue, or the next played track persists an empty list over
         // them and the Dock menu loses its history for good.
         recentContexts = Array((state.recentContexts ?? []).prefix(Self.recentContextsLimit))
-        if let session = state.session {
+        if let rawSession = state.session {
+            let session = rawSession.applying(positionCheckpoint)
             do {
                 try session.validate()
                 applyPlaybackSession(session)
+                rehydrateRestoredLocalImportedTracks()
                 audioQualityBadgeState = state.audioQualityBadge
-                NowPlayingManager.shared.updateMetadata(for: session.currentTrack, duration: duration)
+                NowPlayingManager.shared.updateMetadata(for: currentTrack ?? session.currentTrack, duration: duration)
                 let savedQueue = session.queue
                 Task { @MainActor in
                     await PlatformCatalogStore.shared.prepareCatalog()
@@ -3081,17 +4253,57 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    private static var stateFileURL: URL {
+    private static let stateFileURL: URL = {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Coda", isDirectory: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         return support.appendingPathComponent("player-state.json")
-    }
-}
+    }()
 
-import os
-private let zzLog = Logger(subsystem: "wow.caicai.coda.zz", category: "seek")
-func zzTrace(_ m: String) { zzLog.notice("ZZ \(m, privacy: .public)") }
+    private static let positionFileURL: URL = CodaDirectories.applicationSupport()
+        .appendingPathComponent("player-position.json")
+
+    #if DEBUG
+    func configurePreviewIfNeeded() {
+        guard currentTrack == nil else { return }
+        let json = """
+        {
+            "id": 186016,
+            "name": "晴天",
+            "ar": [{"id": 6452, "name": "周杰伦"}],
+            "al": {
+                "id": 18905,
+                "name": "叶惠美",
+                "picUrl": "https://p2.music.126.net/9e2f3081639511936386538000/109951165560300513.jpg"
+            },
+            "dt": 269000,
+            "no": 3
+        }
+        """
+        guard let data = json.data(using: .utf8),
+              let sample = try? JSONDecoder().decode(Track.self, from: data) else { return }
+        queue = [sample]
+        currentIndex = 0
+        currentTrack = sample
+        duration = sample.duration
+        progress = 84
+        servedQuality = "SQ"
+        lyrics = ParsedLyrics(lines: [
+            LyricLine(id: 0, time: 28, text: "故事的小黄花"),
+            LyricLine(id: 1, time: 32, text: "从出生那年就飘着"),
+            LyricLine(id: 2, time: 36, text: "童年的荡秋千"),
+            LyricLine(id: 3, time: 40, text: "随记忆一直晃到现在"),
+            LyricLine(id: 4, time: 78, text: "为你翘课的那一天"),
+            LyricLine(id: 5, time: 82, text: "花落的那一天"),
+            LyricLine(id: 6, time: 86, text: "教室的那一间"),
+            LyricLine(id: 7, time: 90, text: "我怎么看不见"),
+            LyricLine(id: 8, time: 94, text: "消失的下雨天"),
+            LyricLine(id: 9, time: 98, text: "我好想再淋一遍")
+        ])
+        updateLyricsCursor(at: progress)
+    }
+    #endif
+}
 
 #if os(iOS)
 /// Holds the app awake in the background while playback is wanted but no

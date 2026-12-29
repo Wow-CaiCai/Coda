@@ -48,7 +48,8 @@ actor BestOfferMemory {
     func floor(trackID: Int, goal: QualityRace.Goal, now: Date = Date()) -> Int? {
         guard let offer = offers[trackID], now.timeIntervalSince(offer.checkedAt) < AudioCache.bestLifetime,
               offer.goal.covers(goal) else { return nil }
-        return AudioCache.rank(offer.best)
+        let rank = AudioCache.rank(offer.best)
+        return rank >= 0 ? rank : nil
     }
 
     func removeAll() {

@@ -110,16 +110,18 @@ enum PluginCrypto {
         guard status == kCCSuccess, let cryptor = reference else { throw Failure.failed("cipher setup \(status)") }
         defer { CCCryptorRelease(cryptor) }
         var output = Data(count: CCCryptorGetOutputLength(cryptor, data.count, true))
-        var moved = 0, finalMoved = 0
         let capacity = output.count
+        if capacity == 0 { return Data() }
+        var moved = 0, finalMoved = 0
         let update = output.withUnsafeMutableBytes { out in
             data.withUnsafeBytes { input in
                 CCCryptorUpdate(cryptor, input.baseAddress, data.count, out.baseAddress, capacity, &moved)
             }
         }
         guard update == kCCSuccess else { throw Failure.failed("cipher \(update)") }
-        let final = output.withUnsafeMutableBytes { out in
-            CCCryptorFinal(cryptor, out.baseAddress! + moved, capacity - moved, &finalMoved)
+        let final = output.withUnsafeMutableBytes { out -> CCCryptorStatus in
+            guard let base = out.baseAddress else { return CCCryptorStatus(kCCBufferTooSmall) }
+            return CCCryptorFinal(cryptor, base + moved, capacity - moved, &finalMoved)
         }
         guard final == kCCSuccess else { throw Failure.failed("cipher final \(final)") }
         return output.prefix(moved + finalMoved)
@@ -228,9 +230,13 @@ enum PluginCrypto {
     }
 
     static func randomBytes(_ count: Int) -> Data {
-        var data = Data(count: max(0, min(count, 1 << 16)))
-        let size = data.count
-        _ = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, size, $0.baseAddress!) }
+        let size = max(0, min(count, 1 << 16))
+        guard size > 0 else { return Data() }
+        var data = Data(count: size)
+        _ = data.withUnsafeMutableBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            _ = SecRandomCopyBytes(kSecRandomDefault, size, base)
+        }
         return data
     }
 

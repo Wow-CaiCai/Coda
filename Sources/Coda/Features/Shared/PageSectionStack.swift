@@ -109,14 +109,19 @@ private final class PageSectionView: NSHostingView<AnyView> {
     private static var knownHeights: [String: CGFloat] = [:]
 
     private let kind: String?
+    private let initialEstimatedHeight: CGFloat
     private var unbuiltHeight: CGFloat
+    private var lastValidHeight: CGFloat = 0
     private var measured: CGSize?
     private var content: AnyView?
+    private var pendingLiveResizeContent: AnyView?
+    private var zoomEndObserver: NSObjectProtocol?
     private(set) var isBuilt = false
     private weak var loader: PageSectionLoader?
 
     init(kind: String?, estimatedHeight: CGFloat) {
         self.kind = kind
+        self.initialEstimatedHeight = estimatedHeight
         unbuiltHeight = kind.flatMap { Self.knownHeights[$0] } ?? estimatedHeight
         isBuilt = kind == nil
         super.init(rootView: AnyView(EmptyView()))
@@ -129,11 +134,37 @@ private final class PageSectionView: NSHostingView<AnyView> {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    deinit {
+        if let zoomEndObserver { NotificationCenter.default.removeObserver(zoomEndObserver) }
+    }
+
     func update(_ view: AnyView) {
         content = view
         guard isBuilt else { return }
+        if isInDesktopWindowResize {
+            pendingLiveResizeContent = view
+            return
+        }
+        pendingLiveResizeContent = nil
         measured = nil
         rootView = view
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        flushPendingResizeContent()
+    }
+
+    private func flushPendingResizeContent() {
+        if let pending = pendingLiveResizeContent {
+            pendingLiveResizeContent = nil
+            measured = nil
+            rootView = pending
+            invalidateIntrinsicContentSize()
+        } else if isBuilt {
+            measured = nil
+            invalidateIntrinsicContentSize()
+        }
     }
 
     func build() {
@@ -149,7 +180,12 @@ private final class PageSectionView: NSHostingView<AnyView> {
     /// Frees a section far from the viewport; it keeps its place on the page.
     func unload() {
         guard isBuilt, kind != nil else { return }
-        if let measured { unbuiltHeight = measured.height }
+        if let measured, measured.height > 0 {
+            unbuiltHeight = measured.height
+            lastValidHeight = measured.height
+        } else if lastValidHeight > 0 {
+            unbuiltHeight = lastValidHeight
+        }
         isBuilt = false
         measured = nil
         rootView = AnyView(EmptyView())
@@ -160,25 +196,50 @@ private final class PageSectionView: NSHostingView<AnyView> {
     func height(fitting width: CGFloat) -> CGFloat {
         guard isBuilt else { return unbuiltHeight }
         if let measured, measured.width == width { return measured.height }
+        // Avoid invoking AutoLayout + SwiftUI intrinsicContentSize across every built
+        // section on every intermediate frame of a live drag or animated titlebar zoom.
+        if isInDesktopWindowResize {
+            if let measured, measured.height > 0 { return measured.height }
+            if lastValidHeight > 0 { return lastValidHeight }
+            if unbuiltHeight > 0 { return unbuiltHeight }
+            // Fall through once if a `.scrollIsolated()` section (`unbuiltHeight == 0`)
+            // has no cached height yet so it never collapses to 0pt over sibling headers.
+        }
         if frame.width != width { setFrameSize(CGSize(width: width, height: max(frame.height, 1))) }
         let height = ceil(super.intrinsicContentSize.height)
         measured = CGSize(width: width, height: height)
-        if let kind { Self.knownHeights[kind] = height }
+        if height > 0 { lastValidHeight = height }
+        if let kind, height >= initialEstimatedHeight * 0.5 { Self.knownHeights[kind] = height }
         return height
     }
 
     override func invalidateIntrinsicContentSize() {
+        if let measured, measured.height > 0 { lastValidHeight = measured.height }
         measured = nil
-        super.invalidateIntrinsicContentSize()
+        if !isInDesktopWindowResize {
+            super.invalidateIntrinsicContentSize()
+        }
     }
 
     // MARK: Building
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if let zoomEndObserver {
+            NotificationCenter.default.removeObserver(zoomEndObserver)
+            self.zoomEndObserver = nil
+        }
         loader?.remove(self)
         loader = nil
-        guard window != nil, let scrollView = enclosingScrollView else { return }
+        guard let window else { return }
+        zoomEndObserver = NotificationCenter.default.addObserver(
+            forName: .desktopWindowResizeDidEnd,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushPendingResizeContent() }
+        }
+        guard let scrollView = enclosingScrollView else { return }
         loader = .attached(to: scrollView)
         loader?.add(self)
     }
@@ -243,6 +304,12 @@ private final class PageSectionView: NSHostingView<AnyView> {
     /// whole window for hover on every frame. Hover is ignored during a scroll
     /// anyway (`scrollAwareHover`), so that search can stop at the section.
     override func hitTest(_ point: NSPoint) -> NSView? {
+        if DesktopHoverDispatch.isDispatchingHostedHover {
+            // Enclosing `SlotHostingView` hover dispatch does not need to walk every
+            // card inside this section; `PageSectionView` receives its own `mouseMoved`
+            // directly through its NSTrackingArea.
+            return frame.contains(point) ? self : nil
+        }
         guard let loader, loader.isMoving else { return super.hitTest(point) }
         if isHoverLookup { return frame.contains(point) ? self : nil }
         // Clicks and the start of a swipe must still find their real target.
@@ -281,8 +348,8 @@ private final class PageSectionLoader: NSObject {
     private static var key: UInt8 = 0
     /// In viewport heights beyond each edge of the viewport.
     private static let showDistance: CGFloat = 0.1
-    private static let buildDistance: CGFloat = 3
-    private static let keepDistance: CGFloat = 5
+    private static let buildDistance: CGFloat = 1.2
+    private static let keepDistance: CGFloat = 2.5
 
     private weak var scrollView: NSScrollView?
     private let sections = NSHashTable<PageSectionView>.weakObjects()

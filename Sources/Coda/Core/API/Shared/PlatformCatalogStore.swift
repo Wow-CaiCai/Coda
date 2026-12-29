@@ -16,6 +16,12 @@ final class PlatformCatalogStore {
         var pendingDeleted: [String: Set<Int>]? = nil
         /// First-song cover of each platform's 「我喜欢」, keyed by playlist ID.
         var likedCovers: [Int: String]? = nil
+        /// Optional persisted LRU recency hints; nil when absent to keep legacy
+        /// fixtures and existing files bit-compatible on round-trip.
+        var recentSongIDs: [Int]? = nil
+        var recentPlaylistIDs: [Int]? = nil
+        var recentArtistIDs: [Int]? = nil
+        var recentAlbumIDs: [Int]? = nil
     }
     private let url = CodaPaths.applicationSupport.appendingPathComponent("platform-catalog.json")
     private var loadedCatalog: Catalog?
@@ -25,6 +31,14 @@ final class PlatformCatalogStore {
     private var saveAfter: ContinuousClock.Instant = .now
     private var isWriting = false
     private var needsWriteAgain = false
+    private static let maximumSongs = 15_000
+    private static let maximumPlaylists = 2_000
+    private static let maximumArtists = 3_000
+    private static let maximumAlbums = 3_000
+    private var recentSongIDs: [Int] = []
+    private var recentPlaylistIDs: [Int] = []
+    private var recentArtistIDs: [Int] = []
+    private var recentAlbumIDs: [Int] = []
     private init() {}
 
     private nonisolated static func readCatalog(at url: URL) -> Catalog {
@@ -41,18 +55,43 @@ final class PlatformCatalogStore {
         catalogLoad = load
         let saved = await load.value
         // Synchronous playback restoration may already have loaded and updated it.
-        if loadedCatalog == nil { loadedCatalog = saved }
+        if loadedCatalog == nil {
+            loadedCatalog = saved
+            seedRecency(from: saved)
+        }
         catalogLoad = nil
+    }
+
+    private func loadCatalogSynchronouslyIfNeeded() {
+        guard loadedCatalog == nil else { return }
+        let saved = Self.readCatalog(at: url)
+        loadedCatalog = saved
+        seedRecency(from: saved)
+    }
+
+    private func seedRecency(from saved: Catalog) {
+        if let ids = saved.recentSongIDs, !ids.isEmpty {
+            recentSongIDs = ids + recentSongIDs
+        }
+        if let ids = saved.recentPlaylistIDs, !ids.isEmpty {
+            recentPlaylistIDs = ids + recentPlaylistIDs
+        }
+        if let ids = saved.recentArtistIDs, !ids.isEmpty {
+            recentArtistIDs = ids + recentArtistIDs
+        }
+        if let ids = saved.recentAlbumIDs, !ids.isEmpty {
+            recentAlbumIDs = ids + recentAlbumIDs
+        }
     }
 
     /// The platform adapters read and update it directly.
     var catalog: Catalog {
         get {
-            if loadedCatalog == nil { loadedCatalog = Self.readCatalog(at: url) }
+            loadCatalogSynchronouslyIfNeeded()
             return loadedCatalog!
         }
         _modify {
-            if loadedCatalog == nil { loadedCatalog = Self.readCatalog(at: url) }
+            loadCatalogSynchronouslyIfNeeded()
             yield &loadedCatalog!
         }
     }
@@ -81,9 +120,148 @@ final class PlatformCatalogStore {
     @discardableResult
     private func put<Value: Equatable>(_ value: Value, _ keyPath: WritableKeyPath<Catalog, [Int: Value]>,
                                        _ id: Int) -> Bool {
+        recordRecent(id, for: keyPath)
         guard catalog[keyPath: keyPath][id] != value else { return false }
         catalog[keyPath: keyPath][id] = value
         return true
+    }
+
+    private func recordRecent<Value>(_ id: Int, for keyPath: WritableKeyPath<Catalog, [Int: Value]>) {
+        let path: PartialKeyPath<Catalog> = keyPath
+        if path == \Catalog.songs {
+            recentSongIDs.append(id)
+            if recentSongIDs.count > Self.maximumSongs * 2 {
+                recentSongIDs = deduplicatedSuffix(recentSongIDs, limit: Self.maximumSongs)
+            }
+        } else if path == \Catalog.playlists {
+            recentPlaylistIDs.append(id)
+            if recentPlaylistIDs.count > Self.maximumPlaylists * 2 {
+                recentPlaylistIDs = deduplicatedSuffix(recentPlaylistIDs, limit: Self.maximumPlaylists)
+            }
+        } else if path == \Catalog.artists {
+            recentArtistIDs.append(id)
+            if recentArtistIDs.count > Self.maximumArtists * 2 {
+                recentArtistIDs = deduplicatedSuffix(recentArtistIDs, limit: Self.maximumArtists)
+            }
+        } else if path == \Catalog.albums {
+            recentAlbumIDs.append(id)
+            if recentAlbumIDs.count > Self.maximumAlbums * 2 {
+                recentAlbumIDs = deduplicatedSuffix(recentAlbumIDs, limit: Self.maximumAlbums)
+            }
+        }
+    }
+
+    private func deduplicatedSuffix(_ ids: [Int], limit: Int) -> [Int] {
+        var seen = Set<Int>()
+        var kept: [Int] = []
+        kept.reserveCapacity(min(ids.count, limit))
+        for id in ids.reversed() where seen.insert(id).inserted {
+            kept.append(id)
+            if kept.count >= limit { break }
+        }
+        return kept.reversed()
+    }
+
+    private func trimIfNeeded() {
+        guard var current = loadedCatalog else { return }
+        var changed = false
+        if current.songs.count > Self.maximumSongs {
+            var protected = Set(PlayerService.shared.queue.map(\.id))
+            protected.formUnion(PlayerService.shared.shuffledQueue.map(\.id))
+            protected.formUnion(PlayerService.shared.playNextList.map(\.id))
+            if let playing = PlayerService.shared.currentTrack?.id { protected.insert(playing) }
+            protected.formUnion(DownloadManager.shared.offlineTracksByID.keys)
+            protected.formUnion(DownloadManager.shared.cachedTrackIDs)
+            protected.formUnion(AccountStore.shared.likedTrackIDs)
+            for library in AggregateMode.shared.libraries.values {
+                protected.formUnion(library.likedIDs)
+            }
+            prune(&current.songs, recent: &recentSongIDs, limit: Self.maximumSongs, protected: protected)
+            changed = true
+        }
+        if current.playlists.count > Self.maximumPlaylists {
+            var protected = current.charts
+            if let liked = current.likedCovers?.keys { protected.formUnion(liked) }
+            if let pending = current.pendingCreated?.keys { protected.formUnion(pending) }
+            protected.formUnion(AccountStore.shared.userPlaylists.map(\.id))
+            for library in AggregateMode.shared.libraries.values {
+                protected.formUnion(library.playlists.map(\.id))
+            }
+            prune(&current.playlists, recent: &recentPlaylistIDs, limit: Self.maximumPlaylists, protected: protected)
+            changed = true
+        }
+        if current.artists.count > Self.maximumArtists {
+            var protected = Set(AccountStore.shared.likedArtists.map(\.id))
+            for library in AggregateCollections.shared.libraries.values {
+                protected.formUnion(library.artists.map(\.id))
+            }
+            prune(&current.artists, recent: &recentArtistIDs, limit: Self.maximumArtists, protected: protected)
+            changed = true
+        }
+        if current.albums.count > Self.maximumAlbums {
+            var protected = Set(AccountStore.shared.likedAlbums.map(\.id))
+            for library in AggregateCollections.shared.libraries.values {
+                protected.formUnion(library.albums.map(\.id))
+            }
+            prune(&current.albums, recent: &recentAlbumIDs, limit: Self.maximumAlbums, protected: protected)
+            changed = true
+        }
+        syncPersistedRecency(into: &current)
+        if changed || current.recentSongIDs != loadedCatalog?.recentSongIDs
+            || current.recentPlaylistIDs != loadedCatalog?.recentPlaylistIDs
+            || current.recentArtistIDs != loadedCatalog?.recentArtistIDs
+            || current.recentAlbumIDs != loadedCatalog?.recentAlbumIDs {
+            loadedCatalog = current
+        }
+    }
+
+    private func syncPersistedRecency(into catalog: inout Catalog) {
+        if !recentSongIDs.isEmpty {
+            recentSongIDs = deduplicatedSuffix(recentSongIDs, limit: Self.maximumSongs)
+                .filter { catalog.songs[$0] != nil }
+            catalog.recentSongIDs = recentSongIDs.isEmpty ? nil : recentSongIDs
+        }
+        if !recentPlaylistIDs.isEmpty {
+            recentPlaylistIDs = deduplicatedSuffix(recentPlaylistIDs, limit: Self.maximumPlaylists)
+                .filter { catalog.playlists[$0] != nil }
+            catalog.recentPlaylistIDs = recentPlaylistIDs.isEmpty ? nil : recentPlaylistIDs
+        }
+        if !recentArtistIDs.isEmpty {
+            recentArtistIDs = deduplicatedSuffix(recentArtistIDs, limit: Self.maximumArtists)
+                .filter { catalog.artists[$0] != nil }
+            catalog.recentArtistIDs = recentArtistIDs.isEmpty ? nil : recentArtistIDs
+        }
+        if !recentAlbumIDs.isEmpty {
+            recentAlbumIDs = deduplicatedSuffix(recentAlbumIDs, limit: Self.maximumAlbums)
+                .filter { catalog.albums[$0] != nil }
+            catalog.recentAlbumIDs = recentAlbumIDs.isEmpty ? nil : recentAlbumIDs
+        }
+    }
+
+    private func prune<Value>(_ dict: inout [Int: Value], recent: inout [Int], limit: Int, protected: Set<Int>) {
+        guard dict.count > limit else { return }
+        let ordered = deduplicatedSuffix(recent, limit: limit).filter { dict[$0] != nil }
+        recent = ordered
+        var keep = Set(ordered)
+        keep.formUnion(protected)
+        for key in dict.keys where !keep.contains(key) {
+            dict.removeValue(forKey: key)
+            if dict.count <= limit { break }
+        }
+        // If still over limit (e.g. protected items push total above limit), evict oldest
+        // non-protected entries from `recent` first.
+        if dict.count > limit, !recent.isEmpty {
+            var remainingRecent: [Int] = []
+            remainingRecent.reserveCapacity(recent.count)
+            for id in recent {
+                if dict.count > limit, !protected.contains(id) {
+                    dict.removeValue(forKey: id)
+                } else if dict[id] != nil {
+                    remainingRecent.append(id)
+                }
+            }
+            recent = remainingRecent
+        }
     }
 
     func persist() {
@@ -114,13 +292,16 @@ final class PlatformCatalogStore {
         }
         isWriting = true
         needsWriteAgain = false
+        trimIfNeeded()
         let url = self.url
         let snapshot = self.catalog
         catalogWriter.async { [weak self] in
-            do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
-            } catch { /* Metadata can be rehydrated from a Track or the next service response. */ }
+            autoreleasepool {
+                do {
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                } catch { /* Metadata can be rehydrated from a Track or the next service response. */ }
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isWriting = false
@@ -200,6 +381,7 @@ final class PlatformCatalogStore {
     func restore(_ track: Track) {
         guard let song = track.platformSong else { return }
         (source(song.source).platform as? any PlatformSongCatalog)?.registerReferences(of: song)
+        recordRecent(track.id, for: \.songs)
         catalog.songs[track.id] = Self.preferredPlaybackMetadata(cached: catalog.songs[track.id], incoming: song)
     }
 
@@ -226,7 +408,10 @@ final class PlatformCatalogStore {
     }
 
     func song(_ id: Int) throws -> ProviderSong {
-        if let song = catalog.songs[id], source(song.source) == provider { return song }
+        if let song = catalog.songs[id], source(song.source) == provider {
+            recordRecent(id, for: \.songs)
+            return song
+        }
         // A NetEase song saved before plugins is known by its ID alone.
         guard id > 0, provider == .netease else { throw MusicProviderError.missingTrack }
         return ProviderSong(id: id, name: "", artists: "", album: "", coverURL: nil, duration: 0, reference: .netease)
@@ -382,19 +567,28 @@ final class PlatformCatalogStore {
     /// The catalog entry behind a Coda album ID on `provider`.
     /// The playlist for `id`; a NetEase one saved before plugins is known by its ID alone.
     func catalogPlaylist(_ id: Int) throws -> ProviderPlaylist {
-        if let item = catalog.playlists[id], source(item.source) == provider { return item }
+        if let item = catalog.playlists[id], source(item.source) == provider {
+            recordRecent(id, for: \.playlists)
+            return item
+        }
         guard id > 0, provider == .netease else { throw MusicProviderError.missingTrack }
         return ProviderPlaylist(id: id, name: "", coverURL: nil)
     }
 
     func catalogAlbum(_ id: Int, on provider: MusicProvider) throws -> ProviderAlbum {
-        if let item = catalog.albums[id], source(item.source) == provider { return item }
+        if let item = catalog.albums[id], source(item.source) == provider {
+            recordRecent(id, for: \.albums)
+            return item
+        }
         guard id > 0, provider == .netease else { throw MusicProviderError.missingTrack }
         return ProviderAlbum(id: String(id), name: "", artistName: "", coverURL: nil, source: .netease)
     }
 
     func catalogArtist(_ id: Int, on provider: MusicProvider) throws -> ProviderArtist {
-        if let item = catalog.artists[id], source(item.source) == provider { return item }
+        if let item = catalog.artists[id], source(item.source) == provider {
+            recordRecent(id, for: \.artists)
+            return item
+        }
         guard id > 0, provider == .netease else { throw MusicProviderError.missingTrack }
         return ProviderArtist(id: String(id), name: "", coverURL: nil, source: .netease)
     }
@@ -462,7 +656,7 @@ final class PlatformCatalogStore {
 
     /// NetEase draws 「我喜欢」 as its first song's cover with a heart; the
     /// other platforms get the same artwork, composed by `ImageCache`.
-    private func likedCover(for id: Int) -> String? {
+    func likedCover(for id: Int) -> String? {
         guard let cover = catalog.likedCovers?[id], let url = URL(string: cover) else { return nil }
         return url.markedAsLikedPlaylistCover.absoluteString
     }

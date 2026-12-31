@@ -1,0 +1,111 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - "chore/**"
+      - "feat/**"
+      - "fix/**"
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "site/**"
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "site/**"
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Xcode build configuration"
+        required: false
+        default: "Release"
+        type: choice
+        options:
+          - Release
+          - Debug
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Match ci.yml and release.yml pinned Xcode toolchain.
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history for deterministic build number (100 + commit count)
+
+      - name: Check pinned Xcode
+        run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            echo "Pinned Xcode not found on this runner: $DEVELOPER_DIR" >&2
+            echo "Installed Xcode versions:" >&2
+            ls -d /Applications/Xcode*.app >&2 || true
+            exit 1
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Build unsigned iOS IPA
+        id: build
+        env:
+          CONFIG: ${{ inputs.configuration || 'Release' }}
+        run: |
+          source Scripts/app-identity.sh
+          VERSION="$(awk '$1 == "MARKETING_VERSION" && $2 == "=" { sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; exit }' "Sources/iOS&iPadOS/Config/Shared.xcconfig")"
+          BUILD_NUMBER="$((100 + $(git rev-list --count HEAD)))"
+          IPA_NAME="${APP_NAME}-iOS-${VERSION}-b${BUILD_NUMBER}-${CONFIG}.ipa"
+
+          MARKETING_VERSION="$VERSION" \
+          BUILD_NUMBER="$BUILD_NUMBER" \
+          DERIVED_DATA_PATH="$RUNNER_TEMP/ios-dd" \
+          OUTPUT_DIR="$GITHUB_WORKSPACE/dist" \
+          OUTPUT_NAME="$IPA_NAME" \
+            bash Scripts/build-ipa.sh "$CONFIG"
+
+          SIZE_BYTES="$(wc -c < "$GITHUB_WORKSPACE/dist/$IPA_NAME" | tr -d '[:space:]')"
+          {
+            echo "ipa_name=$IPA_NAME"
+            echo "ipa_path=dist/$IPA_NAME"
+            echo "version=$VERSION"
+            echo "build_number=$BUILD_NUMBER"
+            echo "config=$CONFIG"
+            echo "size_bytes=$SIZE_BYTES"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write build summary
+        run: |
+          {
+            echo "### iOS IPA Build"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| File | \`${{ steps.build.outputs.ipa_name }}\` |"
+            echo "| Configuration | \`${{ steps.build.outputs.config }}\` |"
+            echo "| Version | \`${{ steps.build.outputs.version }} (${{ steps.build.outputs.build_number }})\` |"
+            echo "| Size | \`${{ steps.build.outputs.size_bytes }}\` bytes |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo ""
+            echo "This IPA is **unsigned** and must be signed with AltStore, SideStore, Sideloadly, or Feather before installation."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.ipa_name }}
+          path: ${{ steps.build.outputs.ipa_path }}
+          retention-days: 14
+          if-no-files-found: error

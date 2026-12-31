@@ -1,0 +1,134 @@
+name: Build CardRecorder iOS IPA
+
+on:
+  push:
+    branches:
+      - feat/ios-card-recorder
+    paths:
+      - "CardRecorderIOS/**"
+      - ".github/workflows/build-card-recorder-ipa.yml"
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Xcode build configuration"
+        required: false
+        default: "Release"
+        type: choice
+        options:
+          - Release
+          - Debug
+      runner:
+        description: "GitHub Actions macOS runner"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-card-recorder-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-card-recorder-ipa:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Show Xcode & install XcodeGen
+        run: |
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: CardRecorderIOS
+        run: xcodegen generate
+
+      - name: Run CardRecorderCoreTests on simulator
+        run: |
+          SIM_ID="$(xcrun simctl list devices available iPhone -j | jq -r '[.devices | to_entries[].value[] | select(.isAvailable == true)][0].udid')"
+          echo "Using simulator: $SIM_ID"
+          xcodebuild test \
+            -project CardRecorderIOS/CardRecorderIOS.xcodeproj \
+            -scheme CardRecorderCoreTests \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath "$RUNNER_TEMP/cardrecorder-test-dd" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build unsigned IPA (with Broadcast Extension)
+        id: build
+        env:
+          CONFIG: ${{ inputs.configuration || 'Release' }}
+        run: |
+          VERSION="$(awk '/MARKETING_VERSION:/ { gsub(/"/, "", $2); print $2; exit }' CardRecorderIOS/project.yml)"
+          BUILD_NUMBER="$((100 + $(git rev-list --count HEAD)))"
+          IPA_NAME="CardRecorder-iOS-${VERSION}-b${BUILD_NUMBER}-${CONFIG}.ipa"
+
+          xcodebuild \
+            -project CardRecorderIOS/CardRecorderIOS.xcodeproj \
+            -scheme CardRecorder \
+            -configuration "$CONFIG" \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/cardrecorder-dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build
+
+          APP_PATH="$RUNNER_TEMP/cardrecorder-dd/Build/Products/${CONFIG}-iphoneos/CardRecorder.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: CardRecorder.app not found at $APP_PATH" >&2
+            exit 1
+          fi
+          echo "App bundle contents (PlugIns):"
+          ls -la "$APP_PATH/PlugIns" || true
+
+          mkdir -p "$RUNNER_TEMP/payload/Payload" dist
+          cp -R "$APP_PATH" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$IPA_NAME" Payload)
+
+          SIZE_BYTES="$(wc -c < "dist/$IPA_NAME" | tr -d '[:space:]')"
+          {
+            echo "ipa_name=$IPA_NAME"
+            echo "ipa_path=dist/$IPA_NAME"
+            echo "version=$VERSION"
+            echo "build_number=$BUILD_NUMBER"
+            echo "config=$CONFIG"
+            echo "size_bytes=$SIZE_BYTES"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write build summary
+        run: |
+          {
+            echo "### CardRecorder iOS IPA Build"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| File | \`${{ steps.build.outputs.ipa_name }}\` |"
+            echo "| Configuration | \`${{ steps.build.outputs.config }}\` |"
+            echo "| Version | \`${{ steps.build.outputs.version }} (${{ steps.build.outputs.build_number }})\` |"
+            echo "| Size | \`${{ steps.build.outputs.size_bytes }}\` bytes |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo ""
+            echo "Unsigned IPA containing \`CardRecorder.app\` + \`PlugIns/CardRecorderBroadcast.appex\`. Sign with AltStore / SideStore / a cert supporting App Extensions & App Groups."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.ipa_name }}
+          path: ${{ steps.build.outputs.ipa_path }}
+          retention-days: 14
+          if-no-files-found: error

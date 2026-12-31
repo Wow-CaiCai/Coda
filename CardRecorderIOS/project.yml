@@ -1,0 +1,95 @@
+name: CardRecorderIOS
+options:
+  bundleIdPrefix: com.tutubinary
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  CardRecorder:
+    type: application
+    platform: iOS
+    sources:
+      - path: CardRecorder
+        excludes:
+          - Info.plist
+          - CardRecorder.entitlements
+          - Resources/Templates
+      - path: CardRecorder/Resources/Templates
+        type: folder
+        buildPhase: resources
+        excludes:
+          - README.md
+      - path: Shared
+    dependencies:
+      - target: CardRecorderBroadcast
+        embed: true
+    settings:
+      base:
+        PRODUCT_NAME: CardRecorder
+        PRODUCT_BUNDLE_IDENTIFIER: com.tutubinary.cardrecorder
+        INFOPLIST_FILE: CardRecorder/Info.plist
+        CODE_SIGN_ENTITLEMENTS: CardRecorder/CardRecorder.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        ENABLE_PREVIEWS: YES
+
+  CardRecorderBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: CardRecorderBroadcast
+        excludes:
+          - Info.plist
+          - CardRecorderBroadcast.entitlements
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_NAME: CardRecorderBroadcast
+        PRODUCT_BUNDLE_IDENTIFIER: com.tutubinary.cardrecorder.broadcast
+        INFOPLIST_FILE: CardRecorderBroadcast/Info.plist
+        CODE_SIGN_ENTITLEMENTS: CardRecorderBroadcast/CardRecorderBroadcast.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        APPLICATION_EXTENSION_API_ONLY: YES
+
+  CardRecorderCoreTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_NAME: $(TARGET_NAME)
+        PRODUCT_BUNDLE_IDENTIFIER: com.tutubinary.cardrecorder.tests
+        GENERATE_INFOPLIST_FILE: YES
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+
+schemes:
+  CardRecorder:
+    build:
+      targets:
+        CardRecorder: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  CardRecorderCoreTests:
+    build:
+      targets:
+        CardRecorderCoreTests: [test]
+    test:
+      config: Debug
+      targets:
+        - CardRecorderCoreTests
